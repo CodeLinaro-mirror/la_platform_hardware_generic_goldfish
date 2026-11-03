@@ -499,5 +499,16 @@ TEST(WebSocketTransportTest, EchoesServerCloseAndSendsClientCloseOnDestruct) {
     EXPECT_EQ(frame->opcode, Opcode::kClose);
 }
 
+TEST(WebSocketTransportTest, AppendsTimezoneQueryParamWhenPresent) {
+    ChipConfig chip{.kind = ChipKind::kCellular};
+    TransportOptions with_tz{
+            .device = {.name = "Pixel_9", .kind = "EMULATOR", .timezone = "America/Los_Angeles"}};
+    EXPECT_NE(WebSocketPath(chip, with_tz).find("timezone=America%2FLos_Angeles"),
+              std::string::npos);
+
+    TransportOptions without_tz{.device = {.name = "Pixel_9", .kind = "EMULATOR"}};
+    EXPECT_EQ(WebSocketPath(chip, without_tz).find("timezone="), std::string::npos);
+}
+
 }  // namespace
 }  // namespace goldfish::netsim
