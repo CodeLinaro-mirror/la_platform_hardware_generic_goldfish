@@ -60,7 +60,7 @@ cc_test(
 )
 
 cc_library(
-    name = "netsim-chardev",
+    name = "netsim_chardev_core",
     srcs = [
         "h4_parser.cc",
         "h4_parser.h",
@@ -68,14 +68,43 @@ cc_library(
     ],
     hdrs = ["include/goldfish/netsim/netsim_chardev.h"],
     includes = ["include"],
-    visibility = ["//visibility:public"],
+    visibility = ["//visibility:private"],
     deps = [
         ":packet_transport",
         "//emulator/libs/QEMUBH",
         "//emulator/libs/file",
         "//emulator/plugin/avd:avd_info",
-        "//emulator/plugin/netsim/grpc_transport",
+        "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/synchronization",
+        "@qemu//:qemu-headers-exported",
+    ],
+)
+
+cc_library(
+    name = "netsim-chardev",
+    hdrs = ["include/goldfish/netsim/netsim_chardev.h"],
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":netsim_chardev_core",
+        "//emulator/plugin/netsim/grpc_transport",
+    ],
+)
+
+cc_test(
+    name = "netsim_chardev_test",
+    size = "small",
+    srcs = ["netsim_chardev_test.cc"],
+    linkstatic = True,
+    deps = [
+        ":netsim_chardev_core",
+        ":packet_transport",
+        "//emulator/libs/async:fake_qemu_callbacks",
+        "//emulator/libs/test:googletest_main",
+        "//emulator/plugin/avd:fake_avd_universe",
+        "@abseil-cpp//absl/status",
         "@qemu//:qemu-headers-exported",
     ],
 )
