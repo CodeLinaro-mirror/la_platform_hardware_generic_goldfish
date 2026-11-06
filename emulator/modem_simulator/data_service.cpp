@@ -181,13 +181,22 @@ void DataService::HandlePDPContext(const Client& client,
   client.SendCommandResponse("OK");
 }
 
+const DataService::PDPContext* DataService::FindActivePdpContext(
+    int cid) const {
+  for (const auto& context : pdp_context_) {
+    if (context.cid == cid && context.state == PDPContext::ACTIVE) {
+      return &context;
+    }
+  }
+  return nullptr;
+}
+
 /**
  * see AT+CGDCONT above
  */
 void DataService::HandleQueryPDPContextList(const Client& client) {
   std::vector<std::string> responses;
 
-  std::stringstream ss;
   for (auto it = pdp_context_.begin(); it != pdp_context_.end(); ++it) {
     std::stringstream ss;
     ss << "+CGDCONT: " << it->cid << "," << it->conn_types << ","
@@ -218,27 +227,12 @@ void DataService::HandleQueryPDPContextList(const Client& client) {
  */
 void DataService::HandleEnterDataState(const Client& client,
                                        const std::string& command) {
-  std::string response;
-
   CommandParser cmd(command);
   cmd.SkipPrefix();
   cmd.SkipComma();
   int cid = cmd.GetNextInt();
 
-  // Check cid
-  auto iter = pdp_context_.begin();
-  for (; iter != pdp_context_.end(); ++iter) {
-    if (cid == iter->cid && iter->state == PDPContext::ACTIVE) {
-      response = "CONNECT";
-      break;
-    }
-  }
-
-  if (iter == pdp_context_.end()) {
-    response = "ERROR";
-  }
-
-  client.SendCommandResponse(response);
+  client.SendCommandResponse(FindActivePdpContext(cid) ? "CONNECT" : "ERROR");
 }
 
 /**
@@ -275,25 +269,15 @@ void DataService::HandleReadDynamicParam(const Client& client,
   cmd.SkipPrefix(); /* skip prefix AT+CGCONTRDP= */
 
   int cid = cmd.GetNextInt();
-  auto iter = pdp_context_.begin();  // Check cid
-  for (; iter != pdp_context_.end(); ++iter) {
-    if (cid == iter->cid && iter->state == PDPContext::ACTIVE) {
-      break;
-    }
-  }
-
-  if (iter == pdp_context_.end()) {
-    responses.push_back(kCmeErrorInvalidIndex);  // number
-  } else {
+  if (const auto* context = FindActivePdpContext(cid)) {
     std::stringstream ss;
-    ss << "+CGCONTRDP: "
-       << iter->cid << ",5,"
-       << iter->apn << ","
-       << iter->addresses << ","
-       << iter->gateways << ","
-       << iter->dnses;
+    ss << "+CGCONTRDP: " << context->cid << ",5," << context->apn << ","
+       << context->addresses << "," << context->gateways << ","
+       << context->dnses;
     responses.push_back(ss.str());
     responses.push_back("OK");
+  } else {
+    responses.push_back(kCmeErrorInvalidIndex);  // number
   }
 
   client.SendCommandResponse(responses);
