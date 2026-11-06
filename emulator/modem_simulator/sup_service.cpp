@@ -193,7 +193,6 @@ void SupService::HandleSuppServiceNotifications(const Client& client, std::strin
  */
 void SupService::HandleCallForward(const Client& client, std::string& command) {
   std::vector<std::string> responses;
-  std::stringstream ss;
 
   CommandParser cmd(command);
   cmd.SkipPrefix();
@@ -204,20 +203,21 @@ void SupService::HandleCallForward(const Client& client, std::string& command) {
   int ton = cmd.GetNextInt();
   std::string_view number = cmd.GetNextStr();
   int classx = cmd.GetNextInt();
+  auto format_response = [&](const CallForwardInfo& info) {
+    std::stringstream ss;
+    ss << "+CCFCU: " << info.status << "," << classx << "," << number_type
+       << "," << ton << ",\"" << info.number << "\"";
+    if (info.reason == CallForwardInfo::Reason::CFNR) {
+      ss << ",,," << info.timeSeconds;
+    }
+    return ss.str();
+  };
 
   switch (reason) {
     case CallForwardInfo::Reason::ALL_CF: {
       if (status == CallForwardInfo::CallForwardInfoStatus::INTERROGATE) {
-        auto iter = call_forward_infos_.begin();
-        for (; iter != call_forward_infos_.end(); ++iter) {
-          ss.clear();
-          ss << "+CCFCU: " << iter->status << "," << classx << "," << number_type
-                  << "," << ton << ",\"" << iter->number << "\"";
-          if (iter->reason == CallForwardInfo::Reason::CFNR) {
-            ss << ",,," << iter->timeSeconds;
-          }
-          responses.push_back(ss.str());
-          ss.str("");
+        for (const auto& info : call_forward_infos_) {
+          responses.push_back(format_response(info));
         }
       }
       break;
@@ -226,31 +226,23 @@ void SupService::HandleCallForward(const Client& client, std::string& command) {
     case CallForwardInfo::Reason::CFB:
     case CallForwardInfo::Reason::CFNR:
     case CallForwardInfo::Reason::CFNRC: {
+      auto& info = call_forward_infos_[reason];
       if (status == CallForwardInfo::CallForwardInfoStatus::INTERROGATE) {
-        ss << "+CCFCU: " << call_forward_infos_[reason].status
-           << "," << classx << "," << number_type << "," << ton << ",\""
-           << call_forward_infos_[reason].number << "\"";
-        if (reason == CallForwardInfo::Reason::CFNR) {
-          ss << ",,," << call_forward_infos_[reason].timeSeconds;
-        }
-        responses.push_back(ss.str());
+        responses.push_back(format_response(info));
       } else {
-        if (status == CallForwardInfo::CallForwardInfoStatus::REGISTRATION) {
-          call_forward_infos_[reason].status
-                = CallForwardInfo::CallForwardInfoStatus::ENABLE;
-        } else {
-          call_forward_infos_[reason].status =
-                (CallForwardInfo::CallForwardInfoStatus)status;
-        }
-        call_forward_infos_[reason].number_type = number_type;
-        call_forward_infos_[reason].ton = ton;
-        call_forward_infos_[reason].number = number;
+        info.status =
+            status == CallForwardInfo::CallForwardInfoStatus::REGISTRATION
+                ? CallForwardInfo::CallForwardInfoStatus::ENABLE
+                : static_cast<CallForwardInfo::CallForwardInfoStatus>(status);
+        info.number_type = number_type;
+        info.ton = ton;
+        info.number = number;
         if (reason == CallForwardInfo::Reason::CFNR) {
           cmd.SkipComma();
           cmd.SkipComma();
           cmd.SkipComma();
           int timeSeconds = cmd.GetNextInt();
-          call_forward_infos_[reason].timeSeconds = timeSeconds >= 0 ? timeSeconds : 0;
+          info.timeSeconds = timeSeconds >= 0 ? timeSeconds : 0;
         }
       }
       break;
