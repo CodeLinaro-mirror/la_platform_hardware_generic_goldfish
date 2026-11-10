@@ -13,6 +13,9 @@
 // limitations under the License.
 #pragma once
 
+#include <cstddef>
+#include <string_view>
+
 namespace android::goldfish {
 
 // TODO(b/579556831): Finish end-to-end verification for API 25 quickboot
@@ -58,6 +61,38 @@ constexpr int kNetsimModemMinApiLevel = 37;
 // `Avd::ApiLevel()`.
 constexpr bool UseNetsimModem(bool no_netsim_modem_opt, int api_level) {
     return !no_netsim_modem_opt && api_level >= kNetsimModemMinApiLevel;
+}
+
+// Android 37.2 (26Q4) SDK zips omit vendor-build.prop, so ro.vendor.uwb.dev
+// is missing. Pre-cut 37.2 builds in 260804-260820 (including 37.2_r04
+// CP41.260814.003.B1) expect virtconsole (/dev/hvc2); 260821+ switched to
+// /dev/uwb0, and earlier 26Q4 builds were 37.1, so dates outside
+// [260804, 260821) fall through to virtserialport.
+constexpr bool UseUwbVirtserialport(std::string_view vendor_uwb_dev, std::string_view sdk_full,
+                                    std::string_view build_id) {
+    if (!vendor_uwb_dev.empty()) {
+        return vendor_uwb_dev == "/dev/uwb0";
+    }
+    if (sdk_full != "37.2") {
+        return false;
+    }
+    const std::size_t dot = build_id.find('.');
+    if (dot == std::string_view::npos) {
+        return true;
+    }
+    const std::string_view rest = build_id.substr(dot + 1);
+    const std::string_view date = rest.substr(0, rest.find('.'));
+    if (date.size() != 6) {
+        return true;
+    }
+    int yymmdd = 0;
+    for (const char c : date) {
+        if (c < '0' || c > '9') {
+            return true;
+        }
+        yymmdd = yymmdd * 10 + (c - '0');
+    }
+    return yymmdd < 260804 || yymmdd >= 260821;
 }
 
 }  // namespace android::goldfish

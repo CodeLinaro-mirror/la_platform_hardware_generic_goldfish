@@ -19,6 +19,8 @@
 #include <future>
 #include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <variant>
 #include <vector>
@@ -361,6 +363,30 @@ class LauncherTest : public testing::Test {
                     return absl::StatusOr<std::unique_ptr<::goldfish::async::ManagedProcess>>(
                             std::move(process));
                 });
+    }
+
+    void ExpectSdk372UwbDeviceWithoutVendorProperty(std::string_view build_id,
+                                                    std::string_view expected_uwb_device) {
+        auto avd = CreateMockAvd();
+        EXPECT_CALL(*avd, VendorProperty(_, _)).WillRepeatedly(Return(""));
+        EXPECT_CALL(*avd, BuildSdkFull()).WillRepeatedly(Return("37.2"));
+        EXPECT_CALL(*avd, BuildId()).WillRepeatedly(Return(std::string(build_id)));
+        opts.no_netsim = false;
+        EmulatorPorts ports{.serial_number = 5554, .adb_port = 5555};
+        ChardevEndpoints chardev_endpoints{.netsim = "localhost:1234"};
+        LaunchQemu emulator{EmulatorConfig{ports,
+                                           chardev_endpoints,
+                                           {},
+                                           user_paths,
+                                           emulator_paths,
+                                           *avd,
+                                           opts,
+                                           feature_flags,
+                                           gpu_selection}};
+
+        auto launch_config = emulator.launch_config();
+        ASSERT_TRUE(launch_config.ok()) << launch_config.status();
+        EXPECT_THAT(launch_config->args, testing::Contains(std::string(expected_uwb_device)));
     }
 
     fs::path temp_dir;
@@ -1059,6 +1085,16 @@ TEST_F(LauncherTest, DefaultConfigUsesNetsimModem) {
                 testing::Not(testing::Contains(testing::HasSubstr("socket,id=modem"))));
 }
 
+TEST_F(LauncherTest, Sdk372UsesVirtserialportUwbWithoutVendorProperty) {
+    ExpectSdk372UwbDeviceWithoutVendorProperty("CP41.260831.015",
+                                               "virtserialport,chardev=uwb,name=uwb");
+}
+
+TEST_F(LauncherTest, Sdk372PreCutoverUsesVirtconsoleUwbWithoutVendorProperty) {
+    ExpectSdk372UwbDeviceWithoutVendorProperty("CP41.260814.003.B1",
+                                               "virtconsole,chardev=uwb,name=uwb");
+}
+
 // API < kNetsimModemMinApiLevel images ship a radio HAL that aborts on
 // netsimd's modem (empty operator strings while unregistered), so they use the
 // in-process modem simulator even when netsim is on; netsim still carries
@@ -1096,6 +1132,27 @@ TEST(UseNetsimModemTest, OnlyFromMinApiLevelAndWhenNotDisabled) {
     EXPECT_TRUE(UseNetsimModem(false, kNetsimModemMinApiLevel + 1));
     EXPECT_FALSE(UseNetsimModem(false, kNetsimModemMinApiLevel - 1));
     EXPECT_FALSE(UseNetsimModem(true, kNetsimModemMinApiLevel));
+}
+
+TEST(UseUwbVirtserialportTest, HonorsVendorPropertyAndSdkFullFallback) {
+    EXPECT_TRUE(UseUwbVirtserialport("/dev/uwb0", "36.1", "CP41.260814.003.B1"));
+    EXPECT_FALSE(UseUwbVirtserialport("/dev/hvc2", "37.2", "CP41.260831.015"));
+
+    EXPECT_FALSE(UseUwbVirtserialport("", "37.2", "CP4A.260804.001"));
+    EXPECT_FALSE(UseUwbVirtserialport("", "37.2", "CP41.260814.003.B1"));
+    EXPECT_FALSE(UseUwbVirtserialport("", "37.2", "CP41.260814"));
+    EXPECT_FALSE(UseUwbVirtserialport("", "37.2", "CP4A.260820.002"));
+
+    EXPECT_TRUE(UseUwbVirtserialport("", "37.2", "CP4A.260803.001"));
+    EXPECT_TRUE(UseUwbVirtserialport("", "37.2", "CP4A.260821.001"));
+    EXPECT_TRUE(UseUwbVirtserialport("", "37.2", "CP41.260831.015"));
+    EXPECT_TRUE(UseUwbVirtserialport("", "37.2", "MAIN"));
+    EXPECT_TRUE(UseUwbVirtserialport("", "37.2", "CP41.26081a.001"));
+    EXPECT_TRUE(UseUwbVirtserialport("", "37.2", "CP41.2608140.001"));
+
+    EXPECT_FALSE(UseUwbVirtserialport("", "37.1", "CP41.260831.015"));
+    EXPECT_FALSE(UseUwbVirtserialport("", "", "CP41.260831.015"));
+    EXPECT_FALSE(UseUwbVirtserialport("", "37.10", "CP41.260831.015"));
 }
 
 TEST_F(LauncherTest, FallbackConfigUsesModemSimulatorWhenNoNetsimModem) {

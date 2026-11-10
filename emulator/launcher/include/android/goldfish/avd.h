@@ -106,6 +106,11 @@ class Avd {
     virtual CpuArchitecture Arch() const = 0;
     virtual std::string Abi() const = 0;
     virtual std::string BuildSdk() const = 0;
+    /**
+     * @brief Returns `ro.build.version.sdk_full` from `build.prop`, or an empty
+     * string if unset.
+     */
+    virtual std::string BuildSdkFull() const = 0;
     virtual std::string BuildId() const = 0;
     virtual std::string BuildFingerprint() const = 0;
     virtual int64_t BuildTimestamp() const = 0;
