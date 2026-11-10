@@ -21,6 +21,7 @@
 #include "android/emulation/control/keyboard/qemu_keyboard_sink.h"
 #include "emulator/plugin/grpc/input/input_dispatcher.h"
 #include "emulator/plugin/grpc/input/multi_display_touch_devices.h"
+#include "goldfish/adb/adb_shell_runner.h"
 #include "goldfish/async/event_loop.h"
 #include "goldfish/avd/avd_universe.h"
 #include "goldfish/devices/battery/battery.h"
@@ -65,6 +66,7 @@ struct AvdExtendedUniverse : public AvdUniverse {
     android::goldfish::VmOperations& GetVmOperations() override;
     display::IMultiDisplay& GetMultiDisplay() const override;
     std::shared_ptr<::goldfish::grpc::v2::IInputDispatcher> GetInputDispatcher() override;
+    adb::AdbShellRunner* GetAdbShell() override { return adb_shell_.get(); }
 
     /**
      * @brief Gives the input dispatcher the guest keyboard.
@@ -114,10 +116,20 @@ struct AvdExtendedUniverse : public AvdUniverse {
 
     void SyncGuestTimeToHost();
 
+    // API <= 36 system images only start the guest's MultiDisplayService (which
+    // applies display mode switches and virtual displays) on the
+    // com.android.emulator.multidisplay.START broadcast; API 37+ also starts it
+    // on BOOT_COMPLETED. Sends that broadcast over ADB when the guest reports
+    // boot complete (also re-fired after a snapshot load) on a resizable or
+    // foldable AVD.
+    void StartGuestMultiDisplayService();
+
     template <typename State>
     static void OnVmStateChanged(void* opaque, bool running, State state);
 
     metrics::QuickbootMetricsState quickboot_metrics_;
+    avd_universe::grpc::GrpcNotificationEventSource::ScopedCallbackHandle
+            boot_completed_subscription_;
 
     // Declared after the QEMU loop and the multi-display they use, and in
     // this order, so the dispatcher is released first. The universe is
@@ -130,6 +142,9 @@ struct AvdExtendedUniverse : public AvdUniverse {
     DisplayEventSubscription input_display_subscription_;
     VMChangeStateEntry* vm_state_entry_ = nullptr;
     bool snapshot_loaded_ = false;
+    // Created with the universe (before any boot-complete or snapshot-load
+    // event can use it) and destroyed last, after everything that queues work.
+    const std::unique_ptr<adb::AdbShellRunner> adb_shell_;
 };
 
 }  // namespace goldfish::avd

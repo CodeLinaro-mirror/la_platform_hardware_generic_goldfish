@@ -12,6 +12,7 @@ cc_library(
     includes = ["include"],
     visibility = ["//visibility:public"],
     deps = [
+        "//emulator/libs/archive",
         "//emulator/libs/async:async_api",
         "//emulator/libs/eventing",
         "//emulator/libs/system",
@@ -40,6 +41,7 @@ cc_test(
     visibility = ["//visibility:public"],
     deps = [
         ":multidisplay",
+        "//emulator/libs/archive:DequeArchive",
         "//emulator/libs/async:async_testing",
         "//emulator/libs/async:libuv_event_loop",
         "//emulator/libs/async:threaded_event_loop",

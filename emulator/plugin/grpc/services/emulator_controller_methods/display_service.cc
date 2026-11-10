@@ -50,6 +50,7 @@
 #include "goldfish/display/pixman_display.h"
 #include "goldfish/display/write_png.h"
 #include "goldfish/fps_calculator.h"
+#include "goldfish/legacy/goldfish_gpu/goldfish_gpu.h"
 #include "goldfish/memory/shared_memory.h"
 #include "goldfish/perfetto/perfetto_categories.h"
 #include "goldfish/physics/rotation.h"
@@ -106,12 +107,32 @@ DisplayServiceImpl::DisplayServiceImpl(::goldfish::display::IMultiDisplay* displ
     mRotationSubscription = mMultiDisplay.RegisterPhysicalModel(mPhysicalModel);
 
     if (!resizable_configs_.empty()) {
+        for (const auto& rc : resizable_configs_) {
+            ::goldfish::legacy::GetGoldfishGpu().SetDisplayConfigs(
+                    static_cast<int>(rc.id), static_cast<int>(rc.width),
+                    static_cast<int>(rc.height), static_cast<int>(rc.dpi),
+                    static_cast<int>(rc.dpi));
+        }
+        bool applied_initial_config = false;
         auto screen = mMultiDisplay.GetDisplay(0);
         if (screen.ok()) {
             if (auto d0 = screen->lock()) {
                 auto dims = d0->GetDimensions();
                 for (const auto& rc : resizable_configs_) {
                     if (rc.width == dims.width && rc.height == dims.height) {
+                        ApplyResizableConfig(rc);
+                        applied_initial_config = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!applied_initial_config) {
+            if (auto* avd = ::goldfish::avd::GetNullableAvd()) {
+                const auto& hw = avd->Props().hw_config;
+                for (const auto& rc : resizable_configs_) {
+                    if (rc.width == static_cast<uint32_t>(hw.hw_lcd_width) &&
+                        rc.height == static_cast<uint32_t>(hw.hw_lcd_height)) {
                         ApplyResizableConfig(rc);
                         break;
                     }
@@ -582,7 +603,7 @@ Status DisplayServiceImpl::getScreenshot(ServerContext* /*context*/, const Image
     reply->set_timestampus(absl::ToUnixMicros(ts));
     reply->set_seq(static_cast<uint32_t>(ev.frame_id));
 
-    if (!hw.hw_resizable_configs.empty()) {
+    if (!resizable_configs_.empty()) {
         reply->mutable_format()->set_displaymode(
                 static_cast<DisplayModeValue>(mMultiDisplay.GetDisplayMode()));
     }
@@ -730,6 +751,7 @@ void DisplayServiceImpl::ApplyResizableConfig(
         const ::goldfish::parsing::ResizableDisplayConfig& config) {
     const uint32_t total_modes = static_cast<uint32_t>(resizable_configs_.size());
     const uint32_t guest_mode_id = total_modes - 1 - config.id;
+    ::goldfish::legacy::GetGoldfishGpu().SetDisplayActiveConfig(static_cast<int>(config.id));
     mMultiDisplay.SetDisplayMode(config.id, config.width, config.height, config.dpi, guest_mode_id);
 }
 

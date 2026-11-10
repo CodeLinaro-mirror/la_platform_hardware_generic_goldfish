@@ -20,11 +20,18 @@
 #include "absl/numeric/bits.h"
 #include "absl/synchronization/mutex.h"
 
+#include "goldfish/archive/reader.h"
+#include "goldfish/archive/writer.h"
+
 extern "C" {
 #include "goldfish/devices/virtio_gpu_gfxstream/virtio_gpu_glue.h"
 }  // extern "C"
 
 namespace goldfish::devices::multidisplay {
+
+namespace {
+constexpr uint32_t kSnapshotVersion = 1;
+}  // namespace
 
 // --- Device Implementation ---
 
@@ -108,6 +115,35 @@ void MultiDisplayDevice::OnConnect() {
 void MultiDisplayDevice::OnClose() {
     VLOG(1) << "MultiDisplay guest disconnected";
     receive_buffer_.clear();
+}
+
+bool MultiDisplayDevice::SaveToSnapshot(archive::IWriter& writer) const {
+    writer << kSnapshotVersion << static_cast<uint32_t>(receive_buffer_.size());
+    if (!receive_buffer_.empty()) {
+        writer.Write(receive_buffer_.data(), receive_buffer_.size());
+    }
+    return true;
+}
+
+bool MultiDisplayDevice::LoadFromSnapshot(archive::IReader& reader) {
+    // A frame is a 4-byte size plus a small command: anything larger is corrupt.
+    constexpr size_t kMaxPendingBytes = size_t{64} * 1024;
+    uint32_t version = 0;
+    uint32_t pending_size = 0;
+    if (!archive::ReadValue(reader, version, pending_size).ok() || version != kSnapshotVersion ||
+        pending_size > kMaxPendingBytes) {
+        return false;
+    }
+    receive_buffer_.resize(pending_size);
+    if (pending_size > 0 && !reader.Read(receive_buffer_.data(), pending_size).ok()) {
+        receive_buffer_.clear();
+        return false;
+    }
+    return true;
+}
+
+void MultiDisplayDevice::OnRestore() {
+    VLOG(1) << "MultiDisplay guest connection restored from snapshot";
 }
 
 void MultiDisplayDevice::OnReceive(std::string_view data) {

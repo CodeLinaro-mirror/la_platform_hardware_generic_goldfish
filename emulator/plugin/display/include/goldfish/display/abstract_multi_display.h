@@ -158,6 +158,8 @@ class IMultiDisplay : public LoopBoundCallbackSource<DisplayEvent> {
      */
     virtual uint32_t GetDisplayMode() const = 0;
 
+    // Resizable AVD display modes (DisplayModeValue in emulator_controller.proto).
+    static constexpr uint32_t kDisplayModePhone = 0;
     static constexpr uint32_t kDisplayModeFoldable = 1;
 
     /**

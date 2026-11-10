@@ -418,12 +418,21 @@ class MockRenderer final : public gfxstream::Renderer {
     void preLoad() override { pre_loaded = true; }
     void postLoad() override { post_loaded = true; }
     void setVsyncHz(int) override {}
-    void setDisplayConfigs(int, int, int, int, int) override {}
-    void setDisplayActiveConfig(int) override {}
+    void setDisplayConfigs(int config_id, int w, int h, int dpi_x, int dpi_y) override {
+        display_configs[config_id] = DisplayConfig{w, h, dpi_x, dpi_y};
+    }
+    void setDisplayActiveConfig(int config_id) override { active_display_config = config_id; }
     const void* getEglDispatch() override { return nullptr; }
     const void* getGles2Dispatch() override { return nullptr; }
     void setShouldSkipDraw(bool) override {}
     bool getShouldSkipDraw() const override { return false; }
+
+    struct DisplayConfig {
+        int width = 0;
+        int height = 0;
+        int dpi_x = 0;
+        int dpi_y = 0;
+    };
 
     void SimulatePostFrame(int w, int h, unsigned char* pixels) {
         SimulatePostFrameForDisplay(0, w, h, pixels);
@@ -444,6 +453,8 @@ class MockRenderer final : public gfxstream::Renderer {
     bool use_bgra_readback = false;
     uint32_t post_display_id = 0;
     std::map<uint32_t, std::pair<OnPostCallback, void*>> post_callbacks;
+    std::map<int, DisplayConfig> display_configs;
+    int active_display_config = -1;
     bool stopped = false;
     bool paused_all = false;
     bool resumed_all = false;

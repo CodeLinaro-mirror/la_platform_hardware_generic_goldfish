@@ -19,6 +19,7 @@
 #include <memory>
 #include <thread>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/synchronization/mutex.h"
@@ -33,9 +34,13 @@
 #include "goldfish/async/libuv_event_loop.h"
 #include "goldfish/async/testing/test_event_loop.h"
 #include "goldfish/async/threaded_event_loop.h"
+#include "goldfish/adb/adb_shell_runner.h"
+#include "goldfish/avd/avd_properties.h"
+#include "goldfish/avd/fake_avd_universe.h"
 #include "goldfish/display/abstract_multi_display.h"
 #include "goldfish/display/frame.h"
 #include "goldfish/display/test/fake_multi_display.h"
+#include "goldfish/legacy/goldfish_gpu/goldfish_gpu.h"
 #include "goldfish/sensors/physical_model.h"
 #include "goldfish/system/testing/fake_clocks.h"
 
@@ -558,4 +563,144 @@ TEST_F(DisplayTest, MultiDisplayImplLoadReportsActionableSnapshotErrors) {
                                              "11 (expected [0, 10])"),
                                    HasSubstr("cold-boot the AVD"))));
     }
+}
+
+// Resizable AVDs: a snapshot restores the display mode it was saved in, and the GPU's active
+// display config (which the guest HWC re-reads) follows it; a device reset puts both back to mode
+// 0. GoldfishGpu caches the configs without Start(), so no renderer is needed.
+TEST_F(DisplayTest, MultiDisplayImplLoadAndResetKeepGpuActiveDisplayConfigInSync) {
+    using ::goldfish::async::testing::TestEventLoop;
+    using ::goldfish::display::IMultiDisplay;
+    using ::goldfish::legacy::GetGoldfishGpu;
+
+    auto main_loop = TestEventLoop::Create("main");
+    auto qemu_loop = TestEventLoop::Create("qemu");
+    auto multi_display = IMultiDisplay::Create(main_loop.get(), qemu_loop.get(), nullptr);
+
+    GetGoldfishGpu().SetDisplayConfigs(0, 1080, 2400, 420, 420);
+    GetGoldfishGpu().SetDisplayConfigs(2, 1920, 1200, 240, 240);
+    GetGoldfishGpu().SetDisplayActiveConfig(0);
+    absl::Cleanup stop_gpu = [] { GetGoldfishGpu().Stop(); };
+
+    // A snapshot saved in mode 2 (tablet): no virtual displays, no active states, unfolded.
+    goldfish::archive::DequeArchive saved_in_tablet;
+    saved_in_tablet << uint32_t{0} << uint32_t{0} << false << uint32_t{2};
+    ASSERT_TRUE(multi_display->Load(saved_in_tablet).ok());
+    EXPECT_EQ(multi_display->GetDisplayMode(), 2U);
+    EXPECT_EQ(GetGoldfishGpu().GetDisplayActiveConfig(), 2);
+
+    multi_display->Reset();
+    EXPECT_EQ(multi_display->GetDisplayMode(), 0U);
+    EXPECT_EQ(GetGoldfishGpu().GetDisplayActiveConfig(), 0);
+
+    // A mode GoldfishGpu knows nothing about leaves the GPU's active config alone.
+    goldfish::archive::DequeArchive saved_in_unknown_mode;
+    saved_in_unknown_mode << uint32_t{0} << uint32_t{0} << false << uint32_t{3};
+    ASSERT_TRUE(multi_display->Load(saved_in_unknown_mode).ok());
+    EXPECT_EQ(multi_display->GetDisplayMode(), 3U);
+    EXPECT_EQ(GetGoldfishGpu().GetDisplayActiveConfig(), 0);
+
+    qemu_loop->RunAll();
+    main_loop->RunAll();
+}
+
+// Resizable AVDs: what MultiDisplayImpl::SetDisplayMode tells the guest, through the AVD's ADB
+// worker, the way the classic emulator does. Commands are recorded by a fake ADB.
+class DisplayModeAdbTest : public ::testing::Test {
+  protected:
+    void SetUpAvd(int32_t api_level, bool booted = true) {
+        auto props = std::make_unique<::goldfish::avd::AvdProperties>();
+        props->avd_api = api_level;
+        props->serial_number = 5554;
+        avd_ = std::make_unique<::goldfish::avd::FakeAvdUniverse>(std::move(props));
+        if (booted) {
+            avd_->GetGuestStatus().SetBootComplete(absl::Now());
+        }
+        adb_loop_ = std::shared_ptr<::goldfish::async::EventLoop>(
+                ::goldfish::async::ThreadedEventLoop::Create(
+                        ::goldfish::async::LibuvEventLoop::Create()));
+        avd_->SetAdbShell(std::make_shared<::goldfish::adb::AdbShellRunner>(
+                [this](const std::string& command) {
+                    const absl::MutexLock lock(&mu_);
+                    commands_.push_back(command);
+                    return absl::OkStatus();
+                },
+                adb_loop_));
+        main_loop_ = ::goldfish::async::testing::TestEventLoop::Create("main");
+        qemu_loop_ = ::goldfish::async::testing::TestEventLoop::Create("qemu");
+        multi_display_ = ::goldfish::display::IMultiDisplay::Create(main_loop_.get(),
+                                                                     qemu_loop_.get(), nullptr);
+    }
+
+    void TearDown() override {
+        multi_display_.reset();
+        avd_.reset();  // Destroys the runner before its shared loop.
+        adb_loop_.reset();
+    }
+
+    // Waits until the fake ADB saw `count` commands (the worker runs asynchronously).
+    std::vector<std::string> WaitForCommands(size_t count) {
+        struct Arg {
+            const std::vector<std::string>* commands;
+            size_t count;
+        } arg{&commands_, count};
+        absl::MutexLock lock(&mu_);
+        mu_.AwaitWithDeadline(absl::Condition(
+                                      +[](Arg* a) { return a->commands->size() >= a->count; }, &arg),
+                              absl::Now() + absl::Seconds(5));
+        return commands_;
+    }
+
+    std::vector<std::string> CommandsAfter(absl::Duration settle) {
+        absl::SleepFor(settle);
+        const absl::MutexLock lock(&mu_);
+        return commands_;
+    }
+
+    absl::Mutex mu_;
+    std::vector<std::string> commands_ ABSL_GUARDED_BY(mu_);
+    std::unique_ptr<::goldfish::avd::FakeAvdUniverse> avd_;
+    std::shared_ptr<::goldfish::async::EventLoop> adb_loop_;
+    std::unique_ptr<::goldfish::async::testing::TestEventLoop> main_loop_;
+    std::unique_ptr<::goldfish::async::testing::TestEventLoop> qemu_loop_;
+    std::unique_ptr<::goldfish::display::IMultiDisplay> multi_display_;
+};
+
+TEST_F(DisplayModeAdbTest, Api35SelectsSurfaceFlingerConfigDensityAndOrientationOverAdb) {
+    SetUpAvd(35);
+    // TABLET (mode 2) of a 3-mode table: guest mode id 2 - 2 = 0.
+    multi_display_->SetDisplayMode(2, 1920, 1200, 240, /*guest_mode_id=*/0);
+    EXPECT_THAT(WaitForCommands(3),
+                ::testing::ElementsAre("su 0 service call SurfaceFlinger 1035 i32 0",
+                                       "wm density 240",
+                                       "cmd window set-ignore-orientation-request true"));
+
+    // Re-selecting the current mode sends nothing.
+    multi_display_->SetDisplayMode(2, 1920, 1200, 240, 0);
+    EXPECT_EQ(CommandsAfter(absl::Milliseconds(100)).size(), 3U);
+
+    // Back to PHONE: orientation requests are honored again.
+    multi_display_->SetDisplayMode(0, 1080, 2400, 420, 2);
+    EXPECT_THAT(WaitForCommands(6),
+                ::testing::ElementsAre("su 0 service call SurfaceFlinger 1035 i32 0",
+                                       "wm density 240",
+                                       "cmd window set-ignore-orientation-request true",
+                                       "su 0 service call SurfaceFlinger 1035 i32 2",
+                                       "wm density 420",
+                                       "cmd window set-ignore-orientation-request false"));
+}
+
+TEST_F(DisplayModeAdbTest, Api36LeavesTheSurfaceFlingerConfigToSetDisplay) {
+    SetUpAvd(36);
+    multi_display_->SetDisplayMode(1, 2208, 1840, 420, 1);
+    EXPECT_THAT(WaitForCommands(2),
+                ::testing::ElementsAre("wm density 420",
+                                       "cmd window set-ignore-orientation-request true"));
+}
+
+TEST_F(DisplayModeAdbTest, NothingIsSentBeforeTheGuestBooted) {
+    SetUpAvd(35, /*booted=*/false);
+    multi_display_->SetDisplayMode(2, 1920, 1200, 240, 0);
+    EXPECT_TRUE(CommandsAfter(absl::Milliseconds(100)).empty());
+    EXPECT_EQ(multi_display_->GetDisplayMode(), 2U);
 }

@@ -152,6 +152,15 @@ class IGoldfishGpu {
     virtual void DestroyProcessContext(uint64_t puid) = 0;
     virtual void ColorBufferRef(uint32_t handle) = 0;
     virtual void ColorBufferLastRef(uint32_t handle) = 0;
+    // Resizable AVDs: display 0's modes (`hw.resizable.configs`) and the active
+    // one. Cached before Start() so the renderer is preconfigured for every mode,
+    // forwarded immediately while running, and re-applied after a snapshot load.
+    virtual void SetDisplayConfigs(int config_id, int w, int h, int dpi_x, int dpi_y) = 0;
+    virtual void SetDisplayActiveConfig(int config_id) = 0;
+    virtual bool GetDisplayConfig(int config_id, int* w, int* h, int* dpi_x,
+                                  int* dpi_y) const = 0;
+    // -1 until SetDisplayActiveConfig() was called.
+    virtual int GetDisplayActiveConfig() const = 0;
     virtual absl::StatusOr<uint32_t> CreateOpenglesPipe(OpenglesReadCallback on_host_data,
                                                         OpenglesWritableCallback on_writable) = 0;
     // Snapshot load: re-attaches the pipe's callbacks to a saved `id`. The

@@ -277,7 +277,7 @@ std::vector<std::string> GpuDevice::getQemuParameters(const EmulatorConfig& emul
 
     size_t width;
     size_t height;
-    if (hw.hw_resizable_configs.empty()) {
+    if (hw.hw_resizable_configs.empty() || api_level < kMinResizableApiLevel) {
         width = hw.hw_lcd_width;
         height = hw.hw_lcd_height;
     } else {

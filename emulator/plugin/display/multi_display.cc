@@ -15,24 +15,31 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 
 #include "android/status/status_macros.h"
+#include "goldfish/adb/adb_shell_runner.h"
 #include "goldfish/avd/avd_info.h"
 #include "goldfish/devices/multidisplay/multidisplay_device.h"
 #include "goldfish/display/abstract_multi_display.h"
 #include "goldfish/display/display.h"
 #include "goldfish/display/multi_display_callbacks.h"
 #include "goldfish/display/virtual_display.h"
+#include "goldfish/legacy/goldfish_gpu/goldfish_gpu.h"
 #include "goldfish/perfetto/perfetto_categories.h"
 #include "goldfish/physics/rotation.h"
 #include "goldfish/physics/skin_rotation.h"
@@ -337,6 +344,9 @@ class MultiDisplayImpl : public IMultiDisplay {
         }
 
         SetFolded(res_f);
+        ApplyResizableDisplayConfig(res_m, /*update_ui_info=*/
+                                    !(res_m == IMultiDisplay::kDisplayModeFoldable && res_f));
+
         for (const auto& display : SnapshotQemuDisplays()) {
             display->OnDeviceReset();
         }
@@ -362,6 +372,10 @@ class MultiDisplayImpl : public IMultiDisplay {
             }
             display_mode_ = 0;
         }
+
+        // The rebooting guest re-reads the active display config from the GPU: keep it (and
+        // display 0's host dimensions) in sync with the reset display_mode_.
+        ApplyResizableDisplayConfig(0, /*update_ui_info=*/true);
 
         for (const auto& display : SnapshotQemuDisplays()) {
             display->OnDeviceReset();
@@ -447,13 +461,15 @@ class MultiDisplayImpl : public IMultiDisplay {
             }
         }
 
+        bool mode_changed = false;
         {
             const absl::MutexLock lock(display_access_);
+            mode_changed = display_mode_ != mode;
             display_mode_ = mode;
         }
 
-        auto screen = GetDisplay(0);
-        if (screen.ok()) {
+        uint32_t flags = 0;
+        if (auto screen = GetDisplay(0); screen.ok()) {
             if (auto display = screen->lock()) {
                 if (dpi == 0) {
                     dpi = display->Dpi();
@@ -462,17 +478,38 @@ class MultiDisplayImpl : public IMultiDisplay {
                 if (auto con = display->GetConsole()) {
                     grpc_dpy_gfx_update_ui_info(con, width, height);
                 }
-
-                auto* avd = ::goldfish::avd::GetNullableAvd();
-                if (auto device = avd ? avd->GetActiveMultiDisplayDevice() : nullptr) {
-                    device->SendSetDisplay(guest_mode_id, width, height, dpi, display->Flags());
-                } else {
-                    LOG(WARNING) << "Dropped multidisplay SetDisplay(mode=" << mode
-                                 << ", guest_mode_id=" << guest_mode_id << ", " << width << "x"
-                                 << height << ", dpi=" << dpi
-                                 << ") message: guest multidisplay device is not connected.";
-                }
+                flags = display->Flags();
             }
+        }
+
+        // The guest is only told about a change once it is up: the initial mode (applied at
+        // startup, before adbd exists) and a re-selected mode need nothing.
+        auto* avd = ::goldfish::avd::GetNullableAvd();
+        if (!mode_changed || avd == nullptr) {
+            return;
+        }
+        auto* adb_shell = avd->GetAdbShell();
+        const bool guest_up = avd->GetGuestStatus().IsBootCompleted();
+        if (avd->Props().avd_api <= kLastApiUsingAdbDisplayModeSwitch) {
+            // Select the SurfaceFlinger display config over ADB the way the classic emulator
+            // does on these images (su is available on the google_apis images that ship them;
+            // Play Store images are not supported here).
+            if (adb_shell && guest_up) {
+                ApplyGuestDisplayModeOverAdb(*adb_shell, guest_mode_id, dpi, mode);
+            }
+            return;
+        }
+        if (auto device = avd->GetActiveMultiDisplayDevice()) {
+            device->SendSetDisplay(guest_mode_id, width, height, dpi, flags);
+        } else {
+            LOG(WARNING) << "Dropped multidisplay SetDisplay(mode=" << mode
+                         << ", guest_mode_id=" << guest_mode_id << ", " << width << "x" << height
+                         << ", dpi=" << dpi << ") message: guest multidisplay device is not connected.";
+        }
+        // The guest's SET_DISPLAY handler only switches the SurfaceFlinger mode; density and
+        // orientation follow over ADB as in the classic emulator.
+        if (adb_shell && guest_up) {
+            ApplyGuestDisplayModeOverAdb(*adb_shell, std::nullopt, dpi, mode);
         }
     }
 
@@ -482,6 +519,69 @@ class MultiDisplayImpl : public IMultiDisplay {
     }
 
   private:
+    // Last API level whose mode switches select the SurfaceFlinger config over ADB
+    // (transaction 1035) instead of the SET_DISPLAY (0x10) pipe command, as in the classic
+    // emulator: the API 34 MultiDisplayProvider rejects SET_DISPLAY ("unexpected event 16")
+    // and the API 35 one is not relied on either; the pipe command is used from API 36 on.
+    static constexpr int32_t kLastApiUsingAdbDisplayModeSwitch = 35;
+
+    // Classic emulator's resizable mode switch over ADB: SurfaceFlinger transaction 1035
+    // selects the display config (`sf_mode_id`, only on images without SET_DISPLAY), the
+    // window density follows the mode's dpi, and large modes ignore app orientation requests.
+    // The commands run in order on the AVD's ADB worker; a newer switch replaces a pending one
+    // and stops a running one before its next (now stale) command, so only the latest mode is
+    // applied when switches arrive faster than ADB serves them.
+    static void ApplyGuestDisplayModeOverAdb(::goldfish::adb::AdbShellRunner& adb_shell,
+                                             std::optional<uint32_t> sf_mode_id, uint32_t dpi,
+                                             uint32_t mode) {
+        std::vector<std::string> commands;
+        if (sf_mode_id) {
+            commands.push_back(
+                    absl::StrCat("su 0 service call SurfaceFlinger 1035 i32 ", *sf_mode_id));
+        }
+        commands.push_back(absl::StrCat("wm density ", dpi));
+        const bool large_display = mode != IMultiDisplay::kDisplayModePhone;
+        commands.push_back(absl::StrCat("cmd window set-ignore-orientation-request ",
+                                        large_display ? "true" : "false"));
+        adb_shell.Run(std::move(commands), ::goldfish::adb::AdbShellRunner::kQuickRetry,
+                      std::string(kAdbDisplayModeJob), [mode](const absl::Status& status) {
+                          if (!status.ok() && !absl::IsCancelled(status)) {
+                              LOG(WARNING) << "Failed to apply display mode " << mode
+                                           << " to the guest via ADB: " << status;
+                          }
+                      });
+    }
+    static constexpr std::string_view kAdbDisplayModeJob = "display_mode";
+
+    // Makes the GPU's active display config and display 0's host dimensions follow `mode` when
+    // the AVD is resizable (a no-op otherwise: GoldfishGpu then knows no config for `mode`).
+    // `update_ui_info` also pushes the new size to the guest console; callers skip it while the
+    // device is folded, where display 0 is inactive.
+    void ApplyResizableDisplayConfig(uint32_t mode, bool update_ui_info) {
+        int cfg_w = 0, cfg_h = 0, cfg_dpi_x = 0, cfg_dpi_y = 0;
+        auto& gpu = ::goldfish::legacy::GetGoldfishGpu();
+        if (!gpu.GetDisplayConfig(static_cast<int>(mode), &cfg_w, &cfg_h, &cfg_dpi_x,
+                                  &cfg_dpi_y)) {
+            return;
+        }
+        gpu.SetDisplayActiveConfig(static_cast<int>(mode));
+        if (cfg_w <= 0 || cfg_h <= 0) {
+            return;
+        }
+        auto screen = GetDisplay(0);
+        if (!screen.ok()) {
+            return;
+        }
+        if (auto display = screen->lock()) {
+            display->SetDimensions(static_cast<uint32_t>(cfg_w), static_cast<uint32_t>(cfg_h));
+            if (update_ui_info) {
+                if (auto con = display->GetConsole()) {
+                    grpc_dpy_gfx_update_ui_info(con, cfg_w, cfg_h);
+                }
+            }
+        }
+    }
+
     template <typename Map>
     absl::StatusOr<std::weak_ptr<typename Map::mapped_type::element_type>> FindDisplayWeak(
             const Map& map, DisplayId display_id) const

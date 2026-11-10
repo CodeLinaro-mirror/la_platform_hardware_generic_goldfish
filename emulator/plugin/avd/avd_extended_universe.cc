@@ -14,10 +14,9 @@
 
 #include "avd_extended_universe.h"
 
-#include <chrono>
+#include <algorithm>
 #include <string>
 #include <string_view>
-#include <thread>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
@@ -29,10 +28,11 @@
 #include "android/base/system.h"
 #include "android/crashreport/crash_reporter.h"
 #include "android/emulation/control/keyboard/key_code_resolver.h"
+#include "android/goldfish/constants.h"
 #include "android/goldfish/qemu_vm_operations.h"
 #include "android/goldfish/vm_interface.h"
 #include "emulator/plugin/vminterface/vm_lock.h"
-#include "goldfish/adb/adb_host_server.h"
+#include "goldfish/adb/adb_shell_runner.h"
 #include "goldfish/archive/collections/string.h"
 #include "goldfish/archive/reader.h"
 #include "goldfish/archive/writer.h"
@@ -118,7 +118,8 @@ absl::StatusOr<std::unique_ptr<AvdExtendedUniverse>> AvdExtendedUniverse::Create
 }
 
 AvdExtendedUniverse::AvdExtendedUniverse(Private, std::unique_ptr<AvdProperties> props)
-        : AvdUniverse(std::move(props), ::goldfish::system::GetQemuVirtualClock()) {}
+        : AvdUniverse(std::move(props), ::goldfish::system::GetQemuVirtualClock())
+        , adb_shell_(std::make_unique<adb::AdbShellRunner>(props_->serial_number)) {}
 
 template <>
 void AvdExtendedUniverse::OnVmStateChanged(void* opaque, bool running, RunState /*state*/) {
@@ -196,6 +197,15 @@ absl::Status AvdExtendedUniverse::Initialize() {
 
     avd_universe.GetGuestStatus().SetGrpcNotificationChannel(
             &avd_universe.GetGrpcNotificationChannel());
+    avd_universe.boot_completed_subscription_ = MakeScopedCallback(
+            static_cast<android::base::eventing::CallbackEventSource<
+                    avd_universe::grpc::GrpcNotification>&>(
+                    avd_universe.GetGrpcNotificationChannel()),
+            [&avd_universe](const avd_universe::grpc::GrpcNotification& notification) {
+                if (notification.has_booted()) {
+                    avd_universe.StartGuestMultiDisplayService();
+                }
+            });
 
     DEVS::sensor::ISensorDevice::RegisterDevice(
             &avd_universe.GetSensorsPhysicalModel(), registry, avd_props.avd_type,
@@ -724,47 +734,74 @@ absl::Status AvdExtendedUniverse::OnLoadPhysicalState(archive::IReader& reader) 
 }
 
 void AvdExtendedUniverse::SyncGuestTimeToHost() {
-    std::thread([serialNumber = props_->serial_number]() {
-        int clientPort = goldfish::adb::AdbHostServer::getClientPort();
-        auto last_status = absl::OkStatus();
-        for (int retry = 0; retry < 20; ++retry) {
-            // We use 'cmd alarm set-time <epoch_ms>' because:
-            // 1. Android's shell user (UID 2000) holds android.permission.SET_TIME,
-            //    allowing it to work on production user/Play Store images without root
-            //    (unlike 'date' or 'hwclock' which fail with EPERM).
-            // 2. It immediately updates CLOCK_REALTIME without disabling automatic
-            //    time detection (autoDetectionEnabled), so subsequent network (NTP)
-            //    or telephony (NITZ) updates continue to work seamlessly.
-            // 3. It only requires target epoch milliseconds, without needing to coordinate
-            //    with guest elapsedRealtime.
-            //
-            // Why 'cmd time_detector' commands do not work for us:
-            // - 'cmd time_detector suggest_manual_time' is ignored when auto-detection is
-            //   enabled unless 'cmd time_detector set_auto_detection_enabled false' is run
-            //   first, which permanently disables automatic time detection.
-            // - 'suggest_manual_time' and 'suggest_external_time' both require coordinating
-            //   guest elapsedRealtime with epoch time over ADB.
-            // - External time suggestions ('suggest_external_time') are often lower priority
-            //   than network/telephony or disabled by default in device configuration.
-            int64_t now_ms = absl::ToUnixMillis(absl::Now());
-            std::string cmd = absl::StrCat("cmd alarm set-time ", now_ms);
-            auto s = goldfish::adb::AdbHostServer::runShellCommand(cmd, serialNumber, clientPort);
-            if (s.ok()) {
-                LOG(INFO) << "Updated guest system time to " << now_ms
-                          << " via ADB after snapshot restore.";
-                return;
-            }
-            if (absl::IsUnauthenticated(s)) {
-                LOG(WARNING) << "Aborting guest time sync for emulator-" << serialNumber
-                             << ": ADB authentication mismatch (device is unauthorized).";
-                return;
-            }
-            last_status = s;
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        }
-        LOG(WARNING) << "Failed to update guest system time via ADB after snapshot restore: "
-                     << last_status;
-    }).detach();
+    // We use 'cmd alarm set-time <epoch_ms>' because:
+    // 1. Android's shell user (UID 2000) holds android.permission.SET_TIME,
+    //    allowing it to work on production user/Play Store images without root
+    //    (unlike 'date' or 'hwclock' which fail with EPERM).
+    // 2. It immediately updates CLOCK_REALTIME without disabling automatic
+    //    time detection (autoDetectionEnabled), so subsequent network (NTP)
+    //    or telephony (NITZ) updates continue to work seamlessly.
+    // 3. It only requires target epoch milliseconds, without needing to coordinate
+    //    with guest elapsedRealtime.
+    //
+    // Why 'cmd time_detector' commands do not work for us:
+    // - 'cmd time_detector suggest_manual_time' is ignored when auto-detection is
+    //   enabled unless 'cmd time_detector set_auto_detection_enabled false' is run
+    //   first, which permanently disables automatic time detection.
+    // - 'suggest_manual_time' and 'suggest_external_time' both require coordinating
+    //   guest elapsedRealtime with epoch time over ADB.
+    // - External time suggestions ('suggest_external_time') are often lower priority
+    //   than network/telephony or disabled by default in device configuration.
+    //
+    // The time is taken right before each attempt, so retries while adbd comes
+    // back after the snapshot load do not set a stale time.
+    adb_shell_->RunDeferred(
+            std::vector<adb::AdbShellRunner::CommandFn>{[]() {
+                return absl::StrCat("cmd alarm set-time ", absl::ToUnixMillis(absl::Now()));
+            }},
+            adb::AdbShellRunner::kBootRetry, "", [serial = props_->serial_number](const absl::Status& s) {
+                if (s.ok()) {
+                    LOG(INFO) << "Updated guest system time via ADB after snapshot restore.";
+                } else if (absl::IsUnauthenticated(s)) {
+                    LOG(WARNING) << "Aborting guest time sync for emulator-" << serial
+                                 << ": ADB authentication mismatch (device is unauthorized).";
+                } else {
+                    LOG(WARNING) << "Failed to update guest system time via ADB after snapshot "
+                                    "restore: "
+                                 << s;
+                }
+            });
+}
+
+void AvdExtendedUniverse::StartGuestMultiDisplayService() {
+    // API 37+ images start the service on BOOT_COMPLETED themselves, and
+    // resizable / dual-screen foldable support starts at API 34.
+    constexpr int32_t kFirstApiStartingMultiDisplayServiceOnBoot = 37;
+    constexpr int32_t kMinApiNeedingKick = std::min(::android::goldfish::kMinResizableApiLevel,
+                                                    ::android::goldfish::kMinFoldableApiLevel);
+    if (props_->avd_api >= kFirstApiStartingMultiDisplayServiceOnBoot ||
+        props_->avd_api < kMinApiNeedingKick) {
+        return;
+    }
+    const auto& hw = props_->hw_config;
+    if (hw.hw_resizable_configs.empty() && !hw.hw_sensor_hinge) {
+        return;
+    }
+    // The receiver only starts the service if it is not running yet, so
+    // repeating this after a snapshot load is harmless. ADB only reports that
+    // adbd accepted the command, not the broadcast's result.
+    adb_shell_->Run({"am broadcast --user 0 -a com.android.emulator.multidisplay.START "
+                    "-n com.android.emulator.multidisplay/.MultiDisplayServiceReceiver"},
+                   adb::AdbShellRunner::kBootRetry, "", [](const absl::Status& s) {
+                       if (s.ok()) {
+                           LOG(INFO) << "Requested the guest MultiDisplayService start via ADB.";
+                       } else {
+                           LOG(WARNING) << "Failed to request the guest MultiDisplayService start "
+                                           "via ADB; display mode switches and virtual displays "
+                                           "will not reach the guest: "
+                                        << s;
+                       }
+                   });
 }
 
 absl::Status AvdExtendedUniverse::OnPostLoad() {

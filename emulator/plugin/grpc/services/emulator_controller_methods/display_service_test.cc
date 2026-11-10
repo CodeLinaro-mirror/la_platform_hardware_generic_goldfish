@@ -29,6 +29,7 @@
 #endif
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -43,6 +44,8 @@
 #include "goldfish/display/cpu_read_pipeline.h"
 #include "goldfish/display/test/fake_multi_display.h"
 #include "goldfish/display/test/fake_pixman_display.h"
+#include "goldfish/legacy/goldfish_gpu/goldfish_gpu.h"
+#include "goldfish/legacy/goldfish_gpu/testing/mock_gfxstream.h"
 #include "goldfish/memory/shared_memory.h"
 #include "test/grpc_service_test.h"
 
@@ -1181,6 +1184,56 @@ TEST_F(DisplayServiceTest, GetScreenshotReusesReplyImageCapacityAcrossVariableSi
     EXPECT_EQ(reply.image().size(), 100U * 50U * 4U);
     EXPECT_EQ(reply.image().data(), initial_data);
     EXPECT_EQ(reply.image().capacity(), initial_capacity);
+}
+
+TEST_F(DisplayServiceTest, ResizableDisplayConfigsForwardToGoldfishGpuAndMultiDisplay) {
+    auto mock_renderer = std::make_shared<::goldfish::legacy::testing::MockRenderer>();
+    ::goldfish::legacy::SetRenderLibFactoryForTesting([mock_renderer]() {
+        return std::make_unique<::goldfish::legacy::testing::MockRenderLib>(mock_renderer);
+    });
+    ::goldfish::legacy::GoldfishGpuConfig gpu_cfg;
+    gpu_cfg.width = 640;
+    gpu_cfg.height = 480;
+    gpu_cfg.guest_api_level = 36;
+    ASSERT_TRUE(::goldfish::legacy::GetGoldfishGpu().Start(gpu_cfg).ok());
+    absl::Cleanup stop_gpu = [] {
+        ::goldfish::legacy::GetGoldfishGpu().Stop();
+        ::goldfish::legacy::SetRenderLibFactoryForTesting(nullptr);
+    };
+
+    const std::vector<ResizableDisplayConfig> configs = {
+            {.id = 0, .width = 640, .height = 480, .dpi = 420},
+            {.id = 1, .width = 2208, .height = 1840, .dpi = 420},
+            {.id = 2, .width = 1800, .height = 2560, .dpi = 320},
+            {.id = 3, .width = 1920, .height = 1080, .dpi = 160},
+    };
+    auto resizable_service = std::make_unique<DisplayServiceImpl>(
+            mMultiDisplay.get(), mPhysicalModel.get(), configs);
+
+    // Construction registers all 4 configs in GoldfishGpu and activates the mode matching display 0 (640x480 -> mode 0).
+    ASSERT_EQ(mock_renderer->display_configs.size(), 4U);
+    EXPECT_EQ(mock_renderer->display_configs[1].width, 2208);
+    EXPECT_EQ(mock_renderer->display_configs[1].height, 1840);
+    EXPECT_EQ(mock_renderer->active_display_config, 0);
+    EXPECT_EQ(mMultiDisplay->GetDisplayMode(), 0U);
+
+    // Switching to FOLDABLE (mode 1) updates GoldfishGpu active config and display 0 dimensions.
+    DisplayMode mode_req;
+    mode_req.set_value(FOLDABLE);
+    Empty empty_reply;
+    ServerContext ctx;
+    ASSERT_GRPC_STATUS(resizable_service->setDisplayMode(&ctx, &mode_req, &empty_reply));
+    EXPECT_EQ(mock_renderer->active_display_config, 1);
+    EXPECT_EQ(mMultiDisplay->GetDisplayMode(), 1U);
+    auto d0 = mMultiDisplay->GetDisplay(0)->lock();
+    ASSERT_NE(d0, nullptr);
+    EXPECT_EQ(d0->GetDimensions().width, 2208U);
+    EXPECT_EQ(d0->GetDimensions().height, 1840U);
+
+    DisplayMode mode_reply;
+    ServerContext get_ctx;
+    ASSERT_GRPC_STATUS(resizable_service->getDisplayMode(&get_ctx, &empty_reply, &mode_reply));
+    EXPECT_EQ(mode_reply.value(), FOLDABLE);
 }
 
 }  // namespace android::emulation::control

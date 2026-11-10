@@ -11,6 +11,7 @@ cc_library(
     hdrs = ["include/android/emulation/control/emulator_controller.h"],
     includes = ["include"],
     deps = [
+        "//emulator/launcher:constants",
         "//emulator/libs/async:async_api",
         "//emulator/libs/fps_calculator",
         "//emulator/libs/grpc_utils:absl_translate",
