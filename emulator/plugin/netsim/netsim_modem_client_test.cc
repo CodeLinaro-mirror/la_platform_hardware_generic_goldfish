@@ -76,6 +76,7 @@ class FakeNetsimTransport final : public NetsimModemClient::Transport {
 
 struct FakeNetsimState {
     bool frontend_enabled = true;
+    bool fail_next_execute = false;
     std::string avd_name = "Pixel_9_API_37";
     std::optional<uint32_t> registered_chip_id = 7;
 
@@ -130,6 +131,11 @@ std::unique_ptr<NetsimModemClient> MakeClientWithFakeState(
                         return ::grpc::Status(::grpc::StatusCode::INTERNAL,
                                               "Failed to execute action: Chip not found");
                     }
+                    if (state->fail_next_execute) {
+                        state->fail_next_execute = false;
+                        return ::grpc::Status(::grpc::StatusCode::UNAVAILABLE,
+                                              "Transient netsimd failure");
+                    }
                     state->executed_requests.push_back(req);
                     if (req.has_set_signal_strength()) {
                         state->cell.set_rssi(req.set_signal_strength().rssi());
@@ -174,7 +180,7 @@ std::unique_ptr<NetsimModemClient> MakeClientWithFakeState(
                                          std::move(cell_factory), std::move(frontend_factory)));
 }
 
-TEST(NetsimModemClientTest, GetCellInfoReadsLiveRegistrationAndSignalStrength) {
+TEST(NetsimModemClientTest, GetAndSetCellInfoRoundTripsAllSignalLevelsAndStatuses) {
     auto state = std::make_shared<FakeNetsimState>();
     auto client = MakeClientWithFakeState(state);
 
@@ -187,23 +193,74 @@ TEST(NetsimModemClientTest, GetCellInfoReadsLiveRegistrationAndSignalStrength) {
     EXPECT_EQ(initial->meterStatus, MeterStatus::METERED);
     EXPECT_EQ(initial->simStatus, SimStatus::PRESENT);
 
-    state->cell.set_voice_registration(::netsim::cell::RegistrationStatus::ROAMING);
-    state->cell.set_rssi(5);
-    auto updated = client->GetCellInfo();
-    ASSERT_TRUE(updated.ok()) << updated.status();
-    EXPECT_EQ(updated->voiceStatus, CellStatus::ROAMING);
-    EXPECT_EQ(updated->signalStrength, SignalStrength::POOR);
+    for (const SignalStrength level :
+         {SignalStrength::NONE_OR_UNKNOWN, SignalStrength::POOR, SignalStrength::MODERATE,
+          SignalStrength::GOOD, SignalStrength::GREAT}) {
+        CellInfo req;
+        req.standard = CellStandard::NR_5G;
+        req.voiceStatus = CellStatus::ROAMING;
+        req.dataStatus = CellStatus::SEARCHING;
+        req.signalStrength = level;
+        req.meterStatus = MeterStatus::TEMPORARILY_NOT_METERED;
+        req.simStatus = SimStatus::PRESENT;
+        req.identity.operatorLong = "测试_🚀_é";
+
+        auto res = client->SetCellInfo(req);
+        ASSERT_TRUE(res.ok()) << res.status();
+        EXPECT_EQ(res->signalStrength, level);
+        EXPECT_EQ(res->standard, CellStandard::NR_5G);
+        EXPECT_EQ(res->voiceStatus, CellStatus::ROAMING);
+        EXPECT_EQ(res->dataStatus, CellStatus::SEARCHING);
+        EXPECT_EQ(res->meterStatus, MeterStatus::TEMPORARILY_NOT_METERED);
+        EXPECT_EQ(res->identity.operatorLong, "测试_🚀_é");
+    }
+
+    // Verify we never triggered the SetOperator trap in netsimd.
+    for (const auto& exec_req : state->executed_requests) {
+        EXPECT_FALSE(exec_req.has_set_operator());
+    }
 }
 
-TEST(NetsimModemClientTest, EarlyBootReturnsDefaultCellInfoBeforeChipRegisters) {
+TEST(NetsimModemClientTest, EarlyBootCachesCellInfoAndSyncsWhenChipRegisters) {
     auto state = std::make_shared<FakeNetsimState>();
     state->registered_chip_id = std::nullopt;  // Guest radio HAL has not opened vport yet.
     auto client = MakeClientWithFakeState(state);
 
-    auto early = client->GetCellInfo();
-    ASSERT_TRUE(early.ok()) << early.status();
-    EXPECT_EQ(early->voiceStatus, CellStatus::HOME);
-    EXPECT_EQ(early->signalStrength, SignalStrength::GREAT);
+    CellInfo early_update;
+    early_update.voiceStatus = CellStatus::ROAMING;
+    early_update.rssi = 15;
+    auto updated = client->SetCellInfo(early_update);
+    ASSERT_TRUE(updated.ok()) << updated.status();
+    EXPECT_EQ(updated->voiceStatus, CellStatus::ROAMING);
+    EXPECT_EQ(updated->signalStrength, SignalStrength::GOOD);
+    EXPECT_EQ(updated->rssi, 15);
+
+    // Now guest radio HAL attaches and registers chip ID 12, but initial sync fails transiently.
+    state->registered_chip_id = 12;
+    state->fail_next_execute = true;
+    EXPECT_EQ(client->GetCellInfo().status().code(), absl::StatusCode::kUnavailable);
+
+    // Next call must retry pending_cell_info_sync_ instead of stranding it behind cached_chip_id_.
+    auto after_attach = client->GetCellInfo();
+    ASSERT_TRUE(after_attach.ok()) << after_attach.status();
+    EXPECT_EQ(after_attach->voiceStatus, CellStatus::ROAMING);
+    EXPECT_EQ(after_attach->signalStrength, SignalStrength::GOOD);
+    EXPECT_EQ(state->cell.rssi(), 15U);
+    EXPECT_FALSE(state->executed_requests.empty());
+
+    // Transient SetCellInfo failure while chip is already cached must also schedule resync.
+    state->fail_next_execute = true;
+    CellInfo cached_update;
+    cached_update.standard = CellStandard::NR_5G;
+    cached_update.voiceStatus = CellStatus::HOME;
+    cached_update.simStatus = SimStatus::NOT_PRESENT;
+    EXPECT_EQ(client->SetCellInfo(cached_update).status().code(), absl::StatusCode::kUnavailable);
+
+    auto resynced = client->GetCellInfo();
+    ASSERT_TRUE(resynced.ok()) << resynced.status();
+    EXPECT_EQ(resynced->standard, CellStandard::NR_5G);
+    EXPECT_EQ(resynced->voiceStatus, CellStatus::HOME);
+    EXPECT_EQ(resynced->simStatus, SimStatus::NOT_PRESENT);
 }
 
 TEST(NetsimModemClientTest, ReResolvesChipIdOnSnapshotRestoreOrGuestReconnect) {
@@ -211,14 +268,23 @@ TEST(NetsimModemClientTest, ReResolvesChipIdOnSnapshotRestoreOrGuestReconnect) {
     state->registered_chip_id = 7;
     auto client = MakeClientWithFakeState(state);
 
-    ASSERT_TRUE(client->GetCellInfo().ok());
+    CellInfo initial_update;
+    initial_update.voiceStatus = CellStatus::ROAMING;
+    ASSERT_TRUE(client->SetCellInfo(initial_update).ok());
 
-    // Simulate snapshot restore / guest radio reconnect assigning chip ID 42.
+    // Simulate snapshot restore / guest radio reconnect assigning chip ID 42 with reset defaults.
     state->registered_chip_id = 42;
-    state->cell.set_rssi(10);
-    auto res = client->GetCellInfo();
+    state->cell.set_voice_registration(::netsim::cell::RegistrationStatus::REGISTERED_HOME);
+    CellInfo update;
+    update.signalStrength = SignalStrength::MODERATE;
+    auto res = client->SetCellInfo(update);
     ASSERT_TRUE(res.ok()) << res.status();
+    EXPECT_EQ(res->voiceStatus, CellStatus::ROAMING);
     EXPECT_EQ(res->signalStrength, SignalStrength::MODERATE);
+    EXPECT_EQ(state->cell.voice_registration(), ::netsim::cell::RegistrationStatus::ROAMING);
+    EXPECT_EQ(state->cell.rssi(), 10U);
+    ASSERT_FALSE(state->executed_requests.empty());
+    EXPECT_EQ(state->executed_requests.back().id(), 42U);
 }
 
 TEST(NetsimModemClientTest, FallsBackToCellServiceListWhenFrontendDisabled) {

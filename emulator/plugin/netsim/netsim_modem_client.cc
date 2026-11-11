@@ -48,6 +48,7 @@ using SignalStrength = IModemSimulatorClient::SignalStrength;
 using SimStatus = IModemSimulatorClient::SimStatus;
 
 constexpr absl::Duration kDefaultRpcTimeout = absl::Seconds(2);
+constexpr uint32_t kUnknownBer = 99U;
 
 class GrpcNetsimTransport final : public NetsimModemClient::Transport {
   public:
@@ -92,6 +93,45 @@ CellInfo DefaultCellInfo() {
     };
 }
 
+// Maps abstract signal levels (0..4) to TS 27.007 RSSI indices (0..31) aligned with Android's
+// default signal bar thresholds:
+// 0 -> 0 (-113 dBm, 0 bars), 1 -> 5 (-103 dBm, 1 bar), 2 -> 10 (-93 dBm, 2 bars),
+// 3 -> 15 (-83 dBm, 3 bars), 4 -> 31 (-51 dBm, 4 bars).
+uint32_t SignalLevelToRssi(const SignalStrength level) {
+    switch (level) {
+    case SignalStrength::NONE_OR_UNKNOWN:
+        return 0U;
+    case SignalStrength::POOR:
+        return 5U;
+    case SignalStrength::MODERATE:
+        return 10U;
+    case SignalStrength::GOOD:
+        return 15U;
+    case SignalStrength::GREAT:
+        return 31U;
+    default:
+        return 0U;
+    }
+}
+
+::netsim::cell::RegistrationStatus ToNetsimRegistration(const CellStatus status) {
+    switch (status) {
+    case CellStatus::HOME:
+        return ::netsim::cell::RegistrationStatus::REGISTERED_HOME;
+    case CellStatus::ROAMING:
+        return ::netsim::cell::RegistrationStatus::ROAMING;
+    case CellStatus::SEARCHING:
+        return ::netsim::cell::RegistrationStatus::SEARCHING;
+    case CellStatus::DENIED:
+        return ::netsim::cell::RegistrationStatus::DENIED;
+    case CellStatus::UNREGISTERED:
+        return ::netsim::cell::RegistrationStatus::NOT_REGISTERED;
+    case CellStatus::UNKNOWN:
+    default:
+        return ::netsim::cell::RegistrationStatus::UNKNOWN;
+    }
+}
+
 CellStatus FromNetsimRegistration(const ::netsim::cell::RegistrationStatus status,
                                   const CellStatus fallback) {
     switch (status) {
@@ -114,6 +154,27 @@ CellStatus FromNetsimRegistration(const ::netsim::cell::RegistrationStatus statu
     }
 }
 
+::netsim::cell::SetNetworkTechnology::RadioTechnology ToNetsimRadioTech(
+        const CellStandard standard) {
+    switch (standard) {
+    case CellStandard::GSM:
+    case CellStandard::HSCSD:
+    case CellStandard::GPRS:
+    case CellStandard::EDGE:
+    case CellStandard::UMTS:
+    case CellStandard::HSDPA:
+        return ::netsim::cell::SetNetworkTechnology::GSM;
+    case CellStandard::LTE:
+        return ::netsim::cell::SetNetworkTechnology::LTE;
+    case CellStandard::FULL:
+    case CellStandard::NR_5G:
+        return ::netsim::cell::SetNetworkTechnology::NR;
+    case CellStandard::UNKNOWN:
+    default:
+        return ::netsim::cell::SetNetworkTechnology::UNKNOWN;
+    }
+}
+
 }  // namespace
 
 NetsimModemClient::NetsimModemClient(std::string avd_name)
@@ -123,6 +184,15 @@ NetsimModemClient::NetsimModemClient(std::string avd_name, std::unique_ptr<Trans
         : avd_name_(std::move(avd_name))
         , transport_(std::move(transport))
         , cell_info_(DefaultCellInfo()) {}
+
+absl::Status NetsimModemClient::ExecuteAction(const uint32_t chip_id,
+                                              ::netsim::cell::ExecuteCellRequest request) {
+    request.set_id(chip_id);
+    ASSIGN_OR_RETURN(auto stub, transport_->CellStub());
+    ASSIGN_OR_RETURN(auto context, transport_->NewContext(kDefaultRpcTimeout));
+    ::google::protobuf::Empty response;
+    return GrpcStatusToAbslStatus(stub->Execute(context.get(), request, &response));
+}
 
 absl::StatusOr<::netsim::cell::Cell> NetsimModemClient::FetchCell(const uint32_t chip_id) {
     ASSIGN_OR_RETURN(auto stub, transport_->CellStub());
@@ -134,18 +204,65 @@ absl::StatusOr<::netsim::cell::Cell> NetsimModemClient::FetchCell(const uint32_t
     return response;
 }
 
+absl::Status NetsimModemClient::ApplyCellInfoActions(const uint32_t chip_id,
+                                                     const CellInfo& cell_info) {
+    if (cell_info.standard != CellStandard::UNKNOWN) {
+        ::netsim::cell::ExecuteCellRequest req;
+        req.mutable_set_network_technology()->set_tech(ToNetsimRadioTech(cell_info.standard));
+        RETURN_IF_ERROR(ExecuteAction(chip_id, std::move(req)));
+    }
+    if (cell_info.voiceStatus != CellStatus::UNKNOWN) {
+        ::netsim::cell::ExecuteCellRequest req;
+        req.mutable_set_voice_registration()->set_status(
+                ToNetsimRegistration(cell_info.voiceStatus));
+        RETURN_IF_ERROR(ExecuteAction(chip_id, std::move(req)));
+    }
+    if (cell_info.dataStatus != CellStatus::UNKNOWN) {
+        ::netsim::cell::ExecuteCellRequest req;
+        req.mutable_set_data_registration()->set_status(ToNetsimRegistration(cell_info.dataStatus));
+        RETURN_IF_ERROR(ExecuteAction(chip_id, std::move(req)));
+    }
+    if (cell_info.rssi.has_value()) {
+        ::netsim::cell::ExecuteCellRequest req;
+        req.mutable_set_signal_strength()->set_rssi(static_cast<uint32_t>(*cell_info.rssi));
+        req.mutable_set_signal_strength()->set_ber(kUnknownBer);
+        RETURN_IF_ERROR(ExecuteAction(chip_id, std::move(req)));
+    } else if (cell_info.signalStrength.has_value()) {
+        ::netsim::cell::ExecuteCellRequest req;
+        req.mutable_set_signal_strength()->set_rssi(SignalLevelToRssi(*cell_info.signalStrength));
+        req.mutable_set_signal_strength()->set_ber(kUnknownBer);
+        RETURN_IF_ERROR(ExecuteAction(chip_id, std::move(req)));
+    }
+    if (cell_info.simStatus != SimStatus::UNKNOWN) {
+        ::netsim::cell::ExecuteCellRequest req;
+        req.mutable_set_sim_status()->set_state((cell_info.simStatus == SimStatus::NOT_PRESENT)
+                                                        ? ::netsim::cell::SetSimStatus::ABSENT
+                                                        : ::netsim::cell::SetSimStatus::PRESENT);
+        RETURN_IF_ERROR(ExecuteAction(chip_id, std::move(req)));
+    }
+    return absl::OkStatus();
+}
+
 absl::StatusOr<NetsimModemClient::ResolvedChip> NetsimModemClient::ResolveCellularChipId() {
+    const auto sync_not_in_progress = +[](const bool* in_progress) { return !*in_progress; };
+
+    std::optional<uint32_t> discovered_id;
+    bool from_cache = false;
     {
         const absl::MutexLock lock(mutex_);
-        if (cached_chip_id_.has_value()) {
+        mutex_.Await(absl::Condition(sync_not_in_progress, &cell_info_sync_in_progress_));
+        if (cached_chip_id_.has_value() && !pending_cell_info_sync_) {
             return ResolvedChip{.chip_id = *cached_chip_id_, .from_cache = true};
+        }
+        if (cached_chip_id_.has_value()) {
+            discovered_id = *cached_chip_id_;
+            from_cache = true;
         }
     }
 
-    std::optional<uint32_t> discovered_id;
     bool try_cell_list_fallback = avd_name_.empty();
 
-    if (!avd_name_.empty()) {
+    if (!discovered_id.has_value() && !avd_name_.empty()) {
         ASSIGN_OR_RETURN(auto frontend_stub, transport_->FrontendStub());
         ASSIGN_OR_RETURN(auto context, transport_->NewContext(kDefaultRpcTimeout));
         const ::google::protobuf::Empty req;
@@ -190,12 +307,40 @@ absl::StatusOr<NetsimModemClient::ResolvedChip> NetsimModemClient::ResolveCellul
                 absl::StrCat("No cellular chip registered in netsimd for AVD '", avd_name_, "'."));
     }
 
+    bool sync_needed = false;
+    CellInfo pending_info;
+    uint64_t sync_generation = 0;
     {
         const absl::MutexLock lock(mutex_);
-        cached_chip_id_ = *discovered_id;
+        mutex_.Await(absl::Condition(sync_not_in_progress, &cell_info_sync_in_progress_));
+        if (pending_cell_info_sync_) {
+            sync_needed = true;
+            cell_info_sync_in_progress_ = true;
+            pending_info = cell_info_;
+            sync_generation = cell_info_generation_;
+        } else {
+            cached_chip_id_ = *discovered_id;
+        }
     }
 
-    return ResolvedChip{.chip_id = *discovered_id, .from_cache = false};
+    if (sync_needed) {
+        const absl::Status sync_status = ApplyCellInfoActions(*discovered_id, pending_info);
+        const absl::MutexLock lock(mutex_);
+        cell_info_sync_in_progress_ = false;
+        if (!sync_status.ok()) {
+            cached_chip_id_ = std::nullopt;
+            pending_cell_info_sync_ = true;
+            return sync_status;
+        }
+        if (cell_info_generation_ == sync_generation) {
+            pending_cell_info_sync_ = false;
+            cached_chip_id_ = *discovered_id;
+        } else {
+            pending_cell_info_sync_ = true;
+        }
+    }
+
+    return ResolvedChip{.chip_id = *discovered_id, .from_cache = from_cache};
 }
 
 absl::Status NetsimModemClient::WithCellularChip(
@@ -222,16 +367,37 @@ absl::Status NetsimModemClient::WithCellularChip(
         const absl::MutexLock lock(mutex_);
         if (cached_chip_id_ == resolved.chip_id) {
             cached_chip_id_ = std::nullopt;
+            pending_cell_info_sync_ = true;
+            ++cell_info_generation_;
         }
     }
     ASSIGN_OR_RETURN(const ResolvedChip re_resolved, ResolveCellularChipId());
     return action_fn(re_resolved.chip_id);
 }
 
-absl::StatusOr<CellInfo> NetsimModemClient::SetCellInfo(const CellInfo& /*cell_info*/) {
-    return absl::UnimplementedError(
-            "Failed to execute setCellInfo in NetsimModemClient: SetCellInfo is not implemented "
-            "yet.");
+absl::StatusOr<CellInfo> NetsimModemClient::SetCellInfo(const CellInfo& cell_info) {
+    CellInfo merged;
+    {
+        const absl::MutexLock lock(mutex_);
+        cell_info_.MergeFrom(cell_info);
+        merged = cell_info_;
+        ++cell_info_generation_;
+    }
+
+    const absl::Status status = WithCellularChip([this, &merged](const uint32_t chip_id) {
+        return ApplyCellInfoActions(chip_id, merged);
+    });
+    if (!status.ok()) {
+        const absl::MutexLock lock(mutex_);
+        cached_chip_id_ = std::nullopt;
+        pending_cell_info_sync_ = true;
+        ++cell_info_generation_;
+        if (absl::IsNotFound(status)) {
+            return merged;
+        }
+        return status;
+    }
+    return GetCellInfo();
 }
 
 absl::StatusOr<CellInfo> NetsimModemClient::GetCellInfo() {

@@ -70,6 +70,8 @@ class NetsimModemClient final : public ::goldfish::modem_simulator::IModemSimula
     };
 
     absl::StatusOr<ResolvedChip> ResolveCellularChipId() ABSL_LOCKS_EXCLUDED(mutex_);
+    absl::Status ApplyCellInfoActions(uint32_t chip_id, const CellInfo& cell_info);
+    absl::Status ExecuteAction(uint32_t chip_id, ::netsim::cell::ExecuteCellRequest request);
     absl::StatusOr<::netsim::cell::Cell> FetchCell(uint32_t chip_id);
     absl::Status WithCellularChip(absl::FunctionRef<absl::Status(uint32_t)> action_fn)
             ABSL_LOCKS_EXCLUDED(mutex_);
@@ -80,6 +82,9 @@ class NetsimModemClient final : public ::goldfish::modem_simulator::IModemSimula
     mutable absl::Mutex mutex_;
     std::optional<uint32_t> cached_chip_id_ ABSL_GUARDED_BY(mutex_);
     CellInfo cell_info_ ABSL_GUARDED_BY(mutex_);
+    bool pending_cell_info_sync_ ABSL_GUARDED_BY(mutex_) = false;
+    bool cell_info_sync_in_progress_ ABSL_GUARDED_BY(mutex_) = false;
+    uint64_t cell_info_generation_ ABSL_GUARDED_BY(mutex_) = 0;
 };
 
 }  // namespace goldfish::netsim
