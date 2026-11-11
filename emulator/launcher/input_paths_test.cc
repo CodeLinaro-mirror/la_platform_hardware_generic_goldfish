@@ -156,10 +156,49 @@ TEST_F(InputPathsTest, ResolveSystemImagePaths) {
                          ResolveSystemImagePaths({sysimg_dir}, opts, /*android_build=*/false));
 
     EXPECT_EQ(paths.build_properties, sysimg_dir / "build.prop");
+    EXPECT_EQ(paths.kernel_image, sysimg_dir / "kernel-ranchu");
     EXPECT_EQ(paths.system_image, sysimg_dir / "system.img");
     EXPECT_EQ(paths.data_dir, sysimg_dir / "data");
     EXPECT_TRUE(paths.skins_dir.empty());
     EXPECT_EQ(paths.kernel_cmdline, sysimg_dir / "kernel_cmdline.txt");
+}
+
+TEST_F(InputPathsTest, ResolveSystemImagePathsFallsBackToKernelRanchu64) {
+    fs::path sysimg_dir = tmp_->Path() / "sysimg_x86";
+    tmp_->MakeSubDir("sysimg_x86/data");
+
+    WriteToFile(sysimg_dir / "build.prop", "");
+    WriteToFile(sysimg_dir / "advancedFeatures.ini", "");
+    WriteToFile(sysimg_dir / "kernel-ranchu-64", "");
+    WriteToFile(sysimg_dir / "ramdisk.img", "");
+    WriteToFile(sysimg_dir / "system.img", "");
+
+    AndroidOptions opts = {};
+    // 1. Falls back to kernel-ranchu-64 when kernel-ranchu is absent (API 27-31 32-bit x86 images).
+    {
+        ASSERT_OK_AND_ASSIGN(auto paths,
+                             ResolveSystemImagePaths({sysimg_dir}, opts, /*android_build=*/false));
+        EXPECT_EQ(paths.kernel_image, sysimg_dir / "kernel-ranchu-64");
+    }
+
+    // 2. Checks modern kernel-ranchu first when present.
+    WriteToFile(sysimg_dir / "kernel-ranchu", "");
+    {
+        ASSERT_OK_AND_ASSIGN(auto paths,
+                             ResolveSystemImagePaths({sysimg_dir}, opts, /*android_build=*/false));
+        EXPECT_EQ(paths.kernel_image, sysimg_dir / "kernel-ranchu");
+    }
+
+    // 3. Explicit -kernel flag overrides both.
+    const fs::path custom_kernel = tmp_->Path() / "custom_kernel";
+    WriteToFile(custom_kernel, "");
+    std::string custom_kernel_str = custom_kernel.string();
+    opts.kernel = custom_kernel_str.data();
+    {
+        ASSERT_OK_AND_ASSIGN(auto paths,
+                             ResolveSystemImagePaths({sysimg_dir}, opts, /*android_build=*/false));
+        EXPECT_EQ(paths.kernel_image, custom_kernel);
+    }
 }
 
 TEST_F(InputPathsTest, ResolveSystemImagePathsWithSkinsDir) {
