@@ -16,9 +16,11 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 
@@ -96,6 +98,32 @@ absl::StatusOr<std::unique_ptr<android::emulation::control::BlockingEmulatorGrpc
     }
 }
 
+// Captures a weak_ptr to grpc_client rather than calling get_connected_netsim_grpc_client() so
+// off-BQL callers (gRPC worker threads, globalEventLoop timers, telnet console) never walk QEMU's
+// BQL-guarded QOM tree via object_resolve_type_unambiguous().
+::goldfish::telnet::NetsimConnectionProvider::ClientFactory MakeNetsimClientFactory(
+        std::weak_ptr<android::emulation::control::BlockingEmulatorGrpcClient> weak_client,
+        std::string endpoint) {
+    return [weak_client = std::move(weak_client), endpoint = std::move(endpoint)]()
+                   -> absl::StatusOr<std::shared_ptr<
+                           android::emulation::control::BlockingEmulatorGrpcClient>> {
+        auto locked_client = weak_client.lock();
+        if (!locked_client) {
+            return absl::UnavailableError(absl::StrCat(
+                    "Failed to acquire netsimd gRPC client for endpoint '", endpoint,
+                    "': netsim-connection device has been unrealized. Verify that the emulator is "
+                    "still running."));
+        }
+        if (locked_client->GetConnectionState() !=
+            android::emulation::control::ConnectionState::kConnected) {
+            return absl::UnavailableError(absl::StrCat(
+                    "Failed to acquire netsimd gRPC client for endpoint '", endpoint,
+                    "': client is not connected. Verify that netsimd is running and reachable."));
+        }
+        return locked_client;
+    };
+}
+
 #define TYPE_NETSIM_CONNECTION "netsim-connection"
 #define NETSIM_CONNECTION_DEV(obj) OBJECT_CHECK(NetsimConnectionDev, (obj), TYPE_NETSIM_CONNECTION)
 #define NETSIM_CONNECTION_DEVICE_GET_CLASS(obj) \
@@ -119,8 +147,10 @@ void netsim_connection_realize(DeviceState* dev, Error** errp) {
         nc->data->grpc_client = *std::move(client);
         // Note: netsim-connection is sequenced before the grpc device in launch_qemu.cc,
         // ensuring AvdUniverse has the verified endpoint when grpc_realize writes discovery.
+        std::string avd_display_name;
         if (auto* avd = goldfish::avd::GetNullableAvd()) {
             avd->SetNetsimEndpoint(nc->data->endpoint);
+            avd_display_name = avd->Props().avd_display_name;
         } else {
             LOG(WARNING)
                     << "netsim-connection: AvdUniverse is not initialized; unable to register "
@@ -132,10 +162,9 @@ void netsim_connection_realize(DeviceState* dev, Error** errp) {
         }
         VLOG(1) << "netsim_connection_realize: connected to netsim successfully";
         ::goldfish::telnet::NetsimConnectionProvider::Register(
-                []() { return get_connected_netsim_grpc_client(); },
-                []() -> std::string {
-                    auto avd = goldfish::avd::GetNullableAvd();
-                    return avd ? avd->Props().avd_display_name : "";
+                MakeNetsimClientFactory(nc->data->grpc_client, nc->data->endpoint),
+                [avd_display_name = std::move(avd_display_name)]() -> std::string {
+                    return avd_display_name;
                 });
     }
 }
