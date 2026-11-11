@@ -11,6 +11,7 @@
 
 #include "android/base/system.h"
 #include "android/cmdline_definitions.h"
+#include "android/goldfish/constants.h"
 
 namespace android::goldfish {
 
@@ -25,6 +26,10 @@ absl::Status AdbDevice::initialize(const EmulatorConfig& emulator) {
 }
 
 std::vector<std::string> AdbDevice::getQemuParameters(const EmulatorConfig& emulator) const {
+    const int api_level = emulator.avd().ApiLevel();
+    if (api_level > 0 && api_level < kVirtioVsockMinApiLevel) {
+        return {};
+    }
     std::string_view monitor = emulator.opts().monitor_adb ? ",monitor=true" : "";
     return {"-device", absl::StrCat("virtio-goldfish-adb,host_port=", mPort, monitor)};
 }
