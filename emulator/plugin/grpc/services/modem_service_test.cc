@@ -85,13 +85,72 @@ TEST_F(ModemServiceTest, SetCellInfo) {
 
     ::goldfish::modem_simulator::IModemSimulatorClient::CellInfo mock_response;
     mock_response.standard = ::goldfish::modem_simulator::IModemSimulatorClient::CellStandard::LTE;
+    mock_response.signalStrength =
+            ::goldfish::modem_simulator::IModemSimulatorClient::SignalStrength::GREAT;
 
-    EXPECT_CALL(*client_, SetCellInfo(_)).WillOnce(Return(mock_response));
+    EXPECT_CALL(*client_, SetCellInfo(_))
+            .WillOnce([&mock_response](
+                              const goldfish::modem_simulator::IModemSimulatorClient::CellInfo&
+                                      passed) {
+                EXPECT_FALSE(passed.signalStrength.has_value());
+                EXPECT_FALSE(passed.rssi.has_value());
+                return mock_response;
+            });
 
-    auto status = service_->setCellInfo(&context, &request, &response);
+    const auto status = service_->setCellInfo(&context, &request, &response);
 
     EXPECT_TRUE(status.ok());
     EXPECT_EQ(response.cell_standard(), CellInfo::CELL_STANDARD_LTE);
+    EXPECT_TRUE(response.has_cell_signal_strength());
+    EXPECT_EQ(response.cell_signal_strength().level(), CellSignalStrength::SIGNAL_STRENGTH_GREAT);
+}
+
+TEST_F(ModemServiceTest, SetCellInfoValidatesRssiRange) {
+    ::grpc::ServerContext context;
+    CellInfo bad_request;
+    bad_request.mutable_cell_signal_strength()->set_rssi(42);
+    CellInfo response;
+
+    EXPECT_CALL(*client_, SetCellInfo(_)).Times(0);
+    const auto bad_status = service_->setCellInfo(&context, &bad_request, &response);
+    EXPECT_EQ(bad_status.error_code(), ::grpc::StatusCode::INVALID_ARGUMENT);
+    EXPECT_THAT(bad_status.error_message(), HasSubstr("42"));
+    EXPECT_THAT(bad_status.error_message(), HasSubstr("0..31 or 99"));
+
+    CellInfo good_request;
+    good_request.mutable_cell_signal_strength()->set_rssi(15);
+    goldfish::modem_simulator::IModemSimulatorClient::CellInfo mock_response;
+    mock_response.signalStrength =
+            goldfish::modem_simulator::IModemSimulatorClient::SignalStrength::GOOD;
+    EXPECT_CALL(*client_, SetCellInfo(_))
+            .WillOnce([&mock_response](
+                              const goldfish::modem_simulator::IModemSimulatorClient::CellInfo&
+                                      passed) {
+                EXPECT_EQ(passed.rssi, 15);
+                return mock_response;
+            });
+    const auto good_status = service_->setCellInfo(&context, &good_request, &response);
+    EXPECT_TRUE(good_status.ok()) << good_status.error_message();
+    EXPECT_EQ(response.cell_signal_strength().level(), CellSignalStrength::SIGNAL_STRENGTH_GOOD);
+
+    goldfish::modem_simulator::IModemSimulatorClient::CellInfo merged;
+    merged.MergeFrom({.rssi = 15});
+    EXPECT_EQ(merged.rssi, 15);
+    EXPECT_EQ(merged.signalStrength,
+              goldfish::modem_simulator::IModemSimulatorClient::SignalStrength::GOOD);
+
+    // Self-merge must be idempotent and preserve rssi when both fields are populated.
+    merged.MergeFrom(merged);
+    EXPECT_EQ(merged.rssi, 15);
+    EXPECT_EQ(merged.signalStrength,
+              goldfish::modem_simulator::IModemSimulatorClient::SignalStrength::GOOD);
+
+    merged.MergeFrom(
+            {.signalStrength =
+                     goldfish::modem_simulator::IModemSimulatorClient::SignalStrength::POOR});
+    EXPECT_FALSE(merged.rssi.has_value());
+    EXPECT_EQ(merged.signalStrength,
+              goldfish::modem_simulator::IModemSimulatorClient::SignalStrength::POOR);
 }
 
 TEST_F(ModemServiceTest, GetCellInfoWithUnicodeIdentity) {
@@ -102,6 +161,7 @@ TEST_F(ModemServiceTest, GetCellInfoWithUnicodeIdentity) {
     ::goldfish::modem_simulator::IModemSimulatorClient::CellInfo mock_response;
     mock_response.standard = ::goldfish::modem_simulator::IModemSimulatorClient::CellStandard::GSM;
     mock_response.identity.operatorLong = "测试_🚀_é";
+    mock_response.identity.operatorShort = "";
 
     EXPECT_CALL(*client_, GetCellInfo()).WillOnce(Return(mock_response));
 
@@ -110,6 +170,8 @@ TEST_F(ModemServiceTest, GetCellInfoWithUnicodeIdentity) {
     EXPECT_TRUE(status.ok());
     EXPECT_EQ(response.cell_standard(), CellInfo::CELL_STANDARD_GSM);
     EXPECT_EQ(response.cell_identity().operatoralphalong().value(), "测试_🚀_é");
+    EXPECT_TRUE(response.cell_identity().has_operatoralphashort());
+    EXPECT_EQ(response.cell_identity().operatoralphashort().value(), "");
 }
 
 TEST_F(ModemServiceTest, CreateUpdateDeleteAndListCalls) {

@@ -342,7 +342,13 @@ absl::StatusOr<CellInfo> ModemSimulatorClient::SetCellInfo(const CellInfo& ci) {
         RETURN_IF_ERROR(SetVoiceStatus(socket, ci.voiceStatus));
     }
 
-    RETURN_IF_ERROR(SetSignalStrength(socket, ci.signalStrength));
+    std::optional<SignalStrength> signal = ci.signalStrength;
+    if (!signal.has_value() && ci.rssi.has_value()) {
+        signal = RssiToSignalStrength(*ci.rssi);
+    }
+    if (signal.has_value()) {
+        RETURN_IF_ERROR(SetSignalStrength(socket, *signal));
+    }
 
     FlushModemSocket(socket);
     return ci;
