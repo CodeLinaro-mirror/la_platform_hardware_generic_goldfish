@@ -433,6 +433,26 @@ TEST_F(AvdTest, CpuArchitecture) {
     {
         ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("x86_avd"));
         EXPECT_EQ(avd->Arch(), Avd::CpuArchitecture::kX86);
+        EXPECT_EQ(avd->Abi(), "x86_64");
+    }
+
+    auto x86_32_avd_dir = CreateTestAvd("x86_32_avd", "android-27", 27);
+    WriteToFile(x86_32_avd_dir / "config.ini",
+                "abi.type=x86\ntarget=android-27\nimage.sysdir.1=sysimg");
+    WriteToFile(paths_.sdk_directory / "sysimg" / "build.prop",
+                "ro.system.build.version.sdk=27\nro.product.cpu.abi=x86");
+    {
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("x86_32_avd"));
+        EXPECT_EQ(avd->Arch(), Avd::CpuArchitecture::kX86);
+        EXPECT_EQ(avd->Abi(), "x86");
+    }
+
+    // Also infers kX86 from ro.product.cpu.abi=x86 when abi.type is absent in config.ini.
+    WriteToFile(x86_32_avd_dir / "config.ini", "target=android-27\nimage.sysdir.1=sysimg");
+    {
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("x86_32_avd"));
+        EXPECT_EQ(avd->Arch(), Avd::CpuArchitecture::kX86);
+        EXPECT_EQ(avd->Abi(), "x86");
     }
 
     auto arm_avd_dir = CreateTestAvd("arm_avd", "android-30", 30);
@@ -444,6 +464,12 @@ TEST_F(AvdTest, CpuArchitecture) {
         ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("arm_avd"));
         EXPECT_EQ(avd->Arch(), Avd::CpuArchitecture::kArm);
     }
+
+    // Rejects mismatched config.ini abi.type=x86 against arm64-v8a build.prop.
+    WriteToFile(x86_32_avd_dir / "config.ini",
+                "abi.type=x86\ntarget=android-27\nimage.sysdir.1=sysimg");
+    EXPECT_THAT(LoadAvd("x86_32_avd"), StatusIs(absl::StatusCode::kInvalidArgument,
+                                                testing::HasSubstr("Architecture mismatch")));
 
     auto unknown_avd_dir = CreateTestAvd("unknown_avd", "android-30", 30);
     WriteToFile(unknown_avd_dir / "config.ini",

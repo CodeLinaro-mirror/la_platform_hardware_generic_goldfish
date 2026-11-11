@@ -312,8 +312,15 @@ absl::StatusOr<SystemImagePaths> ResolveSystemImagePaths(const std::vector<fs::p
 
     if (opts.kernel) {
         ASSIGN_OR_RETURN(paths.kernel_image, CheckExists(opts.kernel, "override kernel image"));
+    } else if (auto kernel = Search(search_paths, "kernel-ranchu", "kernel image"); kernel.ok()) {
+        paths.kernel_image = *std::move(kernel);
+    } else if (auto kernel64 = Search(search_paths, "kernel-ranchu-64", "64-bit kernel image");
+               kernel64.ok()) {
+        // Legacy 32-bit x86 system images (API 27-31) package their 64-bit kernel as
+        // kernel-ranchu-64 instead of kernel-ranchu.
+        paths.kernel_image = *std::move(kernel64);
     } else {
-        ASSIGN_OR_RETURN(paths.kernel_image, Search(search_paths, "kernel-ranchu", "kernel image"));
+        return kernel.status();
     }
 
     if (opts.ramdisk) {

@@ -218,7 +218,7 @@ struct BuildProp {
     std::string Abi() const { return build_ini.GetString("ro.product.cpu.abi", "unknown"); }
     Avd::CpuArchitecture Arch() const {
         auto abi = Abi();
-        if (abi == "x86_64") {
+        if (abi == "x86_64" || abi == "x86") {
             return Avd::CpuArchitecture::kX86;
         } else if (abi == "arm64-v8a") {
             return Avd::CpuArchitecture::kArm;
