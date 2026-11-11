@@ -13,10 +13,13 @@
  * limitations under the License.
  */
 
+#pragma once
+
 #include <vulkan/vulkan.h>
 
 namespace goldfish::gvk::util {
 
+const char* VkResultToString(VkResult);
 void LogVkResult(const char* funcName, VkResult);
 
 }  // namespace goldfish::gvk::util
