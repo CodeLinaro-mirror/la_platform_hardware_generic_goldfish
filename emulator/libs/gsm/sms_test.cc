@@ -193,4 +193,47 @@ TEST(CalculateGsm7NumPdus, basic) {
     EXPECT_EQ(CalculateGsm7NumPdus("ab~cd"sv, 3), 3);
 }
 
+TEST(SmsPdusFromUtf8, SupportsUnicodeSurrogatePairs) {
+    const absl::StatusOr<std::vector<SmsPdu>> pdus =
+            SmsPdusFromUtf8("+16505551212"sv, "测试_🚀_é"sv);
+
+    ASSERT_TRUE(pdus.ok()) << pdus.status();
+    ASSERT_EQ(pdus->size(), 1U);
+    EXPECT_THAT(parsing::BinToHex((*pdus)[0].data),
+                ::testing::EndsWith("00080e6d4b8bd5005fd83dde80005f00e9"));
+}
+
+TEST(SmsPdusFromUtf8, MultipartUtf16NeverSplitsSurrogatePair) {
+    // 66 BMP codepoints (indices 0..65) + 1 astral emoji (2 UTF-16 units at indices 66..67,
+    // straddling the 67-unit multipart limit) + 4 BMP codepoints = 72 UTF-16 units total.
+    std::string msg(66, 'a');
+    msg += "🚀";
+    msg += "测试ab";
+
+    const absl::StatusOr<std::vector<SmsPdu>> pdus = SmsPdusFromUtf8("+16505551212"sv, msg);
+
+    ASSERT_TRUE(pdus.ok()) << pdus.status();
+    ASSERT_EQ(pdus->size(), 2U);
+    // First PDU has SMS-SUBMIT + UDHI (0x41), UDL = 6 UDH + 132 payload bytes = 138 (0x8a), and
+    // must not end with the high surrogate 0xd83d.
+    EXPECT_THAT(parsing::BinToHex((*pdus)[0].data),
+                ::testing::StartsWith("0041000b916105551512f200088a050003000201"));
+    EXPECT_THAT(parsing::BinToHex((*pdus)[0].data), ::testing::Not(::testing::EndsWith("d83d")));
+    // Second PDU starts its payload immediately after UDH with the intact 🚀 (d83dde80).
+    EXPECT_THAT(parsing::BinToHex((*pdus)[1].data),
+                ::testing::EndsWith("000812050003000202d83dde806d4b8bd500610062"));
+}
+
+TEST(SmsPdusFromUtf8, RejectsMalformedUtf8WithInvalidArgument) {
+    const absl::StatusOr<std::vector<SmsPdu>> truncated =
+            SmsPdusFromUtf8("+16505551212"sv, "\xF0\x9F"sv);
+    ASSERT_FALSE(truncated.ok());
+    EXPECT_EQ(truncated.status().code(), absl::StatusCode::kInvalidArgument);
+
+    const absl::StatusOr<std::vector<SmsPdu>> overlong =
+            SmsPdusFromUtf8("+16505551212"sv, "\xC0\xAF"sv);
+    ASSERT_FALSE(overlong.ok());
+    EXPECT_EQ(overlong.status().code(), absl::StatusCode::kInvalidArgument);
+}
+
 }  // namespace goldfish::gsm
