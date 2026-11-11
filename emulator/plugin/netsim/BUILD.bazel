@@ -1,3 +1,4 @@
+load("@aemu//tools/clang_tidy:defs.bzl", "clang_tidy_test")
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 
 cc_library(
@@ -127,4 +128,60 @@ cc_test(
         "//emulator/libs/test:googletest_main",
         "@abseil-cpp//absl/status",
     ],
+)
+
+cc_library(
+    name = "netsim_modem_client",
+    srcs = ["netsim_modem_client.cc"],
+    hdrs = ["include/goldfish/netsim/netsim_modem_client.h"],
+    includes = ["include"],
+    local_defines = select({
+        "@platforms//os:windows": ["NOGDI"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//visibility:public"],
+    deps = [
+        "//emulator/libs/grpc_client",
+        "//emulator/libs/grpc_utils:absl_translate",
+        "//emulator/libs/status_macros",
+        "//emulator/modem_simulator:i_modem_simulator_client",
+        "//emulator/telnet:netsim_connection_provider",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/functional:function_ref",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
+        "@goldfish_prebuilts_common//netsim:netsimd_cc_grpc",
+        "@grpc//:grpc++",
+    ],
+)
+
+cc_test(
+    name = "netsim_modem_client_test",
+    size = "small",
+    srcs = ["netsim_modem_client_test.cc"],
+    local_defines = select({
+        "@platforms//os:windows": ["NOGDI"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":netsim_modem_client",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
+        "@goldfish_prebuilts_common//netsim:netsimd_cc_grpc",
+        "@grpc//:grpc++",
+    ],
+)
+
+clang_tidy_test(
+    name = "tidy",
+    targets = [
+        ":netsim_modem_client",
+        ":netsim_modem_client_test",
+    ],
+    tidy_config_file = "//:clang_tidy_config",
 )
