@@ -36,6 +36,7 @@
 #include "goldfish/devices/sensor/sensor_device.h"
 #include "goldfish/devices/unix_pipe/unix_pipe.h"
 #include "goldfish/display/abstract_multi_display.h"
+#include "goldfish/legacy/adb_qemud_service.h"
 #include "goldfish/metrics/metrics_reporter.h"
 #include "goldfish/metrics/perf_stat_reporter.h"
 #include "goldfish/metrics/snapshot_metrics.h"
@@ -140,6 +141,7 @@ struct AvdExtendedUniverse : public AvdUniverse {
     std::unique_ptr<::android::emulation::control::keyboard::QemuKeyboardSink> keyboard_sink_;
     std::shared_ptr<::goldfish::grpc::v2::InputDispatcher> input_dispatcher_;
     DisplayEventSubscription input_display_subscription_;
+    std::shared_ptr<legacy::AdbQemudService> adb_qemud_service_;
     VMChangeStateEntry* vm_state_entry_ = nullptr;
     bool snapshot_loaded_ = false;
     // Created with the universe (before any boot-complete or snapshot-load

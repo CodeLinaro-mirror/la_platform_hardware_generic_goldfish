@@ -268,4 +268,11 @@ TEST(AvdInfoDeviceTest, OmitsUnknownHostTimezone) {
                 Not(HasSubstr(",timezone=")));
 }
 
+TEST(AvdInfoDeviceTest, PassesMonitorAdbWhenEnabled) {
+    std::string monitor_adb = "1";
+    const AndroidOptions opts{.monitor_adb = monitor_adb.data()};
+    EXPECT_THAT(GetAvdStartProperties(opts, std::nullopt, /*factory_boot=*/false),
+                HasSubstr(",monitor_adb=true,"));
+}
+
 }  // namespace android::goldfish::test

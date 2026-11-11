@@ -1,0 +1,86 @@
+load("@aemu//tools/clang_tidy:defs.bzl", "clang_tidy_test")
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "adb_pipe",
+    srcs = [
+        "adb_qemud_pipe_plug.cc",
+        "adb_qemud_service.cc",
+    ],
+    hdrs = [
+        "include/goldfish/legacy/adb_qemud_pipe_plug.h",
+        "include/goldfish/legacy/adb_qemud_service.h",
+    ],
+    includes = [
+        "include",
+    ],
+    deps = [
+        "//emulator/libs/async:async_api",
+        "//emulator/libs/async:libuv_sockets",
+        "//emulator/libs/network",
+        "//emulator/plugin/adb-vsock/host",
+        "//emulator/plugin/adb-vsock/logger",
+        "//emulator/plugin/hal/connector:cable",
+        "//emulator/plugin/hal/connector:connector_registry",
+        "//emulator/plugin/hal/plug:hal_plug",
+        "//emulator/plugin/vsock_goldfish:vsock_port_fwd_internal",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/synchronization",
+    ],
+)
+
+alias(
+    name = "adb_qemud_pipe_plug",
+    actual = ":adb_pipe",
+)
+
+cc_test(
+    name = "adb_qemud_pipe_plug_test",
+    size = "small",
+    srcs = ["adb_qemud_pipe_plug_test.cc"],
+    deps = [
+        ":adb_pipe",
+        "//emulator/libs/archive:DequeArchive",
+        "//emulator/libs/async:async_api",
+        "//emulator/libs/async:libuv_event_loop",
+        "//emulator/libs/async:libuv_sockets",
+        "//emulator/libs/async:threaded_event_loop",
+        "//emulator/libs/network",
+        "//emulator/libs/status_macros:status_matcher_macros",
+        "//emulator/libs/test:googletest_main",
+        "//emulator/plugin/adb-vsock/logger",
+        "//emulator/plugin/hal/connector:cable",
+        "//emulator/plugin/hal/connector:connector_registry_impl",
+        "//emulator/plugin/hal/plug:fake_vsock",
+        "//emulator/plugin/legacy/common:fake_guest_memory",
+        "//emulator/plugin/legacy/goldfish_gpu:fake_goldfish_gpu",
+        "//emulator/plugin/legacy/goldfish_pipe",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
+        "@googletest//:gtest",
+    ],
+)
+
+clang_tidy_test(
+    name = "tidy",
+    targets = [
+        ":adb_pipe",
+    ],
+    tidy_config_file = "//:clang_tidy_config",
+)
+
+clang_tidy_test(
+    name = "tidy_tests",
+    targets = [
+        ":adb_qemud_pipe_plug_test",
+    ],
+    tidy_config_file = "//:clang_tidy_config",
+)

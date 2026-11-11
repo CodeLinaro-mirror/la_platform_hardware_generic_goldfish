@@ -41,6 +41,8 @@
 #include "goldfish/avd/gralloc_impl.h"
 #include "goldfish/devices/vehicle/vehicle_device.h"
 #include "goldfish/display/abstract_multi_display.h"
+#include "goldfish/legacy/adb_qemud_pipe_plug.h"
+#include "goldfish/legacy/adb_qemud_service.h"
 #include "goldfish/snapshot/snapshot_store.h"
 #include "goldfish/system/qemu_virtual_clock.h"
 #include "goldfish/tools/aemu_version.h"
@@ -258,6 +260,15 @@ absl::Status AvdExtendedUniverse::Initialize() {
     DEVS::unix_pipe::IUnixPipe::RegisterDevice(&avd_universe.test_tools_connector_registry,
                                                client_loop, qemu_loop.get());
 
+    if (avd_props.avd_api > 0 && avd_props.avd_api < android::goldfish::kVirtioVsockMinApiLevel &&
+        avd_props.adb_port > 0) {
+        avd_universe.adb_qemud_service_ = legacy::AdbQemudService::Create(
+                client_loop, static_cast<uint16_t>(avd_props.adb_port), avd_props.serial_number,
+                avd_props.monitor_adb);
+        legacy::RegisterAdbQemudService(registry, client_loop, qemu_loop.get(),
+                                        avd_universe.adb_qemud_service_);
+    }
+
     avd_universe.multi_display = display::IMultiDisplay::Create(
             client_loop, qemu_loop.get(),
             avd_universe.GetSensorsPhysicalModel().GetFoldableConfig());
@@ -293,6 +304,11 @@ absl::Status AvdExtendedUniverse::Initialize() {
 AvdExtendedUniverse::~AvdExtendedUniverse() {
     metrics_ping_timer.reset();
     perf_stat_reporter_task.reset();
+
+    if (adb_qemud_service_) {
+        adb_qemud_service_->Shutdown();
+        adb_qemud_service_.reset();
+    }
 
     goldfish::vsock::clear();
 

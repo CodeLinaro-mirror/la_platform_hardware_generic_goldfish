@@ -105,6 +105,10 @@ absl::Status AvdInfoDevice::initialize(const EmulatorConfig& emulator) {
         params.emplace_back("icc_profile", icc_profile);
     }
 
+    if (emulator.opts().monitor_adb) {
+        params.emplace_back("monitor_adb", "true");
+    }
+
     // The plugin sets it as the timezone of the guest.
     if (const std::optional<std::string> timezone = GetTimezoneToSet(emulator, factory_boot_);
         timezone.has_value()) {
