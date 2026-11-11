@@ -52,23 +52,26 @@ struct ModemSimulatorClient : public IModemSimulatorClient {
 
   private:
     struct ModemCall {
-        ModemCall(cuttlefish::SharedFD);
+        explicit ModemCall(cuttlefish::SharedFD);
         ~ModemCall();
 
-        void UpdateState(ModemCallState);
-        ModemCallState GetState() const;
+        void UpdateState(ModemCallState) ABSL_LOCKS_EXCLUDED(mtx_);
+        ModemCallState GetState() const ABSL_LOCKS_EXCLUDED(mtx_);
 
       private:
-        static constexpr size_t kMaxRequestSize = 2;
+        static constexpr size_t kMaxRequestSize = 256;
 
-        bool ProcessCallData(const cuttlefish::SharedFD& socket, std::string& requestBuf);
-        bool ProcessRequest(std::string request);
+        bool ProcessCallData(const cuttlefish::SharedFD& socket, std::string& requestBuf)
+                ABSL_LOCKS_EXCLUDED(mtx_);
+        bool ProcessRequest(std::string request) ABSL_LOCKS_EXCLUDED(mtx_);
 
         ModemCallState state_ ABSL_GUARDED_BY(mtx_) = ModemCallState::ACTIVE;
         cuttlefish::SharedFD cancelator_;
         std::thread socketThread_;
         mutable absl::Mutex mtx_;
     };
+
+    void PruneHungUpCallsLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mtx_);
 
     CellInfo cell_info_ ABSL_GUARDED_BY(mtx_);
     absl::flat_hash_map<std::string, std::unique_ptr<ModemCall>> calls_ ABSL_GUARDED_BY(mtx_);

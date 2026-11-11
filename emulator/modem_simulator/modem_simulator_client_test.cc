@@ -21,6 +21,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <csignal>
 #include <memory>
 #include <string>
@@ -32,6 +33,7 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 
+#include "common/libs/fs/shared_buf.h"
 #include "common/libs/fs/shared_fd.h"
 #include "common/libs/fs/shared_select.h"
 
@@ -112,11 +114,38 @@ class FakeModemServer {
         return payload;
     }
 
+    void SendToLatestConnection(std::string_view data,
+                                absl::Duration timeout = absl::Seconds(5)) ABSL_LOCKS_EXCLUDED(mu_) {
+        const auto has_ready_conn = +[](FakeModemServer* self)
+                                            ABSL_EXCLUSIVE_LOCKS_REQUIRED(self->mu_) {
+            return !self->connections_.empty() &&
+                   self->connections_.back().payload.find('\r') != std::string::npos;
+        };
+        const bool ok = mu_.LockWhenWithTimeout(absl::Condition(has_ready_conn, this), timeout);
+        cuttlefish::SharedFD conn;
+        if (ok) {
+            conn = connections_.back().fd;
+        }
+        mu_.Unlock();
+        ASSERT_TRUE(ok) << "Timed out waiting for active call connection handshake";
+        cuttlefish::WriteAll(conn, data);
+    }
+
+    void CloseLatestConnection() ABSL_LOCKS_EXCLUDED(mu_) {
+        {
+            const absl::MutexLock lock(mu_);
+            ASSERT_FALSE(connections_.empty());
+            connections_.back().pending_close = true;
+        }
+        cancel_writer_->Write("w", 1);
+    }
+
   private:
     struct ConnectionState {
         cuttlefish::SharedFD fd;
         std::string payload;
         bool eof = false;
+        bool pending_close = false;
     };
 
     void RunSelectLoop() ABSL_LOCKS_EXCLUDED(mu_) {
@@ -133,6 +162,10 @@ class FakeModemServer {
                 }
                 for (size_t i = 0; i < connections_.size(); ++i) {
                     auto& conn = connections_[i];
+                    if (conn.pending_close && !conn.eof) {
+                        conn.fd->Close();
+                        conn.eof = true;
+                    }
                     if (!conn.eof) {
                         read_set.Set(conn.fd);
                         active_fds.emplace_back(i, conn.fd);
@@ -148,7 +181,11 @@ class FakeModemServer {
                 continue;
             }
             if (read_set.IsSet(cancel_reader_)) {
-                break;
+                char cmd = '\0';
+                (void)cancel_reader_->Read(&cmd, 1);
+                if (cmd == 'q') {
+                    break;
+                }
             }
             if (read_set.IsSet(server_)) {
                 cuttlefish::SharedFD conn = cuttlefish::SharedFD::Accept(*server_);
@@ -239,6 +276,57 @@ TEST(ModemSimulatorClientTest, GetCellInfoReturnsDefaultAndRoundTripsSetCellInfo
     const std::string second_payload = server.WaitForClosedConnectionPayload(1);
     EXPECT_THAT(second_payload, HasSubstr("AT+REMOTEREG: 5\r"));
     EXPECT_THAT(second_payload, HasSubstr("AT+REMOTESIGNAL: 48\r"));
+}
+
+TEST(ModemSimulatorClientTest, GuestCallStateUpdatesAndHangupPrunesActiveCalls) {
+    FakeModemServer server;
+    ModemSimulatorClient client(server.port());
+    const Call call = {
+        .number = "+15551234567",
+        .direction = CallDirection::INBOUND,
+    };
+
+    auto created = client.CreateCall(call);
+    ASSERT_TRUE(created.ok()) << created.status();
+    EXPECT_EQ(created->state, CallState::ACTIVE);
+
+    // Guest places call on hold (AT+REMOTECALL=1,...).
+    server.SendToLatestConnection("AT+REMOTECALL=1,0,0,\"5554\",0\r\n");
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto calls = client.ListCalls();
+        ASSERT_TRUE(calls.ok());
+        if (!calls->empty() && (*calls)[0].state == CallState::HELD) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    auto held_calls = client.ListCalls();
+    ASSERT_TRUE(held_calls.ok());
+    ASSERT_EQ(held_calls->size(), 1U);
+    EXPECT_EQ((*held_calls)[0].state, CallState::HELD);
+
+    // Guest hangs up (AT+REMOTECALL=6,... + remote socket close).
+    server.SendToLatestConnection("AT+REMOTECALL=6,0,0,\"5554\",0\r\n");
+    server.CloseLatestConnection();
+
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto calls = client.ListCalls();
+        ASSERT_TRUE(calls.ok());
+        if (calls->empty()) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    auto after_hangup = client.ListCalls();
+    ASSERT_TRUE(after_hangup.ok());
+    EXPECT_TRUE(after_hangup->empty());
+
+    // Re-calling the same number after guest hangup must succeed, and host DeleteCall succeeds.
+    auto recreated = client.CreateCall(call);
+    ASSERT_TRUE(recreated.ok()) << recreated.status();
+    EXPECT_TRUE(client.DeleteCall(call).ok());
 }
 
 TEST(ModemSimulatorClientTest, UpdateCallUnspecifiedStateReturnsInvalidArgument) {
