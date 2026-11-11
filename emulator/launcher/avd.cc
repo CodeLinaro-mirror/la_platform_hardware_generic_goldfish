@@ -255,6 +255,28 @@ struct BuildProp {
     }
     int64_t Timestamp() const { return build_ini.GetInt64("ro.build.date.utc", 0); }
 
+    std::string Type() const {
+        using namespace std::literals;
+        for (const auto prop : {"ro.build.type"sv, "ro.system.build.type"sv}) {
+            if (std::string v = build_ini.GetString(prop); !v.empty()) {
+                return v;
+            }
+        }
+        const std::string flavor = build_ini.GetString("ro.build.flavor");
+        for (const auto suffix : {"-userdebug"sv, "-eng"sv, "-user"sv}) {
+            if (absl::EndsWith(flavor, suffix)) {
+                return std::string(suffix.substr(1));
+            }
+        }
+        const std::string fingerprint = Fingerprint();
+        for (const auto token : {":userdebug/"sv, ":eng/"sv, ":user/"sv}) {
+            if (absl::StrContains(fingerprint, token)) {
+                return std::string(token.substr(1, token.size() - 2));
+            }
+        }
+        return "unknown";
+    }
+
     std::string Flavor() const { return build_ini.GetString("ro.build.flavor", "unknown"); }
 
     std::string ProductName() const {
@@ -422,6 +444,7 @@ class FileBackedAvd : public Avd {
     std::string BuildId() const override { return build_ini_.Id(); }
     std::string BuildFingerprint() const override { return build_ini_.Fingerprint(); }
     int64_t BuildTimestamp() const override { return build_ini_.Timestamp(); }
+    std::string BuildType() const override { return build_ini_.Type(); }
     std::string BuildFlavor() const override { return build_ini_.Flavor(); }
     std::string BuildProductName() const override { return build_ini_.ProductName(); }
     std::string BuildNumber() const override { return build_ini_.Number(); }

@@ -298,6 +298,7 @@ class LauncherTest : public testing::Test {
         EXPECT_CALL(*avd, GetLastRunQemuVersion()).WillRepeatedly(Return(std::optional<int>(10)));
         EXPECT_CALL(*avd, Hw()).WillRepeatedly(testing::ReturnRef(hw));
         EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(testing::Return(kVirtioReadyApiLevel));
+        EXPECT_CALL(*avd, BuildType()).WillRepeatedly(testing::Return("userdebug"));
 
         system_image_paths.system_image = temp_dir / "system.img";
         system_image_paths.vendor_image = temp_dir / "vendor.img";
@@ -802,6 +803,73 @@ TEST_F(LauncherTest, EscapesCommasInLogcatOutputAndAvdName) {
     RunLauncher(std::move(avd));
 
     trigger.join();
+}
+
+TEST_F(LauncherTest, LogcatOutputAllowedOnEngBuild) {
+    char logcat_output[] = "/tmp/eng_logcat.txt";
+    opts.logcat_output = logcat_output;
+    auto avd = CreateMockAvd();
+    EXPECT_CALL(*avd, BuildType()).WillRepeatedly(Return("eng"));
+
+    EmulatorPorts ports{.serial_number = 5554, .adb_port = 5555};
+    ChardevEndpoints chardev_endpoints;
+    LaunchQemu emulator{EmulatorConfig{ports,
+                                       chardev_endpoints,
+                                       {},
+                                       user_paths,
+                                       emulator_paths,
+                                       *avd,
+                                       opts,
+                                       feature_flags,
+                                       gpu_selection}};
+
+    absl::ScopedMockLog mock_log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(mock_log, Log(absl::LogSeverity::kError, _, testing::HasSubstr("-logcat-output")))
+            .Times(0);
+    mock_log.StartCapturingLogs();
+
+    auto launch_config = emulator.launch_config();
+    mock_log.StopCapturingLogs();
+
+    ASSERT_TRUE(launch_config.ok()) << launch_config.status();
+    EXPECT_THAT(launch_config->args, testing::Contains("file,id=forhvc1,path=/tmp/eng_logcat.txt"));
+    EXPECT_THAT(launch_config->args, testing::Not(testing::Contains("null,id=forhvc1")));
+}
+
+TEST_F(LauncherTest, LogcatOutputLogsErrorAndSkipsFileChardevOnUserBuild) {
+    char logcat_output[] = "/tmp/user_logcat.txt";
+    opts.logcat_output = logcat_output;
+    auto avd = CreateMockAvd();
+    EXPECT_CALL(*avd, BuildType()).WillRepeatedly(Return("user"));
+
+    EmulatorPorts ports{.serial_number = 5554, .adb_port = 5555};
+    ChardevEndpoints chardev_endpoints;
+    LaunchQemu emulator{EmulatorConfig{ports,
+                                       chardev_endpoints,
+                                       {},
+                                       user_paths,
+                                       emulator_paths,
+                                       *avd,
+                                       opts,
+                                       feature_flags,
+                                       gpu_selection}};
+
+    absl::ScopedMockLog mock_log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(mock_log, Log(absl::LogSeverity::kError, _,
+                              testing::AllOf(testing::HasSubstr("-logcat-output"),
+                                             testing::HasSubstr("'user' system image"),
+                                             testing::HasSubstr("'userdebug' and 'eng'"),
+                                             testing::HasSubstr("adb logcat"))))
+            .Times(1);
+    mock_log.StartCapturingLogs();
+
+    auto launch_config = emulator.launch_config();
+    mock_log.StopCapturingLogs();
+
+    ASSERT_TRUE(launch_config.ok()) << launch_config.status();
+    EXPECT_THAT(launch_config->args, testing::Contains("null,id=forhvc1"));
+    EXPECT_THAT(launch_config->args,
+                testing::Not(testing::Contains(testing::HasSubstr("file,id=forhvc1"))));
 }
 
 TEST_F(LauncherTest, ShutsDownDirectlyWhenNoEmulatorProcess) {

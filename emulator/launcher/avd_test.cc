@@ -1122,4 +1122,48 @@ TEST_F(AvdTest, PrepareWritableStateWipeDataPreservesActiveLocks) {
     EXPECT_FALSE(base::file::exists(userdata_qcow));
 }
 
+TEST_F(AvdTest, BuildType) {
+    CreateTestAvd("type_avd", "android-35", 35);
+    const fs::path build_prop = paths_.sdk_directory / "sysimg" / "build.prop";
+
+    WriteToFile(build_prop, "ro.system.build.version.sdk=35\nro.product.cpu.abi=x86_64");
+    {
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("type_avd"));
+        EXPECT_EQ(avd->BuildType(), "unknown");
+    }
+
+    WriteToFile(build_prop,
+                "ro.build.type=user\nro.system.build.type=userdebug\n"
+                "ro.system.build.version.sdk=35\nro.product.cpu.abi=x86_64");
+    {
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("type_avd"));
+        EXPECT_EQ(avd->BuildType(), "user");
+    }
+
+    WriteToFile(build_prop,
+                "ro.system.build.type=eng\n"
+                "ro.system.build.version.sdk=35\nro.product.cpu.abi=x86_64");
+    {
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("type_avd"));
+        EXPECT_EQ(avd->BuildType(), "eng");
+    }
+
+    WriteToFile(build_prop,
+                "ro.build.flavor=sdk_gphone64_x86_64-user\n"
+                "ro.system.build.version.sdk=35\nro.product.cpu.abi=x86_64");
+    {
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("type_avd"));
+        EXPECT_EQ(avd->BuildType(), "user");
+    }
+
+    WriteToFile(build_prop,
+                "ro.build.fingerprint=google/sdk_gphone64_x86_64/emu64x:15/AP3A/12345:userdebug/"
+                "dev-keys\n"
+                "ro.system.build.version.sdk=35\nro.product.cpu.abi=x86_64");
+    {
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("type_avd"));
+        EXPECT_EQ(avd->BuildType(), "userdebug");
+    }
+}
+
 }  // namespace android::goldfish::avd

@@ -58,6 +58,13 @@
 #include "wifi_device.h"
 
 namespace android::goldfish {
+namespace {
+
+bool SupportsVirtconsoleLogcat(std::string_view build_type) {
+    return build_type == "userdebug" || build_type == "eng";
+}
+
+}  // namespace
 
 absl::Status LaunchQemu::addDevices() {
     // Device are initialized in order of appearance
@@ -118,17 +125,28 @@ absl::Status LaunchQemu::addDevices() {
         "-chardev",
         "null,id=forhvc0",
     });
-    if (o.logcat_output) {
-        // virtio logcat consoles, note that order matters here!
-        addDevice<ParameterList>(std::initializer_list<std::string>{
-            // Actual logcat location.
-            "-device", "virtconsole,chardev=forhvc1,name=logcat", "-chardev",
-            absl::StrCat("file,id=forhvc1,path=", Device::EscapeQemuOptionValue(o.logcat_output))});
-    } else {
-        addDevice<ParameterList>(std::initializer_list<std::string>{
-            // Actual logcat location.
-            "-device", "virtconsole,chardev=forhvc1,name=logcat", "-chardev", "null,id=forhvc1"});
+    std::string logcat_chardev = "null,id=forhvc1";
+    if (o.logcat_output != nullptr && *o.logcat_output != '\0') {
+        const std::string build_type = a.BuildType();
+        if (SupportsVirtconsoleLogcat(build_type)) {
+            logcat_chardev = absl::StrCat("file,id=forhvc1,path=",
+                                          Device::EscapeQemuOptionValue(o.logcat_output));
+        } else {
+            ABSL_LOG(ERROR)
+                    << "Ignoring '-logcat-output " << o.logcat_output << "': AVD '" << a.Name()
+                    << "' uses a '" << build_type
+                    << "' system image, which disables virtconsole logcat output; "
+                       "'-logcat-output' is only supported on 'userdebug' and 'eng' images "
+                       "(use 'adb logcat' instead, or switch to a 'userdebug' / 'eng' image).";
+        }
     }
+    addDevice<ParameterList>(std::initializer_list<std::string>{
+        // Actual logcat location.
+        "-device",
+        "virtconsole,chardev=forhvc1,name=logcat",
+        "-chardev",
+        std::move(logcat_chardev),
+    });
 
     addDevice<ParameterList>(
             std::initializer_list<std::string>{"-serial", o.show_kernel ? "stdio" : "null"});
