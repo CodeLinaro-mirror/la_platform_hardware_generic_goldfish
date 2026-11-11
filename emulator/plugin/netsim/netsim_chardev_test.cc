@@ -35,6 +35,8 @@ extern "C" {
 // IWYU pragma: begin_keep
 #include "qemu/osdep.h"
 #include "chardev/char.h"
+#include "migration/snapshot.h"
+#include "qemu/main-loop.h"
 #include "qemu/error-report.h"
 #include "qom/object.h"
 // IWYU pragma: end_keep
@@ -121,6 +123,12 @@ class NetsimChardevTest : public ::testing::Test {
     void SetUp() override {
         GetFakeEnv() = FakeChardevEnv{};
         fake_qemu_reset();
+        fake_qemu_set_bql_tracking(true);
+        bql_lock();
+        netsim_chardev_register_types();
+        GetFakeEnv()
+                .types.at("chardev-netsim")
+                .class_init(reinterpret_cast<ObjectClass*>(&chr_class_), nullptr);
     }
 
     void TearDown() override {
@@ -133,69 +141,113 @@ class NetsimChardevTest : public ::testing::Test {
         fake_qemu_reset();
     }
 
+    void CreateChardev(const std::string& type) {
+        const TypeInfo& info = GetFakeEnv().types.at(type);
+        storage_ = std::make_unique<uint8_t[]>(info.instance_size);
+        std::memset(storage_.get(), 0, info.instance_size);
+        chr_ = reinterpret_cast<Chardev*>(storage_.get());
+        chr_->label = label_.data();
+        info.instance_init(reinterpret_cast<Object*>(chr_));
+    }
+
+    static void FireLoad(QemuSnapshotPhase phase) {
+        QemuSnapshotProgress progress{};
+        progress.operation = QEMU_SNAPSHOT_OP_LOAD;
+        progress.phase = phase;
+        fake_qemu_fire_snapshot_progress(&progress);
+    }
+
+    ::goldfish::avd::FakeAvdUniverse fake_avd_;
+    ChardevClass chr_class_{};
     std::unique_ptr<uint8_t[]> storage_;
     std::string label_ = "cellular";
     Chardev* chr_ = nullptr;
 };
 
 TEST_F(NetsimChardevTest, ReusesTransportAcrossFeOpenToggleAndDeliversPackets) {
-    ::goldfish::avd::FakeAvdUniverse fake_avd;
     auto& env = GetFakeEnv();
+    CreateChardev("chardev-netsim-cellular");
 
-    netsim_chardev_register_types();
-    ChardevClass chr_class{};
-    env.types.at("chardev-netsim").class_init(reinterpret_cast<ObjectClass*>(&chr_class), nullptr);
-
-    const TypeInfo& cellular = env.types.at("chardev-netsim-cellular");
-    storage_ = std::make_unique<uint8_t[]>(cellular.instance_size);
-    std::memset(storage_.get(), 0, cellular.instance_size);
-    chr_ = reinterpret_cast<Chardev*>(storage_.get());
-    chr_->label = label_.data();
-    cellular.instance_init(reinterpret_cast<Object*>(chr_));
-
-    chr_class.chr_set_fe_open(chr_, 1);
+    chr_class_.chr_set_fe_open(chr_, 1);
     EXPECT_EQ(env.transport_create_count, 1);
-    ASSERT_EQ(env.guest_writes.size(), 1);
-    EXPECT_EQ(env.guest_writes[0], "+CFUN: 0\r\n");
+    EXPECT_TRUE(env.guest_writes.empty());
 
     const std::string partial_at = "AT+CG";
-    chr_class.chr_write(chr_, reinterpret_cast<const uint8_t*>(partial_at.data()),
-                        partial_at.size());
+    chr_class_.chr_write(chr_, reinterpret_cast<const uint8_t*>(partial_at.data()),
+                         partial_at.size());
     Packet stale_packet{'+', 'C', 'R', 'E', 'G', ':', ' ', '1', '\r', '\n'};
     EXPECT_FALSE(env.recv_cb(stale_packet));
-    EXPECT_EQ(env.guest_writes.size(), 1);
+    EXPECT_TRUE(env.guest_writes.empty());
     EXPECT_EQ(env.next_recv_count, 0);
 
-    chr_class.chr_set_fe_open(chr_, 0);
+    chr_class_.chr_set_fe_open(chr_, 0);
     EXPECT_EQ(env.next_recv_count, 1);
     fake_qemu_advance_ms(1);
-    EXPECT_EQ(env.guest_writes.size(), 1);
+    EXPECT_TRUE(env.guest_writes.empty());
     EXPECT_EQ(env.next_recv_count, 1);
 
-    chr_class.chr_set_fe_open(chr_, 1);
+    chr_class_.chr_set_fe_open(chr_, 1);
     EXPECT_EQ(env.transport_create_count, 1);
     EXPECT_EQ(env.transport_destroy_count, 0);
-    ASSERT_EQ(env.guest_writes.size(), 2);
-    EXPECT_EQ(env.guest_writes[1], "+CFUN: 0\r\n");
+    EXPECT_TRUE(env.guest_writes.empty());
 
     const std::string full_at = "AT+CFUN=1\r";
-    chr_class.chr_write(chr_, reinterpret_cast<const uint8_t*>(full_at.data()), full_at.size());
+    chr_class_.chr_write(chr_, reinterpret_cast<const uint8_t*>(full_at.data()), full_at.size());
     ASSERT_EQ(env.sent_packets.size(), 1);
     EXPECT_EQ(std::string(env.sent_packets[0].begin(), env.sent_packets[0].end()), "AT+CFUN=1\r");
 
     Packet incoming{'O', 'K', '\r', '\n'};
     EXPECT_FALSE(env.recv_cb(incoming));
-    EXPECT_EQ(env.guest_writes.size(), 2);
+    EXPECT_TRUE(env.guest_writes.empty());
     EXPECT_EQ(env.next_recv_count, 1);
 
     fake_qemu_advance_ms(1);
-    ASSERT_EQ(env.guest_writes.size(), 3);
+    ASSERT_EQ(env.guest_writes.size(), 1);
     EXPECT_EQ(env.guest_writes.back(), "OK\r\n");
     EXPECT_EQ(env.next_recv_count, 2);
 
     env.types.at("chardev-netsim").instance_finalize(reinterpret_cast<Object*>(chr_));
     chr_ = nullptr;
     EXPECT_EQ(env.transport_destroy_count, 1);
+}
+
+TEST_F(NetsimChardevTest, SnapshotLoadResetsGuestOnNextOpenOnly) {
+    auto& env = GetFakeEnv();
+    CreateChardev("chardev-netsim-cellular");
+
+    FireLoad(QEMU_SNAPSHOT_PHASE_PREPARING);
+    FireLoad(QEMU_SNAPSHOT_PHASE_COMPLETED);
+    chr_class_.chr_set_fe_open(chr_, 1);
+    ASSERT_EQ(env.guest_writes.size(), 1);
+    EXPECT_EQ(env.guest_writes[0], "+CFUN: 0\r\n");
+
+    chr_class_.chr_set_fe_open(chr_, 0);
+    chr_class_.chr_set_fe_open(chr_, 1);
+    EXPECT_EQ(env.guest_writes.size(), 1);
+}
+
+TEST_F(NetsimChardevTest, FailedSnapshotLoadDoesNotResetGuest) {
+    auto& env = GetFakeEnv();
+    CreateChardev("chardev-netsim-cellular");
+
+    FireLoad(QEMU_SNAPSHOT_PHASE_PREPARING);
+    FireLoad(QEMU_SNAPSHOT_PHASE_FAILED);
+    chr_class_.chr_set_fe_open(chr_, 1);
+    EXPECT_TRUE(env.guest_writes.empty());
+}
+
+TEST_F(NetsimChardevTest, SnapshotLoadSendsUwbDeviceStateError) {
+    auto& env = GetFakeEnv();
+    CreateChardev("chardev-netsim-uwb");
+
+    chr_class_.chr_set_fe_open(chr_, 1);
+    EXPECT_TRUE(env.guest_writes.empty());
+
+    chr_class_.chr_set_fe_open(chr_, 0);
+    FireLoad(QEMU_SNAPSHOT_PHASE_COMPLETED);
+    chr_class_.chr_set_fe_open(chr_, 1);
+    ASSERT_EQ(env.guest_writes.size(), 1);
+    EXPECT_EQ(env.guest_writes[0], std::string("\x60\x01\x00\x01\xff", 5));
 }
 
 }  // namespace

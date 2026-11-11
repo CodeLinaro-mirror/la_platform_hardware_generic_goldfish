@@ -33,6 +33,7 @@ extern "C" {
 #include "qemu/osdep.h"
 #include "qemu/main-loop.h"
 #include "chardev/char.h"
+#include "migration/snapshot.h"
 #include "qapi/error.h"
 #include "qapi/visitor.h"
 #include "qemu/error-report.h"
@@ -147,8 +148,7 @@ class UwbProtocol : public FramedProtocol {
 
   protected:
     size_t ParsePayloadLength(const std::vector<uint8_t>& header) const override {
-        uint8_t message_type =
-                (header[0] & UCI_MESSAGE_TYPE_MASK) >> UCI_MESSAGE_TYPE_SHIFT;
+        uint8_t message_type = (header[0] & UCI_MESSAGE_TYPE_MASK) >> UCI_MESSAGE_TYPE_SHIFT;
         if (message_type == UCI_MESSAGE_TYPE_DATA) {
             return absl::little_endian::Load16(&header[2]);
         }
@@ -323,12 +323,34 @@ struct NetsimChardevState {
     template <typename ProtocolFactory>
     NetsimChardevState(Object* obj, ProtocolFactory&& make_protocol)
             : incoming_bh(goldfish::qemu::MakeQemuBh(&netsim_chardev_bh, obj))
-            , protocol(make_protocol(parser_packet_queue)) {}
+            , protocol(make_protocol(parser_packet_queue)) {
+        DCHECK(bql_locked());
+        snapshot_progress_entry = add_snapshot_progress_handler(&OnSnapshotProgress, this);
+    }
 
-    // `transport` points back to `this` (via `nc->state` in its recv callback),
-    // which is why we need to `.reset()` it explicitly before destroying
-    // `incoming_mutex` and `incoming_packet`.
-    ~NetsimChardevState() { transport.reset(); }
+    ~NetsimChardevState() {
+        if (snapshot_progress_entry != nullptr) {
+            DCHECK(bql_locked());
+            del_snapshot_progress_handler(snapshot_progress_entry);
+        }
+        // `transport` points back to `this` (via `nc->state` in its recv callback),
+        // which is why we need to `.reset()` it explicitly before destroying
+        // `incoming_mutex` and `incoming_packet`.
+        transport.reset();
+    }
+
+    static void OnSnapshotProgress(void* opaque, const QemuSnapshotProgress* progress) {
+        if (progress == nullptr || progress->operation != QEMU_SNAPSHOT_OP_LOAD) {
+            return;
+        }
+        auto* state = static_cast<NetsimChardevState*>(opaque);
+        if (progress->phase == QEMU_SNAPSHOT_PHASE_COMPLETED) {
+            state->pending_snapshot_reset = true;
+        } else if (progress->phase == QEMU_SNAPSHOT_PHASE_PREPARING ||
+                   progress->phase == QEMU_SNAPSHOT_PHASE_FAILED) {
+            state->pending_snapshot_reset = false;
+        }
+    }
 
     const goldfish::qemu::QEMUBHPtr incoming_bh;
     std::vector<Packet> parser_packet_queue;
@@ -336,6 +358,9 @@ struct NetsimChardevState {
     std::unique_ptr<PacketTransport> transport;
     std::unique_ptr<Packet> incoming_packet ABSL_GUARDED_BY(incoming_mutex);
     absl::Mutex incoming_mutex;
+    QemuSnapshotProgressEntry* snapshot_progress_entry = nullptr;
+    // Stays armed until the next frontend open, which may be well after the load.
+    bool pending_snapshot_reset = false;
 };
 
 struct NetsimChardev {
@@ -438,8 +463,9 @@ void netsim_chardev_set_fe_open(Chardev* chr, int fe_open) {
 
     qemu_chr_be_event(chr, CHR_EVENT_OPENED);
 
-    // Send reset sequence to guest.
-    state->protocol->reset_guest(chr);
+    if (std::exchange(state->pending_snapshot_reset, false)) {
+        state->protocol->reset_guest(chr);
+    }
 }
 
 void netsim_chardev_bh(void* obj) {
