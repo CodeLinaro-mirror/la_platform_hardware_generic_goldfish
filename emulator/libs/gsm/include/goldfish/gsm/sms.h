@@ -19,6 +19,8 @@
 #include <vector>
 
 #include "absl/status/statusor.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 
 #include "goldfish/parsing/utf8_iterator.h"
 
@@ -49,6 +51,10 @@ absl::StatusOr<SmsAddress> ParseSmsAddress(std::string_view number);
 
 absl::StatusOr<std::vector<SmsPdu>> SmsPdusFromUtf8(std::string_view sender,
                                                     std::string_view message);
+
+absl::StatusOr<std::vector<SmsPdu>> SmsDeliverPdusFromUtf8(std::string_view sender,
+                                                           std::string_view message,
+                                                           absl::Time timestamp = absl::Now());
 
 absl::StatusOr<std::vector<SmsPdu>> SmsPdusFromBinary(std::vector<uint8_t> binary);
 
