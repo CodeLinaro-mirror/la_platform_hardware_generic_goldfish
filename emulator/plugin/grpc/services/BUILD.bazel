@@ -77,17 +77,26 @@ cc_library(
     srcs = ["modem_service.cc"],
     hdrs = ["include/android/emulation/control/incubating/modem_service.h"],
     includes = ["include"],
+    local_defines = select({
+        "@platforms//os:windows": ["NOGDI"],
+        "//conditions:default": [],
+    }),
     deps = [
         "//emulator/libs/async:async_api",
+        "//emulator/libs/eventing",
         "//emulator/libs/grpc_utils:absl_translate",
         "//emulator/libs/grpc_utils:async",
+        "//emulator/libs/grpc_utils:event-stream",
         "//emulator/libs/hardware_config",
         "//emulator/libs/parsing:hexbin",
         "//emulator/libs/shared_memory",
         "//emulator/libs/sockets",
         "//emulator/modem_simulator:i_modem_simulator_client",
+        "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
         "@aemu//protos/services/incubating/modem:modem_service_cc_grpc",
     ],
 )
@@ -96,9 +105,20 @@ cc_test(
     name = "modem_service_test",
     size = "small",
     srcs = ["modem_service_test.cc"],
+    local_defines = select({
+        "@platforms//os:windows": ["NOGDI"],
+        "//conditions:default": [],
+    }),
     deps = [
         ":modem_service",
+        "//emulator/libs/async:async_testing",
+        "//emulator/libs/async:libuv_event_loop",
+        "//emulator/libs/async:threaded_event_loop",
         "//emulator/libs/test:googletest_main",
+        "//emulator/plugin/grpc/services/v2:grpc_v2_service_test",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
     ],
 )
 
