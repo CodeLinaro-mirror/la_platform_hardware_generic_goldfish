@@ -93,15 +93,18 @@ struct VsockStream : public goldfish::devices::cable::ISocket {
     std::unique_ptr<IDataSniffer> dataSniffer;
     goldfish::SocketBuffer hostToGuestBuf;
     OnFlowControlEvent onFlowControlEvent;
+    VsockStream* prev_pending = nullptr;
+    VsockStream* next_pending = nullptr;
     const uint32_t guestPort;
     const uint32_t hostPort;
     uint32_t guestBufAlloc = 0;  // guest's buffer size
     uint32_t guestFwdCnt = 0;    // how much the guest received
     uint32_t hostSentCnt = 0;    // how much the host sent
     uint32_t hostFwdCnt = 0;     // how much the host received
-    uint8_t sendOpMask = 0;      // bitmask of OPs to send
+    uint8_t sendOpMask = 0;  // bitmask of OPs to send
     bool isConnected = false;
     bool producerEnabled = true;
+    bool in_pending_list = false;
 
     void SetOnFlowControlEvent(OnFlowControlEvent fce) override;
 
@@ -165,6 +168,26 @@ struct PlugOrSocketVisitor {
 };
 
 struct GoldfishVirtioVsockDevice {
+    struct VsockStreamComparer {
+        using is_transparent = void;
+
+        bool operator()(const VsockStream& lhs, const VsockStream& rhs) const {
+            return std::tie(lhs.guestPort, lhs.hostPort) < std::tie(rhs.guestPort, rhs.hostPort);
+        }
+
+        bool operator()(const VsockStreamKey& lhs, const VsockStream& rhs) const {
+            return std::tie(lhs.guestPort, lhs.hostPort) < std::tie(rhs.guestPort, rhs.hostPort);
+        }
+
+        bool operator()(const VsockStream& lhs, const VsockStreamKey& rhs) const {
+            return std::tie(lhs.guestPort, lhs.hostPort) < std::tie(rhs.guestPort, rhs.hostPort);
+        }
+    };
+
+    // IMPORTANT: std::set::erase
+    // Other iterators and references are not invalidated.
+    using Streams = std::set<VsockStream, VsockStreamComparer>;
+
     SocketPtr Connect(const uint32_t guestPort, PlugPtr plug) {
         DEBUG_MSG("this=%p, guestPort=%u plug=%p", this, guestPort, plug.get());
 
@@ -176,10 +199,72 @@ struct GoldfishVirtioVsockDevice {
 
         VsockStream& stream = const_cast<VsockStream&>(*streamI);
         stream.plug = std::move(NOT_NULL(plug));
-        stream.sendOp(VIRTIO_VSOCK_OP_REQUEST);
+        QueueStreamOpLocked(stream, VIRTIO_VSOCK_OP_REQUEST);
 
         sendPacketsAndNotifyLocked();
         return SocketPtr(&stream);
+    }
+
+    static size_t GetGuestAvailSize(const VsockStream& stream) {
+        const uint32_t in_flight_size = stream.hostSentCnt - stream.guestFwdCnt;
+        return stream.guestBufAlloc - std::min(in_flight_size, stream.guestBufAlloc);
+    }
+
+    void EnqueuePendingStreamLocked(VsockStream& stream)
+            ABSL_EXCLUSIVE_LOCKS_REQUIRED(mStateMutex) {
+        if (stream.in_pending_list) {
+            return;
+        }
+        stream.in_pending_list = true;
+        stream.prev_pending = pending_streams_tail;
+        stream.next_pending = nullptr;
+        if (pending_streams_tail) {
+            pending_streams_tail->next_pending = &stream;
+        } else {
+            pending_streams_head = &stream;
+        }
+        pending_streams_tail = &stream;
+    }
+
+    void RemovePendingStreamLocked(VsockStream& stream) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mStateMutex) {
+        DCHECK(stream.in_pending_list);
+        if (stream.prev_pending) {
+            stream.prev_pending->next_pending = stream.next_pending;
+        } else {
+            pending_streams_head = stream.next_pending;
+        }
+        if (stream.next_pending) {
+            stream.next_pending->prev_pending = stream.prev_pending;
+        } else {
+            pending_streams_tail = stream.prev_pending;
+        }
+        stream.prev_pending = nullptr;
+        stream.next_pending = nullptr;
+        stream.in_pending_list = false;
+    }
+
+    void RemoveMaybePendingStreamLocked(VsockStream& stream)
+            ABSL_EXCLUSIVE_LOCKS_REQUIRED(mStateMutex) {
+        if (stream.in_pending_list) {
+            RemovePendingStreamLocked(stream);
+        }
+    }
+
+    void QueueStreamOpLocked(VsockStream& stream, const enum virtio_vsock_op op)
+            ABSL_EXCLUSIVE_LOCKS_REQUIRED(mStateMutex) {
+        stream.sendOp(op);
+        EnqueuePendingStreamLocked(stream);
+    }
+
+    void EraseStreamLocked(Streams::const_iterator stream_i)
+            ABSL_EXCLUSIVE_LOCKS_REQUIRED(mStateMutex) {
+        RemoveMaybePendingStreamLocked(const_cast<VsockStream&>(*stream_i));
+        mStreams.erase(stream_i);
+    }
+
+    void EraseStreamLocked(VsockStream& stream) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mStateMutex) {
+        RemoveMaybePendingStreamLocked(stream);
+        mStreams.erase(stream);
     }
 
     void RecycleOneHostPort() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mStateMutex) {
@@ -233,6 +318,9 @@ struct GoldfishVirtioVsockDevice {
                 stream.setProducerEnabled(false);
             }
 
+            if (buffered_bytes > 0) {
+                EnqueuePendingStreamLocked(stream);
+            }
             sendPacketsAndNotifyLocked();
         }
     }
@@ -240,7 +328,7 @@ struct GoldfishVirtioVsockDevice {
     void unplugFromDevice(VsockStream& stream) {
         const absl::MutexLock lock(mStateMutex);
         recycleStreamLocked(stream, false, VIRTIO_VSOCK_OP_SHUTDOWN);
-        mStreams.erase(stream);
+        EraseStreamLocked(stream);
         sendPacketsAndNotifyLocked();
     }
 
@@ -249,6 +337,7 @@ struct GoldfishVirtioVsockDevice {
             ABSL_EXCLUSIVE_LOCKS_REQUIRED(mStateMutex) {
         DEBUG_MSG("this=%p stream=%p callOnUnplug=%d, sendOp=%d", this, &stream, callOnUnplug,
                   sendOp);
+        RemoveMaybePendingStreamLocked(stream);
 
         if (callOnUnplug) {
             const MutexUnlock unlock(mStateMutex);
@@ -298,7 +387,7 @@ struct GoldfishVirtioVsockDevice {
                                (portListenerI->second)(SocketPtr(&stream)))) {
                     stream.guestBufAlloc = hdr.buf_alloc;
                     stream.isConnected = true;
-                    stream.sendOp(VIRTIO_VSOCK_OP_RESPONSE);
+                    QueueStreamOpLocked(stream, VIRTIO_VSOCK_OP_RESPONSE);
 
                     {
                         const MutexUnlock unlock(mStateMutex);
@@ -307,7 +396,7 @@ struct GoldfishVirtioVsockDevice {
 
                     return true;
                 } else {
-                    mStreams.erase(streamI);
+                    EraseStreamLocked(streamI);
                     return false;
                 }
             } else {
@@ -377,6 +466,8 @@ struct GoldfishVirtioVsockDevice {
             }
         }
 
+        pending_streams_head = nullptr;
+        pending_streams_tail = nullptr;
         mStreams.clear();
         mHostEvents.clear();
         mOrphanPackets.clear();
@@ -438,6 +529,9 @@ struct GoldfishVirtioVsockDevice {
                 } else {
                     stream.guestBufAlloc = hdr.buf_alloc;
                     stream.guestFwdCnt = hdr.fwd_cnt;
+                    if (stream.hostToGuestBuf.Size() > 0 && GetGuestAvailSize(stream) > 0) {
+                        EnqueuePendingStreamLocked(stream);
+                    }
                     op = hdr.op;
                 }
 
@@ -453,12 +547,12 @@ struct GoldfishVirtioVsockDevice {
 
                 case VIRTIO_VSOCK_OP_RST:
                     recycleStreamLocked(stream, true, VIRTIO_VSOCK_OP_INVALID);
-                    mStreams.erase(streamI);
+                    EraseStreamLocked(streamI);
                     break;
 
                 case VIRTIO_VSOCK_OP_SHUTDOWN:
                     recycleStreamLocked(stream, true, VIRTIO_VSOCK_OP_SHUTDOWN);
-                    mStreams.erase(streamI);
+                    EraseStreamLocked(streamI);
                     break;
 
                 case VIRTIO_VSOCK_OP_CREDIT_UPDATE:
@@ -466,13 +560,13 @@ struct GoldfishVirtioVsockDevice {
                     break;
 
                 case VIRTIO_VSOCK_OP_CREDIT_REQUEST:
-                    stream.sendOp(VIRTIO_VSOCK_OP_CREDIT_UPDATE);
+                    QueueStreamOpLocked(stream, VIRTIO_VSOCK_OP_CREDIT_UPDATE);
                     break;
 
                 default:
                     DEBUG_MSG("unexpected op=%u", hdr.op);
                     recycleStreamLocked(stream, true, VIRTIO_VSOCK_OP_RST);
-                    mStreams.erase(streamI);
+                    EraseStreamLocked(streamI);
                     break;
                 }
             } else if (hdr.op != VIRTIO_VSOCK_OP_RST) {
@@ -496,13 +590,16 @@ struct GoldfishVirtioVsockDevice {
                           << ") than we sent (" << stream.hostSentCnt << ")";
 
                 recycleStreamLocked(stream, true, VIRTIO_VSOCK_OP_INVALID);
-                mStreams.erase(streamI);
+                EraseStreamLocked(streamI);
                 mStateMutex.unlock();
                 return nullptr;
             }
 
             stream.guestBufAlloc = hdr.buf_alloc;
             stream.guestFwdCnt = hdr.fwd_cnt;
+            if (stream.hostToGuestBuf.Size() > 0 && GetGuestAvailSize(stream) > 0) {
+                EnqueuePendingStreamLocked(stream);
+            }
             return &stream;
         } else {
             // onPacketReceiveRwEnd is not required if there is no stream
@@ -531,7 +628,7 @@ struct GoldfishVirtioVsockDevice {
 
             if (keepOpen) {
                 stream.hostFwdCnt += size;
-                stream.sendOp(VIRTIO_VSOCK_OP_CREDIT_UPDATE);
+                QueueStreamOpLocked(stream, VIRTIO_VSOCK_OP_CREDIT_UPDATE);
                 return 0;
             }
         }
@@ -544,7 +641,7 @@ struct GoldfishVirtioVsockDevice {
         if (eraseStream) {
             VsockStream& stream = *static_cast<VsockStream*>(streamPtr);
             recycleStreamLocked(stream, true, VIRTIO_VSOCK_OP_SHUTDOWN);
-            mStreams.erase(stream);
+            EraseStreamLocked(stream);
         }
         onTick();
         mStateMutex.unlock();  // see onPacketReceiveRwStart
@@ -573,8 +670,8 @@ struct GoldfishVirtioVsockDevice {
             }
         }
 
-        for (const VsockStream& cStream : mStreams) {
-            VsockStream& stream = const_cast<VsockStream&>(cStream);
+        while (pending_streams_head != nullptr) {
+            VsockStream& stream = *pending_streams_head;
             DCHECK(is_host_ahead(stream.hostSentCnt, stream.guestFwdCnt));
             const uint32_t in_flight_size = stream.hostSentCnt - stream.guestFwdCnt;
             size_t guestAvailSize =
@@ -643,9 +740,14 @@ struct GoldfishVirtioVsockDevice {
                     needNotify = true;
                 }
                 if (VirtIOVSockSendIsVqFull(sendResult)) {
+                    if (remaining_buf == 0) {
+                        RemovePendingStreamLocked(stream);
+                    }
                     return needNotify;
                 }
             }
+
+            RemovePendingStreamLocked(stream);
         }
 
         return needNotify;
@@ -828,6 +930,9 @@ struct GoldfishVirtioVsockDevice {
                     clearLocked();
                     return 1;
                 }
+                if (stream.sendOpMask != 0 || stream.hostToGuestBuf.Size() > 0) {
+                    EnqueuePendingStreamLocked(stream);
+                }
             } else {
                 // this stream does not support loading from
                 // a snapshot, send RST to the guest
@@ -852,32 +957,14 @@ struct GoldfishVirtioVsockDevice {
         return *static_cast<const GoldfishVirtioVsockDevice*>(ptr);
     }
 
-    struct VsockStreamComparer {
-        using is_transparent = void;
-
-        bool operator()(const VsockStream& lhs, const VsockStream& rhs) const {
-            return std::tie(lhs.guestPort, lhs.hostPort) < std::tie(rhs.guestPort, rhs.hostPort);
-        }
-
-        bool operator()(const VsockStreamKey& lhs, const VsockStream& rhs) const {
-            return std::tie(lhs.guestPort, lhs.hostPort) < std::tie(rhs.guestPort, rhs.hostPort);
-        }
-
-        bool operator()(const VsockStream& lhs, const VsockStreamKey& rhs) const {
-            return std::tie(lhs.guestPort, lhs.hostPort) < std::tie(rhs.guestPort, rhs.hostPort);
-        }
-    };
-
-    // IMPORTANT: std::set::erase
-    // Other iterators and references are not invalidated.
-    using Streams = std::set<VsockStream, VsockStreamComparer>;
-
     void* mQemuDev = nullptr;
     const GoldfishVirtIOVSockDevAPI* mQemuDevApi = nullptr;
     void* mParentStateArg = nullptr;
     int (*mParentStateSave)(const void*, IWriter&) = nullptr;
     int (*mParentStateLoad)(void*, IReader&) = nullptr;
     std::unordered_map<uint32_t, HostPortListener> mHostPortListeners ABSL_GUARDED_BY(mStateMutex);
+    VsockStream* pending_streams_head ABSL_GUARDED_BY(mStateMutex) = nullptr;
+    VsockStream* pending_streams_tail ABSL_GUARDED_BY(mStateMutex) = nullptr;
 
     // Everything below is snapshotted
     std::deque<uint32_t> mReturnedHostPorts ABSL_GUARDED_BY(mStateMutex);
