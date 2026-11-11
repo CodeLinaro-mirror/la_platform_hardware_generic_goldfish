@@ -1085,6 +1085,9 @@ TEST_F(LauncherTest, DefaultConfigUsesNetsimModem) {
     EXPECT_THAT(launch_config->args, testing::Contains("netsim-cellular,id=modem"));
     EXPECT_THAT(launch_config->args, testing::Contains("netsim-netdev,id=eth0,mode=cellular"));
     EXPECT_THAT(launch_config->args,
+                testing::Contains(testing::AllOf(testing::StartsWith("grpc,"),
+                                                 testing::HasSubstr("netsim_modem=true"))));
+    EXPECT_THAT(launch_config->args,
                 testing::Not(testing::Contains(testing::HasSubstr("socket,id=modem"))));
 }
 
@@ -1126,6 +1129,8 @@ TEST_F(LauncherTest, Api36UsesModemSimulatorEvenWithNetsim) {
             launch_config->args,
             testing::Contains(testing::HasSubstr("socket,id=modem,nodelay=on,reconnect-ms=100,")));
     EXPECT_THAT(launch_config->args, testing::Not(testing::Contains("netsim-cellular,id=modem")));
+    EXPECT_THAT(launch_config->args,
+                testing::Not(testing::Contains(testing::HasSubstr("netsim_modem=true"))));
     EXPECT_THAT(launch_config->args, testing::Contains(testing::HasSubstr("user,id=eth0")));
     EXPECT_THAT(launch_config->args, testing::Contains("netsim-bt,id=bluetooth"));
 }

@@ -147,4 +147,15 @@ TEST(Grpc, EscapesCommasInPaths) {
                                             emu.emulator_paths().launcher_directory.string())))));
 }
 
+TEST(Grpc, EnablesNetsimModemWhenRequested) {
+    EmulatorPorts ports{.serial_number = 5560};
+    FakeEmulator emu(std::move(ports), {});
+
+    GrpcDevice dev(/*netsim_cellular=*/true);
+    EXPECT_OK(dev.initialize(emu.config()));
+    EXPECT_THAT(
+            dev.getQemuParameters(emu.config()),
+            testing::ElementsAre(testing::Eq("-device"), testing::HasSubstr("netsim_modem=true")));
+}
+
 }  // namespace android::goldfish::test

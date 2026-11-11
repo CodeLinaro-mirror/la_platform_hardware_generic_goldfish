@@ -327,7 +327,7 @@ absl::Status LaunchQemu::addDevices() {
         // The webrtc device must be added before grpc, so it is realized *before* grpc
         // and unrealized *before* audio drivers.
         addDevice<ParameterList>(std::initializer_list<std::string>{"-device", "webrtc"});
-        addDevice<GrpcDevice>();
+        addDevice<GrpcDevice>(netsim_cellular);
     }
 
     // This should always be the last device, as it will finalize android emulator initialization.
