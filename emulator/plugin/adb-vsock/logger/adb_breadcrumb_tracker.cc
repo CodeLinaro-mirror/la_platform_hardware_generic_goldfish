@@ -88,6 +88,8 @@ void AdbBreadcrumbTracker::OnPacket(const AMessage& message, const char* data, b
         case kAdbClse:
             HandleClose(message, to_guest);
             break;
+        default:
+            break;
         }
 
         const uint64_t lookup_flow_id = GetLookupFlowId(message, to_guest);

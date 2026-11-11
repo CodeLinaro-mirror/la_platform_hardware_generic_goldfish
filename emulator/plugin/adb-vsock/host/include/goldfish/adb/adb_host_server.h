@@ -25,11 +25,11 @@ struct AdbHostServer {
     /**
      * @brief Notify the host server that an emulator instance is listening for connections.
      *
-     * @param adbEmulatorPort The localhost TCP port the emulator is listening on.
-     * @param adbClientPort The localhost TCP port the ADB server is listening on.
+     * @param adb_emulator_port The localhost TCP port the emulator is listening on.
+     * @param adb_client_port The localhost TCP port the ADB server is listening on.
      * @return True on success, false on error.
      */
-    static bool notify(int adbEmulatorPort, int adbClientPort = getClientPort());
+    static bool notify(int adb_emulator_port, int adb_client_port = getClientPort());
 
     /**
      * @brief Default ADB client port value.
@@ -46,15 +46,15 @@ struct AdbHostServer {
     /**
      * @brief Run a shell command on an emulator instance via the local ADB server.
      *
-     * @param shellCommand The shell command to execute.
-     * @param serialNumber The optional serial number of the emulator (e.g. 5554 for emulator-5554,
+     * @param shell_command The shell command to execute.
+     * @param serial_number The optional serial number of the emulator (e.g. 5554 for emulator-5554,
      * or 0 for any).
-     * @param adbClientPort The localhost TCP port the ADB server is listening on.
+     * @param adb_client_port The localhost TCP port the ADB server is listening on.
      * @return absl::OkStatus() on success, or an error Status (e.g. absl::UnauthenticatedError if
      * unauthorized).
      */
-    static absl::Status runShellCommand(const std::string& shellCommand, int serialNumber = 0,
-                                        int adbClientPort = getClientPort());
+    static absl::Status runShellCommand(const std::string& shell_command, int serial_number = 0,
+                                        int adb_client_port = getClientPort());
 
     /**
      * @brief Get the ADB protocol version reported by the running daemon.
@@ -66,13 +66,13 @@ struct AdbHostServer {
     /**
      * @brief Request the running host ADB server to terminate ("host:kill").
      *
-     * @param adbClientPort The localhost TCP port the ADB server is listening on.
+     * @param adb_client_port The localhost TCP port the ADB server is listening on.
      * @return absl::OkStatus() if a running server accepted the kill request,
-     *         absl::UnavailableError if no ADB server is listening on `adbClientPort`,
-     *         absl::InvalidArgumentError if `adbClientPort` is invalid,
+     *         absl::UnavailableError if no ADB server is listening on `adb_client_port`,
+     *         absl::InvalidArgumentError if `adb_client_port` is invalid,
      *         or another error status if the request failed.
      */
-    static absl::Status killServer(int adbClientPort = getClientPort());
+    static absl::Status killServer(int adb_client_port = getClientPort());
 };
 
 }  // namespace goldfish::adb
