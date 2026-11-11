@@ -200,6 +200,29 @@ class MFVideoEncoderH264Test : public ::testing::Test {
         encoder_->input_stream_info_.cbSize = min_size;
     }
 
+    HRESULT AllocateOutput() {
+        absl::MutexLock lock(&encoder_->mutex_);
+        return encoder_->AllocateOutputBuffers();
+    }
+
+    IMFSample* OutputSample() {
+        absl::MutexLock lock(&encoder_->mutex_);
+        return encoder_->output_sample_.Get();
+    }
+
+    IMFMediaBuffer* OutputBuffer() {
+        absl::MutexLock lock(&encoder_->mutex_);
+        return encoder_->output_buffer_.Get();
+    }
+
+    void ConfigureOutputStream(int width, int height, DWORD flags, DWORD min_size) {
+        absl::MutexLock lock(&encoder_->mutex_);
+        encoder_->codec_settings_.width = static_cast<uint16_t>(width);
+        encoder_->codec_settings_.height = static_cast<uint16_t>(height);
+        encoder_->output_stream_info_.dwFlags = flags;
+        encoder_->output_stream_info_.cbSize = min_size;
+    }
+
     static webrtc::VideoFrame CreateSolidI420Frame(int width, int height, uint8_t y_val,
                                                    uint8_t u_val, uint8_t v_val,
                                                    int64_t timestamp_us) {
@@ -533,6 +556,95 @@ TEST_F(MFVideoEncoderH264Test, PrepareInputSampleCopiesNv12FramesDirectlyWithout
                                            .set_timestamp_us(1000000LL)
                                            .build();
     EXPECT_EQ(PrepareInput(bad_frame, /*force_keyframe=*/false), E_INVALIDARG);
+}
+
+TEST_F(MFVideoEncoderH264Test, AllocateOutputBuffersSkipsUnusedWhenMftProvidesSamples) {
+    // Hardware/async H.264 MFTs and CMSH264EncoderMFT set MFT_OUTPUT_STREAM_PROVIDES_SAMPLES or
+    // MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES; AllocateOutputBuffers must skip allocating the
+    // multi-megabyte caller output buffer that DrainEncodedFrames never passes to ProcessOutput.
+    ConfigureOutputStream(1920, 1080, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, /*min_size=*/0);
+    ASSERT_EQ(AllocateOutput(), S_OK);
+    EXPECT_EQ(OutputSample(), nullptr);
+    EXPECT_EQ(OutputBuffer(), nullptr);
+
+    ConfigureOutputStream(3840, 2160, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, /*min_size=*/0);
+    ASSERT_EQ(AllocateOutput(), S_OK);
+    EXPECT_EQ(OutputSample(), nullptr);
+    EXPECT_EQ(OutputBuffer(), nullptr);
+
+    // When the MFT requires caller-allocated output samples, AllocateOutputBuffers allocates
+    // the output sample and buffer sized to the frame resolution (3,110,400 bytes at 1080p).
+    ConfigureOutputStream(1920, 1080, /*flags=*/0, /*min_size=*/0);
+    ASSERT_EQ(AllocateOutput(), S_OK);
+    ASSERT_NE(OutputSample(), nullptr);
+    ASSERT_NE(OutputBuffer(), nullptr);
+    DWORD max_length = 0;
+    ASSERT_EQ(OutputBuffer()->GetMaxLength(&max_length), S_OK);
+    EXPECT_EQ(max_length, CalculateNV12BufferSize(1920, 1080));
+
+    // If a stream change transitions the MFT to providing its own output samples,
+    // AllocateOutputBuffers releases the previously allocated output sample and buffer.
+    ConfigureOutputStream(1920, 1080, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, /*min_size=*/0);
+    ASSERT_EQ(AllocateOutput(), S_OK);
+    EXPECT_EQ(OutputSample(), nullptr);
+    EXPECT_EQ(OutputBuffer(), nullptr);
+}
+
+TEST_F(MFVideoEncoderH264Test, AllocateOutputBuffersReusesBufferAcrossStreamChanges) {
+    // Sub-1 MiB resolutions with cbSize == 0 honor the 1 MiB minimum output buffer floor.
+    ConfigureOutputStream(640, 360, /*flags=*/0, /*min_size=*/0);
+    ASSERT_EQ(AllocateOutput(), S_OK);
+    IMFSample* const initial_sample = OutputSample();
+    IMFMediaBuffer* const initial_buffer = OutputBuffer();
+    ASSERT_NE(initial_sample, nullptr);
+    ASSERT_NE(initial_buffer, nullptr);
+    DWORD max_length = 0;
+    ASSERT_EQ(initial_buffer->GetMaxLength(&max_length), S_OK);
+    EXPECT_EQ(max_length, 1048576U);
+
+    // Simulate MFT writing an encoded keyframe payload into output_sample_/output_buffer_.
+    ASSERT_EQ(initial_buffer->SetCurrentLength(4096U), S_OK);
+    ASSERT_EQ(initial_sample->SetUINT32(MFSampleExtension_CleanPoint, 1U), S_OK);
+
+    // Stream change requiring <= 1 MiB reuses the existing sample and buffer, resets current
+    // length to 0, and clears stale sample attributes.
+    ConfigureOutputStream(640, 360, /*flags=*/0, /*min_size=*/524288U);
+    ASSERT_EQ(AllocateOutput(), S_OK);
+    EXPECT_EQ(OutputSample(), initial_sample);
+    EXPECT_EQ(OutputBuffer(), initial_buffer);
+    DWORD current_length = 0;
+    ASSERT_EQ(initial_buffer->GetCurrentLength(&current_length), S_OK);
+    EXPECT_EQ(current_length, 0U);
+    UINT32 clean_point = 0;
+    EXPECT_EQ(initial_sample->GetUINT32(MFSampleExtension_CleanPoint, &clean_point),
+              MF_E_ATTRIBUTENOTFOUND);
+
+    // Stream change requiring a larger buffer (1280x720 NV12 = 1,382,400 bytes) reallocates.
+    const DWORD hd_bytes = CalculateNV12BufferSize(1280, 720);
+    ConfigureOutputStream(1280, 720, /*flags=*/0, /*min_size=*/0);
+    ASSERT_EQ(AllocateOutput(), S_OK);
+    IMFSample* const hd_sample = OutputSample();
+    IMFMediaBuffer* const hd_buffer = OutputBuffer();
+    ASSERT_NE(hd_sample, nullptr);
+    ASSERT_NE(hd_buffer, nullptr);
+    ASSERT_EQ(hd_buffer->GetMaxLength(&max_length), S_OK);
+    EXPECT_EQ(max_length, hd_bytes);
+
+    // Repeated stream changes within the 1,382,400-byte capacity reuse hd_sample and hd_buffer.
+    const DWORD cb_sizes[] = {0U, 1048576U, hd_bytes};
+    for (DWORD cb_size : cb_sizes) {
+        ConfigureOutputStream(1280, 720, /*flags=*/0, cb_size);
+        ASSERT_EQ(AllocateOutput(), S_OK);
+        EXPECT_EQ(OutputSample(), hd_sample);
+        EXPECT_EQ(OutputBuffer(), hd_buffer);
+    }
+
+    // Holding an external COM reference triggers a fresh allocation so in-flight output is safe.
+    ComPtr<IMFSample> in_flight_sample(OutputSample());
+    ComPtr<IMFMediaBuffer> in_flight_buffer(OutputBuffer());
+    ASSERT_EQ(AllocateOutput(), S_OK);
+    EXPECT_NE(OutputSample(), in_flight_sample.Get());
+    EXPECT_NE(OutputBuffer(), in_flight_buffer.Get());
 }
 
 }  // namespace goldfish::videobridge

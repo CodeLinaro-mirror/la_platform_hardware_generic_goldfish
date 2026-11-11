@@ -58,6 +58,7 @@ namespace {
 
 constexpr LONGLONG kHnsPerUs = 10LL;
 constexpr UINT64 kHnsPerSec = 10000000ULL;
+constexpr uint32_t kMinOutputBufferBytes = 1048576U;
 
 constexpr uint8_t kNaluTypeMask = 0x1F;
 constexpr uint8_t kNaluSlice = 1;
@@ -90,9 +91,14 @@ bool IsSampleBufferInUse(IMFSample* sample, IMFMediaBuffer* buffer) {
     const ULONG sample_refs = sample->Release();
     buffer->AddRef();
     const ULONG buffer_refs = buffer->Release();
-    // input_sample_ holds 1 reference from ComPtr<IMFSample>, while input_buffer_ holds 1 reference
-    // from ComPtr<IMFMediaBuffer> plus 1 reference from input_sample_.
+    // The owning ComPtr<IMFSample> holds 1 reference to `sample`, while the owning
+    // ComPtr<IMFMediaBuffer> and `sample` each hold 1 reference to `buffer` (2 total).
     return sample_refs > 1 || buffer_refs > 2;
+}
+
+bool DoesMftProvideOutputSamples(const MFT_OUTPUT_STREAM_INFO& stream_info) {
+    return (stream_info.dwFlags &
+            (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
 }
 
 }  // namespace
@@ -505,11 +511,26 @@ HRESULT MFVideoEncoderH264::AllocateInputBuffers(int width, int height) {
 }
 
 HRESULT MFVideoEncoderH264::AllocateOutputBuffers() {
+    if (DoesMftProvideOutputSamples(output_stream_info_)) {
+        output_sample_.Reset();
+        output_buffer_.Reset();
+        return S_OK;
+    }
+
     uint32_t buffer_size = output_stream_info_.cbSize;
     if (buffer_size == 0) {
         const uint32_t nv12_size =
                 CalculateNV12BufferSize(codec_settings_.width, codec_settings_.height);
-        buffer_size = (std::max)(nv12_size, uint32_t{1048576});
+        buffer_size = (std::max)(nv12_size, kMinOutputBufferBytes);
+    }
+    if (output_sample_ && output_buffer_ &&
+        !IsSampleBufferInUse(output_sample_.Get(), output_buffer_.Get())) {
+        DWORD max_length = 0;
+        if (SUCCEEDED(output_buffer_->GetMaxLength(&max_length)) && max_length >= buffer_size) {
+            RETURN_IF_FAILED(output_buffer_->SetCurrentLength(0));
+            RETURN_IF_FAILED(output_sample_->DeleteAllItems());
+            return S_OK;
+        }
     }
     return AllocateSampleBuffer(buffer_size, output_sample_, output_buffer_);
 }
@@ -709,13 +730,8 @@ HRESULT MFVideoEncoderH264::HandleOutputStreamChange(bool* mft_provides_samples)
         return MF_E_INVALIDMEDIATYPE;
     }
     RETURN_IF_FAILED(encoder_mft_->GetOutputStreamInfo(output_stream_id_, &output_stream_info_));
-    *mft_provides_samples =
-            (output_stream_info_.dwFlags &
-             (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
-    if (!*mft_provides_samples) {
-        RETURN_IF_FAILED(AllocateOutputBuffers());
-    }
-    return S_OK;
+    *mft_provides_samples = DoesMftProvideOutputSamples(output_stream_info_);
+    return AllocateOutputBuffers();
 }
 
 void MFVideoEncoderH264::CachePendingHeaderData(const uint8_t* data, DWORD length) {
@@ -775,9 +791,7 @@ webrtc::scoped_refptr<webrtc::EncodedImageBuffer> MFVideoEncoderH264::BuildEncod
 
 HRESULT MFVideoEncoderH264::DrainEncodedFrames(uint32_t rtp_timestamp, int64_t capture_time_ms,
                                                webrtc::EncodedImageCallback* callback) {
-    bool mft_provides_samples =
-            (output_stream_info_.dwFlags &
-             (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
+    bool mft_provides_samples = DoesMftProvideOutputSamples(output_stream_info_);
 
     bool drained_any = false;
     while (true) {
