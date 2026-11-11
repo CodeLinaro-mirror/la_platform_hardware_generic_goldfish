@@ -1496,5 +1496,33 @@ TEST_F(LauncherTest, DoesNotAcquireShutdownSnapshotLockWhenNoSnapshotSaveSet) {
     EXPECT_FALSE(android::base::file::exists(snapshot_lock_dir));
 }
 
+TEST_F(LauncherTest, OmitsVirtioVsockDeviceOnApi30AndIncludesItOnApi31) {
+    for (const int api_level : {30, 31}) {
+        auto avd = CreateMockAvd();
+        EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(testing::Return(api_level));
+        EmulatorPorts ports{.serial_number = 5554, .adb_port = 5555};
+        ChardevEndpoints chardev_endpoints{.modem_simulator = "localhost:5678"};
+        LaunchQemu emulator{EmulatorConfig{ports,
+                                           chardev_endpoints,
+                                           {},
+                                           user_paths,
+                                           emulator_paths,
+                                           *avd,
+                                           opts,
+                                           feature_flags,
+                                           gpu_selection}};
+
+        auto launch_config = emulator.launch_config();
+        ASSERT_TRUE(launch_config.ok()) << launch_config.status();
+        if (api_level < kVirtioVsockMinApiLevel) {
+            EXPECT_THAT(launch_config->args,
+                        testing::Not(testing::Contains("virtio-goldfish-vsock-pci,guest-cid=3")));
+        } else {
+            EXPECT_THAT(launch_config->args,
+                        testing::Contains("virtio-goldfish-vsock-pci,guest-cid=3"));
+        }
+    }
+}
+
 }  // namespace
 }  // namespace android::goldfish

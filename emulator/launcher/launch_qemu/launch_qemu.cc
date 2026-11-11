@@ -242,11 +242,13 @@ absl::Status LaunchQemu::addDevices() {
         addDevice<GoldfishAddressSpaceDevice>("1e.0");
     }
 
-    // Our virtio-vsock.
-    addDevice<ParameterList>(std::initializer_list<std::string>{
-        "-device",
-        "virtio-goldfish-vsock-pci,guest-cid=3",
-    });
+    if (a.ApiLevel() <= 0 || a.ApiLevel() >= kVirtioVsockMinApiLevel) {
+        // Our virtio-vsock.
+        addDevice<ParameterList>(std::initializer_list<std::string>{
+            "-device",
+            "virtio-goldfish-vsock-pci,guest-cid=3",
+        });
+    }
 
     // Must come after vsock.
     addDevice<AdbDevice>();
