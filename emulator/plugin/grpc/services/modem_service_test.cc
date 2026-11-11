@@ -211,18 +211,23 @@ TEST_F(ModemServiceTest, CreateUpdateDeleteAndListCalls) {
     EXPECT_EQ(active_calls.calls(1).number(), "222");
 }
 
-TEST_F(ModemServiceTest, ReceiveSmsUtf8) {
+TEST_F(ModemServiceTest, ReceiveSmsUtf8AndOversizedValidation) {
     ::grpc::ServerContext context;
     SmsMessage request;
     request.set_number("123");
-    request.set_text("hello");
+    request.set_text("测试_🚀_é");
     ::google::protobuf::Empty response;
 
-    EXPECT_CALL(*client_, ReceiveSmsUtf8("123", "hello")).WillOnce(Return(absl::OkStatus()));
+    EXPECT_CALL(*client_, ReceiveSmsUtf8("123", "测试_🚀_é")).WillOnce(Return(absl::OkStatus()));
+    EXPECT_TRUE(service_->receiveSms(&context, &request, &response).ok());
 
-    auto status = service_->receiveSms(&context, &request, &response);
-
-    EXPECT_TRUE(status.ok());
+    SmsMessage too_long;
+    too_long.set_number("123");
+    too_long.set_text(std::string(1025, 'a'));
+    EXPECT_CALL(*client_, ReceiveSmsUtf8(_, _)).Times(0);
+    const auto status = service_->receiveSms(&context, &too_long, &response);
+    EXPECT_EQ(status.error_code(), ::grpc::StatusCode::INVALID_ARGUMENT);
+    EXPECT_THAT(status.error_message(), HasSubstr("1024"));
 }
 
 TEST_F(ModemServiceTest, ReceiveSmsEncodedAndErrorCases) {
