@@ -311,7 +311,9 @@ static void help_ramdisk(stralloc_t* out) {
 }
 
 static void help_logcat_output(stralloc_t* out) {
-    PRINTF("  use '-logcat-output <file>' to specify a path to save logcat output\n\n");
+    PRINTF("  use '-logcat-output <file>' to specify a path to save logcat output\n\n"
+           "  NOTE: only supported on 'userdebug' and 'eng' system images; use\n"
+           "        'adb logcat' for 'user' (e.g. Play Store) images.\n\n");
 }
 
 static void help_system(stralloc_t* out) {

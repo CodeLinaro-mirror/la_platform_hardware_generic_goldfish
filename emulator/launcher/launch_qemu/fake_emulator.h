@@ -21,6 +21,7 @@ class FakeEmulator {
         ON_CALL(*mMockAvd, GetSystemImagePaths())
                 .WillByDefault(testing::ReturnRef(mSystemImagePaths));
         ON_CALL(*mMockAvd, ApiLevel()).WillByDefault(testing::Return(kVirtioReadyApiLevel));
+        ON_CALL(*mMockAvd, BuildType()).WillByDefault(testing::Return("userdebug"));
         using S = android_studio::EmulatorFeatureFlagState;
         mFeatureFlags = FeatureFlags::CreateForTesting({
             S::MINIGBM,

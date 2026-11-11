@@ -109,6 +109,7 @@ class Avd {
     virtual std::string BuildId() const = 0;
     virtual std::string BuildFingerprint() const = 0;
     virtual int64_t BuildTimestamp() const = 0;
+    virtual std::string BuildType() const = 0;
     virtual std::string BuildFlavor() const = 0;
     virtual std::string BuildProductName() const = 0;
     virtual std::string BuildNumber() const = 0;
