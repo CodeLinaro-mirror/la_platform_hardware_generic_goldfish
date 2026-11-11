@@ -94,24 +94,32 @@ absl::StatusOr<std::string> getAccelString(const EmulatorConfig& emulator,
 }
 
 // First Android API level whose x86 guest kernel boots with `-cpu host` on
-// every supported KVM host. The API 24-25 Linux 3.10 kernels crash `init`
-// (SIGSEGV -> kernel panic) with the CPUID feature set exposed by `host` on
-// AMD Zen3 hosts (b/583283278), so they get a conservative model instead.
+// every supported KVM host and handles `tsc-deadline` when `no-kvmclock` leaves
+// `tsc_khz == 0` under nested virtualization:
+// - With `-cpu host`, the API 24-25 Linux 3.10 kernels crash `init`
+//   (SIGSEGV -> kernel panic) on AMD Zen 3/4 hosts (b/583283278).
+// - With `SandyBridge` exposing `tsc-deadline` while `kernel_device.cc` passes
+//   `no-kvmclock` for API < 26, nested-KVM PIO/MMIO TSC calibration failure
+//   leaves `tsc_khz == 0` and Linux 3.10 divides by zero in `setup_APIC_timer`
+//   -> `clockevents_config` (b/584312225).
 constexpr int kHostCpuModelMinApiLevel = 26;
 
 absl::StatusOr<std::string> getCpuString(Avd::CpuArchitecture target_arch,
                                          std::string_view accelerator, int api_level) {
-    auto aehd_enable = System::Get()->GetEnvironmentVariable("ENABLE_AEHD_IN_QEMU");
-
     switch (target_arch) {
     case Avd::CpuArchitecture::kArm:
         return accelerator == "tcg"sv ? "cortex-a53" : "max";
-    case Avd::CpuArchitecture::kX86:
-        if (!aehd_enable.empty() && !aehd_enable.compare("1")) return "SandyBridge,-rdtscp";
-        if (accelerator == "kvm"sv && (api_level <= 0 || api_level >= kHostCpuModelMinApiLevel)) {
+    case Avd::CpuArchitecture::kX86: {
+        const bool disable_tsc_deadline = api_level > 0 && api_level < kHostCpuModelMinApiLevel;
+        if (accelerator == "aehd"sv) {
+            return disable_tsc_deadline ? "SandyBridge,-rdtscp,-tsc-deadline"
+                                        : "SandyBridge,-rdtscp";
+        }
+        if (accelerator == "kvm"sv && !disable_tsc_deadline) {
             return "host";
         }
-        return "SandyBridge";
+        return disable_tsc_deadline ? "SandyBridge,-tsc-deadline" : "SandyBridge";
+    }
     case Avd::CpuArchitecture::kRiscV:
     case Avd::CpuArchitecture::kUnknown:
     default:

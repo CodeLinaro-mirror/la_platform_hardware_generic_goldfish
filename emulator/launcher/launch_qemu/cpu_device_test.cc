@@ -13,6 +13,9 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <utility>
+
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "gmock/gmock.h"
@@ -51,7 +54,7 @@ TEST(Cpu, Basic_x86) {
                                      testing::Eq("kvm")));
 }
 
-TEST(Cpu, Kvm_x86_BelowApi26_UsesSandyBridge) {
+TEST(Cpu, Kvm_x86_BelowApi26_UsesSandyBridgeWithoutTscDeadline) {
     for (int api_level : {24, 25}) {
         FakeEmulator emu;
 
@@ -72,8 +75,8 @@ TEST(Cpu, Kvm_x86_BelowApi26_UsesSandyBridge) {
         EXPECT_OK(dev.initialize(emu.config()));
         EXPECT_THAT(dev.getQemuParameters(emu.config()),
                     testing::ElementsAre(testing::Eq("-smp"), testing::Eq("3"), testing::Eq("-cpu"),
-                                         testing::Eq("SandyBridge"), testing::Eq("-accel"),
-                                         testing::Eq("kvm")))
+                                         testing::Eq("SandyBridge,-tsc-deadline"),
+                                         testing::Eq("-accel"), testing::Eq("kvm")))
                 << "api_level=" << api_level;
     }
 }
@@ -130,6 +133,78 @@ TEST(Cpu, NonKvm_x86_FallsBackToSandyBridge) {
                                      testing::Eq("SandyBridge"), testing::Eq("-accel"),
                                      testing::Eq("tcg")));
     android::base::System::SetEnvironmentVariable("ANDROID_I_WANT_MY_TCG", "");
+}
+
+TEST(Cpu, NonKvm_x86_CpuFlagsByApiLevel) {
+    constexpr std::array<std::pair<int, const char*>, 5> kCases = {{
+        {24, "SandyBridge,-tsc-deadline"},
+        {25, "SandyBridge,-tsc-deadline"},
+        {26, "SandyBridge"},
+        {Avd::kUnknownApiLevel, "SandyBridge"},
+        {0, "SandyBridge"},
+    }};
+    for (const auto& [api_level, expected_cpu] : kCases) {
+        FakeEmulator emu;
+
+        auto hw = HardwareConfig();
+        hw.hw_cpu_ncore = 3;
+        EXPECT_CALL(emu.mock_avd(), Hw()).Times(1).WillRepeatedly(testing::ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .Times(1)
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(api_level));
+
+        SetCurrentCpuAcceleratorForTesting(CpuAccelerator::CPU_ACCELERATOR_WHPX,
+                                           AndroidCpuAcceleration::ANDROID_CPU_ACCELERATION_READY,
+                                           "");
+        CpuDevice::forceHostArch_TestOnly(Avd::CpuArchitecture::kX86);
+
+        CpuDevice dev;
+        EXPECT_OK(dev.initialize(emu.config()));
+        EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                    testing::ElementsAre(testing::Eq("-smp"), testing::Eq("3"), testing::Eq("-cpu"),
+                                         testing::Eq(expected_cpu), testing::Eq("-accel"),
+                                         testing::Eq("whpx")))
+                << "api_level=" << api_level;
+    }
+}
+
+TEST(Cpu, Aehd_x86_CpuFlagsByApiLevel) {
+    android::base::System::SetEnvironmentVariable("ENABLE_AEHD_IN_QEMU", "1");
+
+    constexpr std::array<std::pair<int, const char*>, 5> kCases = {{
+        {24, "SandyBridge,-rdtscp,-tsc-deadline"},
+        {25, "SandyBridge,-rdtscp,-tsc-deadline"},
+        {26, "SandyBridge,-rdtscp"},
+        {Avd::kUnknownApiLevel, "SandyBridge,-rdtscp"},
+        {0, "SandyBridge,-rdtscp"},
+    }};
+    for (const auto& [api_level, expected_cpu] : kCases) {
+        FakeEmulator emu;
+
+        auto hw = HardwareConfig();
+        hw.hw_cpu_ncore = 3;
+        EXPECT_CALL(emu.mock_avd(), Hw()).Times(1).WillRepeatedly(testing::ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .Times(1)
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(api_level));
+
+        SetCurrentCpuAcceleratorForTesting(CpuAccelerator::CPU_ACCELERATOR_KVM,
+                                           AndroidCpuAcceleration::ANDROID_CPU_ACCELERATION_READY,
+                                           "");
+        CpuDevice::forceHostArch_TestOnly(Avd::CpuArchitecture::kX86);
+
+        CpuDevice dev;
+        EXPECT_OK(dev.initialize(emu.config()));
+        EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                    testing::ElementsAre(testing::Eq("-smp"), testing::Eq("3"), testing::Eq("-cpu"),
+                                         testing::Eq(expected_cpu), testing::Eq("-accel"),
+                                         testing::Eq("aehd")))
+                << "api_level=" << api_level;
+    }
+
+    android::base::System::SetEnvironmentVariable("ENABLE_AEHD_IN_QEMU", "");
 }
 
 TEST(Cpu, Basic_arm64) {
