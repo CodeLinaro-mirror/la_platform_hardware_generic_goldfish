@@ -37,6 +37,7 @@ using ClientType = ::goldfish::modem_simulator::IModemSimulatorClient;
 
 namespace {
 
+constexpr size_t kMaxSmsTextBytes = 1024;
 constexpr int kMaxCallCacheRefreshAttempts = 8;
 
 bool CallsEqual(const std::vector<ClientType::Call>& lhs,
@@ -500,6 +501,14 @@ ModemServiceImpl::~ModemServiceImpl() {
                                             ::google::protobuf::Empty* /*response*/) {
     absl::Status result;
     if (request->has_text()) {
+        if (request->text().size() > kMaxSmsTextBytes) {
+            return ::grpc::Status(
+                    ::grpc::StatusCode::INVALID_ARGUMENT,
+                    absl::StrCat("Failed to deliver SMS in receiveSms: 'text' length is ",
+                                 request->text().size(), " bytes, exceeding the maximum of ",
+                                 kMaxSmsTextBytes, " bytes. Shorten 'text' to at most ",
+                                 kMaxSmsTextBytes, " UTF-8 bytes."));
+        }
         result = client_->ReceiveSmsUtf8(request->number(), request->text());
     } else if (request->has_encodedmessage()) {
         auto binary = HexToBin(request->encodedmessage());
