@@ -14,6 +14,9 @@
  */
 #pragma once
 
+#include <cstdint>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -23,6 +26,10 @@
 namespace goldfish::modem_simulator {
 
 struct IModemSimulatorClient {
+    static constexpr int32_t kMinAsuRssi = 0;
+    static constexpr int32_t kMaxAsuRssi = 31;
+    static constexpr int32_t kUnknownAsuRssi = 99;
+
     enum class SignalStrength : uint8_t {
         NONE_OR_UNKNOWN = 0,
         POOR,
@@ -31,9 +38,27 @@ struct IModemSimulatorClient {
         GREAT,
     };
 
+    static constexpr SignalStrength RssiToSignalStrength(const int32_t rssi) {
+        if (rssi <= 0 || rssi > kMaxAsuRssi) {
+            return SignalStrength::NONE_OR_UNKNOWN;
+        }
+        if (rssi <= 7) {
+            return SignalStrength::POOR;
+        }
+        if (rssi <= 12) {
+            return SignalStrength::MODERATE;
+        }
+        if (rssi <= 17) {
+            return SignalStrength::GOOD;
+        }
+        return SignalStrength::GREAT;
+    }
+
     struct CellIdentity {
-        std::string operatorLong;
-        std::string operatorShort;
+        std::optional<std::string> operatorLong;
+        std::optional<std::string> operatorShort;
+
+        bool operator==(const CellIdentity&) const = default;
     };
 
     enum class CellStandard : uint8_t {
@@ -94,19 +119,55 @@ struct IModemSimulatorClient {
     };
 
     struct CellInfo {
-        CellIdentity identity;  // unsupported by UI
+        CellIdentity identity;
         CellStandard standard = CellStandard::UNKNOWN;
         CellStatus voiceStatus = CellStatus::UNKNOWN;
-        CellStatus dataStatus = CellStatus::UNKNOWN;  // unsupported by modem
-        SignalStrength signalStrength = SignalStrength::NONE_OR_UNKNOWN;
-        MeterStatus meterStatus = MeterStatus::UNKNOWN;  // unsupported by modem
-        SimStatus simStatus = SimStatus::UNKNOWN;        // unsupported by modem
+        CellStatus dataStatus = CellStatus::UNKNOWN;
+        std::optional<SignalStrength> signalStrength;
+        std::optional<int32_t> rssi;
+        MeterStatus meterStatus = MeterStatus::UNKNOWN;
+        SimStatus simStatus = SimStatus::UNKNOWN;
+
+        void MergeFrom(const CellInfo& update) {
+            if (update.identity.operatorLong.has_value()) {
+                identity.operatorLong = update.identity.operatorLong;
+            }
+            if (update.identity.operatorShort.has_value()) {
+                identity.operatorShort = update.identity.operatorShort;
+            }
+            if (update.standard != CellStandard::UNKNOWN) {
+                standard = update.standard;
+            }
+            if (update.voiceStatus != CellStatus::UNKNOWN) {
+                voiceStatus = update.voiceStatus;
+            }
+            if (update.dataStatus != CellStatus::UNKNOWN) {
+                dataStatus = update.dataStatus;
+            }
+            if (update.signalStrength.has_value()) {
+                signalStrength = update.signalStrength;
+                rssi = update.rssi;
+            } else if (update.rssi.has_value()) {
+                signalStrength = RssiToSignalStrength(*update.rssi);
+                rssi = update.rssi;
+            }
+            if (update.meterStatus != MeterStatus::UNKNOWN) {
+                meterStatus = update.meterStatus;
+            }
+            if (update.simStatus != SimStatus::UNKNOWN) {
+                simStatus = update.simStatus;
+            }
+        }
+
+        bool operator==(const CellInfo&) const = default;
     };
 
     struct Call {
         std::string number;
         CallDirection direction = CallDirection::UNSPECIFIED;
         CallState state = CallState::UNSPECIFIED;
+
+        bool operator==(const Call&) const = default;
     };
 
     virtual ~IModemSimulatorClient() = default;

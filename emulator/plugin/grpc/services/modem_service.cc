@@ -310,6 +310,8 @@ ClientType::CellInfo ToClient(const CellInfo& proto) {
     if (proto.has_cell_signal_strength()) {
         if (proto.cell_signal_strength().has_level()) {
             client.signalStrength = ToClient(proto.cell_signal_strength().level());
+        } else if (proto.cell_signal_strength().has_rssi()) {
+            client.rssi = proto.cell_signal_strength().rssi();
         }
     }
     client.meterStatus = ToClient(proto.cell_meter_status());
@@ -319,18 +321,22 @@ ClientType::CellInfo ToClient(const CellInfo& proto) {
 
 CellInfo ToProto(const ClientType::CellInfo& client) {
     CellInfo proto;
-    if (!client.identity.operatorLong.empty()) {
+    if (client.identity.operatorLong.has_value()) {
         proto.mutable_cell_identity()->mutable_operatoralphalong()->set_value(
-                client.identity.operatorLong);
+                *client.identity.operatorLong);
     }
-    if (!client.identity.operatorShort.empty()) {
+    if (client.identity.operatorShort.has_value()) {
         proto.mutable_cell_identity()->mutable_operatoralphashort()->set_value(
-                client.identity.operatorShort);
+                *client.identity.operatorShort);
     }
     proto.set_cell_standard(ToProto(client.standard));
     proto.set_cell_status_voice(ToProto(client.voiceStatus));
     proto.set_cell_status_data(ToProto(client.dataStatus));
-    proto.mutable_cell_signal_strength()->set_level(ToProto(client.signalStrength));
+    if (client.signalStrength.has_value()) {
+        proto.mutable_cell_signal_strength()->set_level(ToProto(*client.signalStrength));
+    } else if (client.rssi.has_value()) {
+        proto.mutable_cell_signal_strength()->set_rssi(*client.rssi);
+    }
     proto.set_cell_meter_status(ToProto(client.meterStatus));
     proto.set_sim_status(ToProto(client.simStatus));
     return proto;
@@ -379,6 +385,21 @@ ModemServiceImpl::~ModemServiceImpl() {
 
 ::grpc::Status ModemServiceImpl::setCellInfo(::grpc::ServerContext* /*context*/,
                                              const CellInfo* request, CellInfo* response) {
+    if (request->has_cell_signal_strength() && request->cell_signal_strength().has_rssi()) {
+        const int32_t rssi = request->cell_signal_strength().rssi();
+        const bool valid_rssi =
+                (rssi >= ClientType::kMinAsuRssi && rssi <= ClientType::kMaxAsuRssi) ||
+                rssi == ClientType::kUnknownAsuRssi;
+        if (!valid_rssi) {
+            return ::grpc::Status(
+                    ::grpc::StatusCode::INVALID_ARGUMENT,
+                    absl::StrCat("Failed to set cellular signal strength in setCellInfo: rssi is ",
+                                 rssi,
+                                 ", outside the 3GPP TS 27.007 valid range of 0..31 or 99 "
+                                 "(unknown). Provide an rssi in 0..31 (or 99), or set 'level' "
+                                 "instead."));
+        }
+    }
     return ToGrpcResponse(client_->SetCellInfo(ToClient(*request)), response);
 }
 

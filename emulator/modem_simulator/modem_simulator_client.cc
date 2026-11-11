@@ -17,7 +17,13 @@
 
 #include <sys/types.h>
 
+#include <algorithm>
+#include <chrono>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -63,6 +69,14 @@ unsigned ToPercentage(const IModemSimulatorClient::SignalStrength ss) {
     return 0;
 }
 
+unsigned RssiToPercentage(const int32_t rssi) {
+    if (rssi <= 0 || rssi == IModemSimulatorClient::kUnknownAsuRssi) {
+        return 0;
+    }
+    const int32_t clamped = std::min<int32_t>(rssi, IModemSimulatorClient::kMaxAsuRssi);
+    return static_cast<unsigned>((clamped * 100) / IModemSimulatorClient::kMaxAsuRssi);
+}
+
 unsigned ToInt(const IModemSimulatorClient::CellStandard cs) {
     switch (cs) {  // see network_service.h
     case IModemSimulatorClient::CellStandard::UNKNOWN:
@@ -87,28 +101,25 @@ unsigned ToInt(const IModemSimulatorClient::CellStandard cs) {
     return 1U << 0;  // GSM
 }
 
-unsigned ToInt(const IModemSimulatorClient::CellStatus cs) {
+// Maps CellStatus to cuttlefish::NetworkService::RegistrationState (3GPP TS 27.007 +CREG/+CGREG):
+// 0 = UNREGISTERED, 1 = HOME, 2 = SEARCHING, 3 = DENIED, 4 = UNKNOWN, 5 = ROAMING.
+unsigned ToRegistrationStateInt(const IModemSimulatorClient::CellStatus cs) {
     switch (cs) {
-    case IModemSimulatorClient::CellStatus::UNKNOWN:
+    case IModemSimulatorClient::CellStatus::UNREGISTERED:
         return 0;
-
     case IModemSimulatorClient::CellStatus::HOME:
         return 1;
-
-    case IModemSimulatorClient::CellStatus::ROAMING:
-        return 2;
-
     case IModemSimulatorClient::CellStatus::SEARCHING:
-        return 3;
-
+        return 2;
     case IModemSimulatorClient::CellStatus::DENIED:
+        return 3;
+    case IModemSimulatorClient::CellStatus::UNKNOWN:
         return 4;
-
-    case IModemSimulatorClient::CellStatus::UNREGISTERED:
+    case IModemSimulatorClient::CellStatus::ROAMING:
         return 5;
     }
 
-    return 0;
+    return 4;
 }
 
 ModemSimulatorClient::ModemCallState ToModemCallState(const IModemSimulatorClient::CallState cs) {
@@ -153,6 +164,23 @@ IModemSimulatorClient::CallState ToCallState(const ModemSimulatorClient::ModemCa
     return IModemSimulatorClient::CallState::UNSPECIFIED;
 }
 
+CellInfo DefaultCellInfo() {
+    return CellInfo{
+        .identity =
+                {
+                    .operatorLong = "Android Virtual Operator",
+                    .operatorShort = "Android",
+                },
+        .standard = IModemSimulatorClient::CellStandard::LTE,
+        .voiceStatus = IModemSimulatorClient::CellStatus::HOME,
+        .dataStatus = IModemSimulatorClient::CellStatus::HOME,
+        .signalStrength = IModemSimulatorClient::SignalStrength::GOOD,
+        .rssi = std::nullopt,
+        .meterStatus = IModemSimulatorClient::MeterStatus::METERED,
+        .simStatus = IModemSimulatorClient::SimStatus::PRESENT,
+    };
+}
+
 std::string_view ExtractModemCommandName(const std::string_view req) {
     const size_t end = req.find_first_of(":=\r");
     return end == std::string_view::npos ? req : req.substr(0, end);
@@ -194,9 +222,9 @@ absl::StatusOr<SharedFD> ConnectToSimulator(const int serverPort) {
     return socket;
 }
 
-absl::Status SetSignalStrength(SharedFD& socket, const IModemSimulatorClient::SignalStrength ss) {
+absl::Status SetSignalStrengthPercent(SharedFD& socket, const unsigned percent) {
     using namespace std::literals::string_view_literals;
-    const std::string req = absl::StrCat("AT+REMOTESIGNAL: "sv, ToPercentage(ss), "\r"sv);
+    const std::string req = absl::StrCat("AT+REMOTESIGNAL: "sv, percent, "\r"sv);
     return SendModemRequest(socket, req);
 }
 
@@ -206,9 +234,10 @@ absl::Status SetCellStandard(SharedFD& socket, const IModemSimulatorClient::Cell
     return SendModemRequest(socket, req);
 }
 
-absl::Status SetVoiceStatus(SharedFD& socket, const IModemSimulatorClient::CellStatus cs) {
+absl::Status SetRegistrationStatus(SharedFD& socket, const IModemSimulatorClient::CellStatus cs) {
     using namespace std::literals::string_view_literals;
-    const std::string req = absl::StrCat("AT+REMOTEREG: "sv, ToInt(cs), "\r"sv);
+    const std::string req =
+            absl::StrCat("AT+REMOTEREG: "sv, ToRegistrationStateInt(cs), "\r"sv);
     return SendModemRequest(socket, req);
 }
 
@@ -329,7 +358,8 @@ ModemSimulatorClient::ModemCallState ModemSimulatorClient::ModemCall::GetState()
     return state_;
 }
 
-ModemSimulatorClient::ModemSimulatorClient(int serverPort) : serverPort_(serverPort) {}
+ModemSimulatorClient::ModemSimulatorClient(int serverPort)
+        : cell_info_(DefaultCellInfo()), serverPort_(serverPort) {}
 
 absl::StatusOr<CellInfo> ModemSimulatorClient::SetCellInfo(const CellInfo& ci) {
     ASSIGN_OR_RETURN(SharedFD socket, ConnectToSimulator(serverPort_));
@@ -339,19 +369,27 @@ absl::StatusOr<CellInfo> ModemSimulatorClient::SetCellInfo(const CellInfo& ci) {
     }
 
     if (ci.voiceStatus != CellStatus::UNKNOWN) {
-        RETURN_IF_ERROR(SetVoiceStatus(socket, ci.voiceStatus));
+        RETURN_IF_ERROR(SetRegistrationStatus(socket, ci.voiceStatus));
+    } else if (ci.dataStatus != CellStatus::UNKNOWN) {
+        RETURN_IF_ERROR(SetRegistrationStatus(socket, ci.dataStatus));
     }
 
-    RETURN_IF_ERROR(SetSignalStrength(socket, ci.signalStrength));
+    if (ci.signalStrength.has_value()) {
+        RETURN_IF_ERROR(SetSignalStrengthPercent(socket, ToPercentage(*ci.signalStrength)));
+    } else if (ci.rssi.has_value()) {
+        RETURN_IF_ERROR(SetSignalStrengthPercent(socket, RssiToPercentage(*ci.rssi)));
+    }
 
     FlushModemSocket(socket);
-    return ci;
+
+    const absl::MutexLock lock(mtx_);
+    cell_info_.MergeFrom(ci);
+    return cell_info_;
 }
 
 absl::StatusOr<CellInfo> ModemSimulatorClient::GetCellInfo() {
-    return absl::UnimplementedError(
-            "Failed to get cell info: GetCellInfo is not implemented by the modem simulator "
-            "client.");
+    const absl::MutexLock lock(mtx_);
+    return cell_info_;
 }
 
 absl::StatusOr<Call> ModemSimulatorClient::CreateCall(const Call& call) {

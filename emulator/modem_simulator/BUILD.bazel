@@ -134,6 +134,7 @@ cc_library(
         "//emulator/libs/parsing:hexbin",
         "//emulator/libs/status_macros",
         "//emulator/modem_simulator/deps",
+        "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/synchronization",
     ],
@@ -149,5 +150,7 @@ cc_test(
         "//emulator/libs/test:googletest_main",
         "//emulator/modem_simulator/deps",
         "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
     ],
 )
