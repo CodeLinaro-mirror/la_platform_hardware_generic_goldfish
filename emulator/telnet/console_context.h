@@ -17,10 +17,12 @@
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
@@ -45,7 +47,14 @@ struct DiscoveredEmulator {
  * @brief Context for legacy console command handlers.
  */
 struct ConsoleContext : public LineCommandHandler::Context {
-    explicit ConsoleContext(int port) : port_(port) {}
+    using ClientProvider = std::function<absl::StatusOr<
+            std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient>>()>;
+
+    explicit ConsoleContext(int port, ClientProvider client_provider = {})
+            : port_(port), client_provider_(std::move(client_provider)) {}
+
+    static absl::StatusOr<std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient>>
+    CreateClient(int port);
 
     absl::StatusOr<std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient>>
     Client();
@@ -107,6 +116,7 @@ struct ConsoleContext : public LineCommandHandler::Context {
 
   private:
     int port_;
+    ClientProvider client_provider_;
     std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient> client_
             ABSL_GUARDED_BY(mutex_);
     absl::Mutex mutex_;

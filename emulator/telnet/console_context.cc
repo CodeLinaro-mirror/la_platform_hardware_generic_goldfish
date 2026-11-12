@@ -34,28 +34,41 @@ namespace goldfish::telnet {
 using android::goldfish::IniFile;
 
 absl::StatusOr<std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient>>
+ConsoleContext::CreateClient(int port) {
+    auto client = android::emulation::control::EmulatorGrpcClientBuilder()
+                          .ForDiscoveredEmulator({{"port.serial", std::to_string(port)}})
+                          .BuildBlocking();
+    if (!client.ok()) {
+        LOG(ERROR) << "Failed to build gRPC client for emulator on serial port " << port << ": "
+                   << client.status()
+                   << ". Verify that the emulator discovery file exists and is readable.";
+        return client.status();
+    }
+
+    VLOG(1) << "Connecting to gRPC server for emulator on serial port " << port << "...";
+    if (auto status = (*client)->Connect(absl::Seconds(2)); !status.ok()) {
+        LOG(ERROR) << "Failed to connect to gRPC server for emulator on serial port " << port
+                   << " within 2s: " << status
+                   << ". Verify that the emulator gRPC controller service is running.";
+        return status;
+    }
+
+    VLOG(1) << "Successfully connected to gRPC server for emulator on serial port " << port << ".";
+    return *std::move(client);
+}
+
+absl::StatusOr<std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient>>
 ConsoleContext::Client() {
-    absl::MutexLock lock(&mutex_);
+    if (client_provider_) {
+        return client_provider_();
+    }
+
+    const absl::MutexLock lock(mutex_);
     if (client_) {
         return client_;
     }
 
-    auto client = android::emulation::control::EmulatorGrpcClientBuilder()
-                          .ForDiscoveredEmulator({{"port.serial", std::to_string(port_)}})
-                          .BuildBlocking();
-    if (!client.ok()) {
-        LOG(ERROR) << "Failed to build gRPC client: " << client.status();
-        return client.status();
-    }
-
-    VLOG(1) << "Connecting to gRPC server...";
-    if (auto s = (*client)->Connect(absl::Seconds(2)); !s.ok()) {
-        LOG(ERROR) << "Failed to connect to gRPC server: " << s;
-        return s;
-    }
-
-    VLOG(1) << "Successfully connected to gRPC server.";
-    client_ = std::move(*client);
+    ASSIGN_OR_RETURN(client_, CreateClient(port_));
     return client_;
 }
 

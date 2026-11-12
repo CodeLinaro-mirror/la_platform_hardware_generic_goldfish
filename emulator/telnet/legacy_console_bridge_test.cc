@@ -2107,5 +2107,83 @@ TEST_F(LegacyConsoleBridgeTest, ReportsTelnetCommandMetrics) {
     EXPECT_FALSE(reported.contains("unknown_cmd"));
 }
 
+TEST_F(LegacyConsoleBridgeTest, CreateContextSharesSingleGrpcClientAcrossSessions) {
+    int factory_calls = 0;
+    auto expected_client_status = android::emulation::control::EmulatorGrpcClientBuilder()
+                                          .WithTargetOrDiscovery("localhost:8554")
+                                          .BuildBlocking();
+    ASSERT_TRUE(expected_client_status.ok()) << expected_client_status.status();
+    std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient> expected_client =
+            *std::move(expected_client_status);
+
+    LegacyConsoleBridge bridge(
+            5554, token_path_, metrics_reporter_,
+            [&]() -> absl::StatusOr<std::shared_ptr<
+                          android::emulation::control::BlockingEmulatorGrpcClient>> {
+                ++factory_calls;
+                return expected_client;
+            });
+
+    auto session1 = bridge.CreateContext();
+    auto session2 = bridge.CreateContext();
+    // Creating session contexts does not eagerly initialize the gRPC client.
+    EXPECT_EQ(factory_calls, 0);
+
+    auto* ctx1 = static_cast<ConsoleContext*>(session1.get());
+    auto* ctx2 = static_cast<ConsoleContext*>(session2.get());
+
+    auto client1 = ctx1->Client();
+    ASSERT_TRUE(client1.ok()) << client1.status();
+    EXPECT_EQ(factory_calls, 1);
+    EXPECT_EQ(*client1, expected_client);
+
+    // Tearing down the first session keeps the shared client alive for subsequent sessions.
+    session1.reset();
+
+    auto client2 = ctx2->Client();
+    ASSERT_TRUE(client2.ok()) << client2.status();
+    EXPECT_EQ(factory_calls, 1);
+    EXPECT_EQ(*client2, expected_client);
+}
+
+TEST_F(LegacyConsoleBridgeTest, CreateContextRetriesGrpcClientAfterInitialFailure) {
+    int factory_calls = 0;
+    auto expected_client_status = android::emulation::control::EmulatorGrpcClientBuilder()
+                                          .WithTargetOrDiscovery("localhost:8554")
+                                          .BuildBlocking();
+    ASSERT_TRUE(expected_client_status.ok()) << expected_client_status.status();
+    std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient> expected_client =
+            *std::move(expected_client_status);
+
+    LegacyConsoleBridge bridge(
+            5554, token_path_, metrics_reporter_,
+            [&]() -> absl::StatusOr<std::shared_ptr<
+                          android::emulation::control::BlockingEmulatorGrpcClient>> {
+                ++factory_calls;
+                if (factory_calls == 1) {
+                    return absl::UnavailableError("gRPC server not ready yet");
+                }
+                return expected_client;
+            });
+
+    auto session1 = bridge.CreateContext();
+    auto* ctx1 = static_cast<ConsoleContext*>(session1.get());
+
+    auto first_attempt = ctx1->Client();
+    EXPECT_FALSE(first_attempt.ok());
+    EXPECT_EQ(first_attempt.status().code(), absl::StatusCode::kUnavailable);
+    EXPECT_EQ(factory_calls, 1);
+
+    auto second_attempt = ctx1->Client();
+    ASSERT_TRUE(second_attempt.ok()) << second_attempt.status();
+    EXPECT_EQ(factory_calls, 2);
+    EXPECT_EQ(*second_attempt, expected_client);
+
+    auto third_attempt = ctx1->Client();
+    ASSERT_TRUE(third_attempt.ok()) << third_attempt.status();
+    EXPECT_EQ(factory_calls, 2);
+    EXPECT_EQ(*third_attempt, expected_client);
+}
+
 }  // namespace
 }  // namespace goldfish::telnet

@@ -15,6 +15,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -61,6 +62,8 @@ class ConsoleServer : public std::enable_shared_from_this<ConsoleServer> {
   public:
     friend class ConsoleServerPeer;
 
+    static constexpr size_t kDefaultMaxActiveSessions = 16;
+
     /**
      * @brief Constructs a ConsoleServer.
      *
@@ -68,10 +71,11 @@ class ConsoleServer : public std::enable_shared_from_this<ConsoleServer> {
      * @param main_loop The core thread event loop driving the listener socket.
      * @param endpoint The network endpoint (IP/port) to bind the server to.
      * @param handler The command handler orchestrating RPC evaluations.
-     * @param context_factory Factory producing thread-local context instances per session.
+     * @param max_active_sessions Maximum number of concurrent active/pending console sessions.
      */
     ConsoleServer(AsyncSocketFactory& factory, EventLoop* main_loop, Endpoint endpoint,
-                  std::shared_ptr<LineCommandHandler> handler);
+                  std::shared_ptr<LineCommandHandler> handler,
+                  size_t max_active_sessions = kDefaultMaxActiveSessions);
 
     /**
      * @brief Destroys the ConsoleServer.
@@ -139,7 +143,8 @@ class ConsoleServer : public std::enable_shared_from_this<ConsoleServer> {
     EventLoop* main_loop_;         ///< Main thread event loop managing the listener.
     Endpoint endpoint_;            ///< Network endpoint where the server is bound.
     const std::shared_ptr<LineCommandHandler>
-            handler_;  ///< Command handler to evaluate incoming requests.
+            handler_;                   ///< Command handler to evaluate incoming requests.
+    const size_t max_active_sessions_;  ///< Maximum concurrent active and pending sessions.
 
     absl::Mutex mutex_;
     std::shared_ptr<AsyncSocketServer> server_
