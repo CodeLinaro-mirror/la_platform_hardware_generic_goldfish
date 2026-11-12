@@ -16,6 +16,7 @@ cc_library(
         "//emulator/telnet:netsim_connection_provider",
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/time",
         "@qemu//:qemu-headers-exported",
     ],
