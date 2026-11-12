@@ -243,4 +243,116 @@ TEST_F(SensorServiceTest, VirtualSceneCameraRejectsNonFiniteCoordinates) {
     physical_model_->GetVirtualSceneCamera().RemoveSceneUser();
 }
 
+TEST_F(SensorServiceTest, SetGetSensorValidTargets) {
+    SensorValue set_request;
+    set_request.set_target(SensorValue::ACCELERATION);
+    set_request.mutable_value()->add_data(1.5F);
+    set_request.mutable_value()->add_data(2.5F);
+    set_request.mutable_value()->add_data(3.5F);
+
+    Empty set_reply;
+    auto set_context = getContextWithTimeout();
+    ASSERT_GRPC_STATUS(mStub->setSensor(set_context.get(), set_request, &set_reply));
+
+    SensorValue get_request;
+    get_request.set_target(SensorValue::ACCELERATION);
+    SensorValue get_reply;
+    auto get_context = getContextWithTimeout();
+    ASSERT_GRPC_STATUS(mStub->getSensor(get_context.get(), get_request, &get_reply));
+
+    EXPECT_EQ(get_reply.target(), SensorValue::ACCELERATION);
+    EXPECT_EQ(get_reply.status(), SensorValue::OK);
+    ASSERT_EQ(get_reply.value().data_size(), 3);
+    EXPECT_NEAR(get_reply.value().data(0), 1.5F, 0.1F);
+    EXPECT_NEAR(get_reply.value().data(1), 2.5F, 0.1F);
+    EXPECT_NEAR(get_reply.value().data(2), 3.5F, 0.1F);
+
+    SensorValue uncalibrated_set;
+    uncalibrated_set.set_target(SensorValue::ACCELERATION_UNCALIBRATED);
+    uncalibrated_set.mutable_value()->add_data(4.0F);
+    uncalibrated_set.mutable_value()->add_data(5.0F);
+    uncalibrated_set.mutable_value()->add_data(6.0F);
+
+    auto uncalibrated_set_context = getContextWithTimeout();
+    ASSERT_GRPC_STATUS(
+            mStub->setSensor(uncalibrated_set_context.get(), uncalibrated_set, &set_reply));
+
+    SensorValue uncalibrated_get;
+    uncalibrated_get.set_target(SensorValue::ACCELERATION_UNCALIBRATED);
+    SensorValue uncalibrated_reply;
+    auto uncalibrated_get_context = getContextWithTimeout();
+    ASSERT_GRPC_STATUS(mStub->getSensor(uncalibrated_get_context.get(), uncalibrated_get,
+                                        &uncalibrated_reply));
+    EXPECT_EQ(uncalibrated_reply.target(), SensorValue::ACCELERATION_UNCALIBRATED);
+    ASSERT_EQ(uncalibrated_reply.value().data_size(), 3);
+    EXPECT_NEAR(uncalibrated_reply.value().data(0), 4.0F, 0.1F);
+    EXPECT_NEAR(uncalibrated_reply.value().data(1), 5.0F, 0.1F);
+    EXPECT_NEAR(uncalibrated_reply.value().data(2), 6.0F, 0.1F);
+}
+
+TEST_F(SensorServiceTest, RejectsInvalidSensorTargets) {
+    const std::vector<int> invalid_targets = {
+            -1,
+            11,
+            12,
+            13,
+            16,
+            SensorValue::HEADING,
+            19,
+            99,
+    };
+
+    for (const int raw_target : invalid_targets) {
+        const auto target = static_cast<SensorValue::SensorType>(raw_target);
+
+        SensorValue get_request;
+        get_request.set_target(target);
+        SensorValue get_reply;
+        auto get_context = getContextWithTimeout();
+        const Status get_status = mStub->getSensor(get_context.get(), get_request, &get_reply);
+        EXPECT_EQ(get_status.error_code(), StatusCode::INVALID_ARGUMENT)
+                << "Expected INVALID_ARGUMENT for getSensor target=" << raw_target;
+
+        SensorValue set_request;
+        set_request.set_target(target);
+        set_request.mutable_value()->add_data(1.0F);
+        Empty set_reply;
+        auto set_context = getContextWithTimeout();
+        const Status set_status = mStub->setSensor(set_context.get(), set_request, &set_reply);
+        EXPECT_EQ(set_status.error_code(), StatusCode::INVALID_ARGUMENT)
+                << "Expected INVALID_ARGUMENT for setSensor target=" << raw_target;
+    }
+}
+
+TEST_F(SensorServiceTest, RejectsInvalidPhysicalModelTargets) {
+    const std::vector<int> invalid_targets = {
+            -1,
+            20,
+            99,
+    };
+
+    for (const int raw_target : invalid_targets) {
+        const auto target = static_cast<PhysicalModelValue::PhysicalType>(raw_target);
+
+        PhysicalModelValue get_request;
+        get_request.set_target(target);
+        PhysicalModelValue get_reply;
+        auto get_context = getContextWithTimeout();
+        const Status get_status =
+                mStub->getPhysicalModel(get_context.get(), get_request, &get_reply);
+        EXPECT_EQ(get_status.error_code(), StatusCode::INVALID_ARGUMENT)
+                << "Expected INVALID_ARGUMENT for getPhysicalModel target=" << raw_target;
+
+        PhysicalModelValue set_request;
+        set_request.set_target(target);
+        set_request.mutable_value()->add_data(1.0F);
+        Empty set_reply;
+        auto set_context = getContextWithTimeout();
+        const Status set_status =
+                mStub->setPhysicalModel(set_context.get(), set_request, &set_reply);
+        EXPECT_EQ(set_status.error_code(), StatusCode::INVALID_ARGUMENT)
+                << "Expected INVALID_ARGUMENT for setPhysicalModel target=" << raw_target;
+    }
+}
+
 }  // namespace android::emulation::control
