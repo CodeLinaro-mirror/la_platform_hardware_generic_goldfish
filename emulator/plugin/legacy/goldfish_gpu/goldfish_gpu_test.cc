@@ -113,6 +113,7 @@ TEST_F(GoldfishGpuTest, StartConfiguresRenderLibAndFeatures) {
     EXPECT_TRUE(last_lib_->features.VulkanAstcEmulation.enabled());
     EXPECT_TRUE(last_lib_->features.VulkanEtc2Emulation.enabled());
     EXPECT_TRUE(last_lib_->features.HostComposition.enabled());
+    EXPECT_TRUE(last_lib_->features.HwcMultiConfigs.enabled());
     EXPECT_FALSE(last_lib_->features.GlAsyncSwap.enabled());
     EXPECT_TRUE(last_lib_->features.Vulkan.enabled());
     // "VulkanSnapshots:enabled" and "GuestVulkanOnly:enabled" from
@@ -1025,6 +1026,66 @@ TEST_F(GoldfishGpuTest, VerifySteadyStateAndSnapshotPhasesInEnforceMode) {
     GetGoldfishGpu().CloseOpenglesPipe(pipe_id);
     GetGoldfishGpu().CloseAsg(blob);
     ASSERT_OK(GetGoldfishGpu().VerifySteadyState());
+}
+
+TEST_F(GoldfishGpuTest, DisplayConfigsCachedBeforeStartAndReappliedOnPostLoad) {
+    EXPECT_EQ(GetGoldfishGpu().GetDisplayActiveConfig(), -1);
+    GetGoldfishGpu().SetDisplayConfigs(0, 1080, 2400, 420, 420);
+    GetGoldfishGpu().SetDisplayConfigs(1, 2208, 1840, 420, 420);
+    GetGoldfishGpu().SetDisplayActiveConfig(1);
+    EXPECT_EQ(GetGoldfishGpu().GetDisplayActiveConfig(), 1);
+
+    int w = 0, h = 0, dpi_x = 0, dpi_y = 0;
+    EXPECT_TRUE(GetGoldfishGpu().GetDisplayConfig(1, &w, &h, &dpi_x, &dpi_y));
+    EXPECT_EQ(w, 2208);
+    EXPECT_EQ(h, 1840);
+    EXPECT_EQ(dpi_x, 420);
+    EXPECT_EQ(dpi_y, 420);
+    EXPECT_FALSE(GetGoldfishGpu().GetDisplayConfig(99, &w, &h, &dpi_x, &dpi_y));
+
+    GoldfishGpuConfig cfg;
+    cfg.width = 1080;
+    cfg.height = 2400;
+    cfg.guest_api_level = 36;
+    cfg.snapshot_directory = snap_dir_.path.string();
+    ASSERT_OK(GetGoldfishGpu().Start(cfg));
+
+    ASSERT_EQ(renderer_->display_configs.size(), 2U);
+    EXPECT_EQ(renderer_->display_configs[0].width, 1080);
+    EXPECT_EQ(renderer_->display_configs[0].height, 2400);
+    EXPECT_EQ(renderer_->display_configs[1].width, 2208);
+    EXPECT_EQ(renderer_->display_configs[1].height, 1840);
+    EXPECT_EQ(renderer_->active_display_config, 1);
+
+    // Updating after Start() forwards immediately to renderer.
+    GetGoldfishGpu().SetDisplayConfigs(2, 1800, 2560, 320, 320);
+    GetGoldfishGpu().SetDisplayActiveConfig(2);
+    EXPECT_EQ(renderer_->display_configs[2].width, 1800);
+    EXPECT_EQ(renderer_->display_configs[2].height, 2560);
+    EXPECT_EQ(renderer_->active_display_config, 2);
+
+    // Snapshot save and load re-applies cached display configs on PostLoad.
+    ASSERT_OK(GetGoldfishGpu().Quiesce("snap_display_cfg"));
+    ASSERT_OK(GetGoldfishGpu().PreSave("snap_display_cfg"));
+    ASSERT_OK_AND_ASSIGN(const std::vector<uint8_t> meta, GetGoldfishGpu().Save("snap_display_cfg"));
+    ASSERT_OK(GetGoldfishGpu().PostSave("snap_display_cfg"));
+
+    renderer_->display_configs.clear();
+    renderer_->active_display_config = -1;
+
+    ASSERT_OK(GetGoldfishGpu().PreLoad("snap_display_cfg"));
+    ASSERT_OK(GetGoldfishGpu().Load("snap_display_cfg", meta.data(), meta.size()));
+    ASSERT_OK(GetGoldfishGpu().PostLoad("snap_display_cfg"));
+
+    ASSERT_EQ(renderer_->display_configs.size(), 3U);
+    EXPECT_EQ(renderer_->display_configs[2].width, 1800);
+    EXPECT_EQ(renderer_->active_display_config, 2);
+    EXPECT_EQ(GetGoldfishGpu().GetDisplayActiveConfig(), 2);
+
+    // Stop() forgets the configs: the next AVD starts from scratch.
+    GetGoldfishGpu().Stop();
+    EXPECT_EQ(GetGoldfishGpu().GetDisplayActiveConfig(), -1);
+    EXPECT_FALSE(GetGoldfishGpu().GetDisplayConfig(0, &w, &h, &dpi_x, &dpi_y));
 }
 
 }  // namespace

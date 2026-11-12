@@ -24,6 +24,7 @@
 #include "absl/time/time.h"
 
 #include "android/emulation/control/simple_async_grpc.h"
+#include "android/goldfish/constants.h"
 #include "android/goldfish/hardware_config.h"
 #include "android/goldfish/vm_interface.h"
 #include "emulator/plugin/grpc/input/dispatcher_session.h"
@@ -62,13 +63,35 @@ using grpc::Status;
 namespace {
 std::vector<::goldfish::parsing::ResizableDisplayConfig> GetResizableConfig(
         const AvdUniverse& avd_universe) {
-    auto configs = ::goldfish::parsing::ParseResizableDisplayConfig(
-            avd_universe.Props().hw_config.hw_resizable_configs);
-    if (configs) {
-        return *std::move(configs);
+    const auto& props = avd_universe.Props();
+    if (props.hw_config.hw_resizable_configs.empty()) {
+        return {};
     }
-
-    return {};
+    if (props.avd_api < ::android::goldfish::kMinResizableApiLevel) {
+        LOG(WARNING) << "Ignoring hw.resizable.configs: resizable AVDs need API >= "
+                     << ::android::goldfish::kMinResizableApiLevel << ", this AVD is API " << props.avd_api
+                     << ". Booting as a fixed " << props.hw_config.hw_lcd_width << "x"
+                     << props.hw_config.hw_lcd_height << " display.";
+        return {};
+    }
+    auto configs =
+            ::goldfish::parsing::ParseResizableDisplayConfig(props.hw_config.hw_resizable_configs);
+    if (!configs) {
+        return {};
+    }
+    if (!::android::goldfish::SupportsResizableDesktopMode(props.avd_api)) {
+        // The classic emulator never exposes the desktop config to these images; their
+        // SurfaceFlinger mode table (guest mode = 2 - mode) only has room for 3 modes.
+        auto legacy = ::goldfish::parsing::WithoutResizableDesktopMode(*configs);
+        if (legacy.size() != configs->size()) {
+            LOG(INFO) << "Ignoring the DESKTOP resizable mode: API " << props.avd_api
+                      << " images only support the PHONE, FOLDABLE and TABLET modes (DESKTOP "
+                         "needs API >= "
+                      << ::android::goldfish::kMinResizableDesktopModeApiLevel << ").";
+        }
+        return legacy;
+    }
+    return *std::move(configs);
 }
 
 void LogRejectedV1InputEvent(IInputDispatcher::DispatchResult result) {

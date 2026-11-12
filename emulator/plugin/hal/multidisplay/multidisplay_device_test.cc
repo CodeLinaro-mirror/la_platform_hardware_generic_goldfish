@@ -27,6 +27,7 @@
 
 #include "absl/synchronization/notification.h"
 
+#include "goldfish/archive/deque_archive.h"
 #include "goldfish/async/libuv_event_loop.h"
 #include "goldfish/async/testing/test_event_loop.h"
 #include "goldfish/async/threaded_event_loop.h"
@@ -254,6 +255,73 @@ TEST(MultiDisplayDeviceTest, ConcurrentBindDeleteAndReadAcrossThreadsIsRaceFree)
                         })
                         .ok());
     closed.WaitForNotification();
+}
+
+// The guest MultiDisplayService (API <= 36) never reopens its pipe, so the
+// connection must survive a snapshot load: a half-received frame completes on
+// the restored connection and host commands still reach the guest afterwards.
+TEST(MultiDisplayDeviceTest, SnapshotRoundTripKeepsConnectionAndPartialFrame) {
+    auto client_loop = TestEventLoop::Create("client");
+    auto qemu_loop = TestEventLoop::Create("qemu");
+    TestConnectorRegistry registry;
+
+    auto device = std::make_shared<MultiDisplayDevice>(client_loop.get(), qemu_loop.get());
+    MultiDisplayDevice::RegisterDevice(device, &registry, client_loop.get(), qemu_loop.get());
+    (void)registry.ConstructHalDevice<MultiDisplayDevice>();
+    EXPECT_TRUE(device->SupportsSnapshot());
+
+    device->SendAddDisplay(/*display_id=*/1, /*width=*/2, /*height=*/2, /*dpi=*/160, /*flag=*/0);
+    client_loop->RunAll();
+
+    // The guest had sent only the first 6 bytes of a kCmdBind frame.
+    const std::string bind = MakeBindPacket(1, 42);
+    device->OnReceive(std::string_view(bind).substr(0, 6));
+    EXPECT_EQ(device->GetDisplayColorBuffer(1), 0U);
+
+    archive::DequeArchive archive;
+    ASSERT_TRUE(device->SaveToSnapshot(archive));
+
+    // The loader builds the restored connection through the same factory, which
+    // hands back this process-wide device; OnRestore() replaces OnConnect().
+    TestConnectorRegistry restored_registry;
+    MultiDisplayDevice::RegisterDevice(device, &restored_registry, client_loop.get(),
+                                       qemu_loop.get());
+    ASSERT_EQ(restored_registry.ConstructHalDevice<MultiDisplayDevice>(), device.get());
+    bool loaded = false;
+    ASSERT_TRUE(client_loop
+                        ->Post([&] {
+                            loaded = device->LoadFromSnapshot(archive);
+                            if (loaded) device->OnRestore();
+                        })
+                        .ok());
+    client_loop->RunAll();
+    ASSERT_TRUE(loaded);
+    EXPECT_TRUE(archive.Empty()) << "LoadFromSnapshot must consume exactly what was saved";
+
+    // The rest of the frame completes the bind on the restored connection.
+    device->OnReceive(std::string_view(bind).substr(6));
+    EXPECT_EQ(device->GetDisplayColorBuffer(1), 42U);
+
+    // And host -> guest commands go out on the restored socket.
+    auto* restored_socket = restored_registry.HalSocket();
+    restored_socket->storage.clear();
+    device->SendSetDisplay(/*mode_id=*/2, /*width=*/1920, /*height=*/1200, /*dpi=*/240,
+                           /*flag=*/0);
+    client_loop->RunAll();
+    qemu_loop->RunAll();
+    ASSERT_GE(restored_socket->storage.size(), sizeof(uint32_t) + 1);
+    EXPECT_EQ(static_cast<uint8_t>(restored_socket->storage[sizeof(uint32_t)]),
+              MultiDisplayDevice::kCmdSetDisplay);
+
+    // A corrupt blob (wrong version) is rejected.
+    archive::DequeArchive bad;
+    bad << uint32_t{99} << size_t{0};
+    EXPECT_FALSE(device->LoadFromSnapshot(bad));
+
+    qemu_loop->RunAll();
+    restored_registry.Close();
+    registry.Close();
+    client_loop->RunAll();
 }
 
 }  // namespace

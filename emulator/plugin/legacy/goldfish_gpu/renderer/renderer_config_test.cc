@@ -52,6 +52,7 @@ TEST(RendererConfigTest, FeatureSetGoldfishDefaults) {
     ASSERT_OK(BuildFeatureSet("", /*egl_on_egl=*/false, &features));
     EXPECT_TRUE(features.Vulkan.enabled());
     EXPECT_TRUE(features.HostComposition.enabled());
+    EXPECT_TRUE(features.HwcMultiConfigs.enabled());
     EXPECT_FALSE(features.VulkanSnapshots.enabled());
     EXPECT_FALSE(features.GuestVulkanOnly.enabled());
     EXPECT_FALSE(features.VulkanNativeSwapchain.enabled());

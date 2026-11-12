@@ -38,6 +38,17 @@ class MultiDisplayDevice : public HalPlug, public std::enable_shared_from_this<M
     void OnClose() override;
     void OnReceive(std::string_view data) override;
 
+    // Snapshot opt-in: the guest MultiDisplayService keeps its one pipe for the
+    // lifetime of the boot and (before API 37) never reopens it, so the
+    // connection must survive a snapshot load or every later SET_DISPLAY /
+    // ADD / DEL would be lost. Only the partial frame being received is saved;
+    // display_buffers_ lives in this process-wide device, which the factory
+    // hands back as-is to the restored connection.
+    bool SupportsSnapshot() const override { return true; }
+    bool SaveToSnapshot(archive::IWriter& writer) const override;
+    bool LoadFromSnapshot(archive::IReader& reader) override;
+    void OnRestore() override;
+
     // Returns the color buffer handle for the given display, or 0 if not bound.
     // Thread-safe.
     uint32_t GetDisplayColorBuffer(uint32_t display_id);

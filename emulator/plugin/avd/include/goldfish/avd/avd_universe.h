@@ -36,6 +36,10 @@
 #include "goldfish/snapshottable/snapshottable.h"
 #include "goldfish/system/virtual_clock.h"
 
+namespace goldfish::adb {
+class AdbShellRunner;
+}  // namespace goldfish::adb
+
 namespace goldfish::avd {
 
 /**
@@ -88,6 +92,15 @@ struct AvdUniverse : public snapshottable::Snapshottable {
     std::string GetNetsimEndpoint() const ABSL_LOCKS_EXCLUDED(device_mutex_);
 
     virtual display::IMultiDisplay& GetMultiDisplay() const = 0;
+
+    /**
+     * @brief The one worker that runs guest shell commands over ADB for this
+     * AVD (guest time sync, the MultiDisplayService start, display mode
+     * switches), so they apply in order.
+     * @return A pointer that stays valid for the lifetime of the universe, or
+     *     nullptr when the universe has no ADB worker (tests by default).
+     */
+    virtual adb::AdbShellRunner* GetAdbShell() { return nullptr; }
 
     /**
      * @brief Applies the input of every input session to the guest.

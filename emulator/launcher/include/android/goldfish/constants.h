@@ -33,6 +33,25 @@ constexpr int kVirtioVsockMinApiLevel = 31;
 // (SupportPixelFold, HWC external foldable display, and misc/pixel_fold data).
 constexpr int kMinFoldableApiLevel = 34;
 
+// Minimum Android API level with resizable AVD support (hw.resizable.configs:
+// HWC multi-configs on display 0 and display mode switches). Below it the
+// resizable configs are ignored and the AVD boots as a fixed hw.lcd display.
+constexpr int kMinResizableApiLevel = 34;
+
+// Minimum Android API level whose system image knows the DESKTOP resizable
+// mode (hw.resizable.configs id 3). Older images were built against the
+// classic emulator, which only registers the PHONE, FOLDABLE and TABLET
+// configs with the guest (its PRESET_SIZE_MAX is 3 and it ignores desktop),
+// and their SurfaceFlinger mode table is sized and indexed accordingly
+// (guest mode = 2 - mode): offering a 4th config confuses the guest's mode
+// selection. Below this level the desktop config is dropped.
+constexpr int kMinResizableDesktopModeApiLevel = 37;
+
+// Whether a resizable AVD of `api_level` gets the DESKTOP mode.
+constexpr bool SupportsResizableDesktopMode(int api_level) {
+    return api_level >= kMinResizableDesktopModeApiLevel;
+}
+
 // Minimum Android API level where virtio-gpu (minigbm/gfxstream) and modern
 // virtio devices replace legacy goldfish_pipe, goldfish_sync, and
 // goldfish_address_space.

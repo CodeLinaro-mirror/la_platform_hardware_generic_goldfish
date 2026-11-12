@@ -469,6 +469,14 @@ std::vector<std::pair<std::string, std::string>> getUserspaceBootProperties(
         }
     }
 
+    // Resizable AVDs (API >= kMinResizableApiLevel): the guest display settings
+    // and display 0's mode list. Older images treat the AVD as a fixed display.
+    const bool resizable =
+            !hw.hw_resizable_configs.empty() && apiLevel >= kMinResizableApiLevel;
+    if (resizable && hw.display_settings_xml.empty()) {
+        params.push_back({qemuDisplaySettingsXmlProp, "resizable"});
+    }
+
     for (auto i = opts.append_userspace_opt; i; i = i->next) {
         const char* const val = i->param;
         if (const char* const eq = strchr(val, '=')) {
@@ -482,7 +490,7 @@ std::vector<std::pair<std::string, std::string>> getUserspaceBootProperties(
         params.push_back({emulatorCircularProp, "1"});
     }
 
-    if (!hw.hw_resizable_configs.empty()) {
+    if (resizable) {
         const auto resizable_configs =
                 ::goldfish::parsing::ParseResizableDisplayConfig(hw.hw_resizable_configs);
 
@@ -491,8 +499,14 @@ std::vector<std::pair<std::string, std::string>> getUserspaceBootProperties(
                           "config='"
                        << hw.hw_resizable_configs << "'";
         } else if (!resizable_configs->empty()) {
+            // Images before kMinResizableDesktopModeApiLevel only know the PHONE,
+            // FOLDABLE and TABLET modes.
+            const std::vector<::goldfish::parsing::ResizableDisplayConfig> guest_configs =
+                    SupportsResizableDesktopMode(apiLevel)
+                            ? *resizable_configs
+                            : ::goldfish::parsing::WithoutResizableDesktopMode(*resizable_configs);
             std::vector<std::string> display_configs;
-            for (const auto& rc : *resizable_configs) {
+            for (const auto& rc : guest_configs) {
                 display_configs.push_back(absl::StrFormat("%d:%d:%d:%d:%d", rc.id, rc.width,
                                                           rc.height, rc.dpi, rc.dpi));
             }

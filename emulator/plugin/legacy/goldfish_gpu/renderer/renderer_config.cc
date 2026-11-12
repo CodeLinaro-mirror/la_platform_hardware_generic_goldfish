@@ -85,8 +85,9 @@ absl::Status BuildFeatureSet(std::string_view renderer_features, bool egl_on_egl
         "VirtioGpuNext:disabled",         "VirtioGpuNativeSync:disabled",
         "GlDirectMem:enabled",            "GlDma:disabled",
         "GlDma2:disabled",                "GlAsyncSwap:enabled",
-        "HostComposition:enabled",        "VulkanSnapshots:disabled",
-        "GuestVulkanOnly:disabled",       "VulkanNativeSwapchain:disabled",
+        "HostComposition:enabled",        "HwcMultiConfigs:enabled",
+        "VulkanSnapshots:disabled",       "GuestVulkanOnly:disabled",
+        "VulkanNativeSwapchain:disabled",
     };
     for (const char* feature : kGoldfishDefaultFeatures) {
         if (!features->processFeatureString(feature, "goldfish_pipe default")) {

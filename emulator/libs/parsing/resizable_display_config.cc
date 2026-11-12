@@ -57,4 +57,11 @@ std::optional<std::vector<ResizableDisplayConfig>> ParseResizableDisplayConfig(
     return resizable_configs;
 }
 
+std::vector<ResizableDisplayConfig> WithoutResizableDesktopMode(
+        std::vector<ResizableDisplayConfig> configs) {
+    std::erase_if(configs,
+                  [](const ResizableDisplayConfig& rc) { return rc.id == kResizableDesktopModeId; });
+    return configs;
+}
+
 }  // namespace goldfish::parsing

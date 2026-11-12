@@ -32,3 +32,36 @@ cc_test(
         "//emulator/libs/test:googletest_main",
     ],
 )
+
+cc_library(
+    name = "shell_runner",
+    srcs = ["adb_shell_runner.cc"],
+    hdrs = ["include/goldfish/adb/adb_shell_runner.h"],
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":host",
+        "//emulator/libs/async:async_api",
+        "//emulator/libs/async:libuv_event_loop",
+        "//emulator/libs/async:threaded_event_loop",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/time",
+    ],
+)
+
+cc_test(
+    name = "shell_runner_unittests",
+    size = "small",
+    srcs = ["adb_shell_runner_test.cc"],
+    deps = [
+        ":shell_runner",
+        "//emulator/libs/async:async_api",
+        "//emulator/libs/async:libuv_event_loop",
+        "//emulator/libs/async:threaded_event_loop",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
+    ],
+)

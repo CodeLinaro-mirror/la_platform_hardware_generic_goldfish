@@ -817,7 +817,7 @@ TEST(Initrd, FailsWhenDynamicPartitionDisabled) {
     EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
 }
 
-TEST(BootProperties, FoldableProperties) {
+TEST(BootProperties, FoldableAndResizableProperties) {
     base::TestSystem sys("");
     FakeEmulator emu;
 
@@ -827,16 +827,71 @@ TEST(BootProperties, FoldableProperties) {
     hw.hw_displayRegion_0_1_width = 1080;
     hw.hw_displayRegion_0_1_height = 2092;
     hw.hw_lcd_density = 420;
+    hw.hw_resizable_configs =
+            "phone-0-1080-2400-420, unfolded-1-2208-1840-420, tablet-2-1920-1200-240, "
+            "desktop-3-1920-1080-160";
+    EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+    EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+    EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(37));
+    EXPECT_CALL(emu.mock_avd(), Arch()).WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+
+    const auto props = getBootProperties(emu.config(), "lavapipe");
+    EXPECT_THAT(props,
+                testing::IsSupersetOf(std::vector{
+                    std::pair{"androidboot.qemu.external.displays", "1,1080,2092,420,0"},
+                    std::pair{"androidboot.qemu.autorotate", "1"},
+                    std::pair{"androidboot.qemu.display.settings.xml", "resizable"},
+                    std::pair{"androidboot.qemu.display.0.configs",
+                              "0:1080:2400:420:420;1:2208:1840:420:420;2:1920:1200:240:240;"
+                              "3:1920:1080:160:160"},
+                }));
+}
+
+TEST(BootProperties, ResizableConfigsIgnoredBelowApi34) {
+    base::TestSystem sys("");
+    FakeEmulator emu;
+
+    auto hw = HardwareConfig();
+    hw.hw_lcd_width = 1080;
+    hw.hw_lcd_height = 2400;
+    hw.hw_lcd_density = 420;
+    hw.hw_resizable_configs =
+            "phone-0-1080-2400-420, unfolded-1-2208-1840-420, tablet-2-1920-1200-240, "
+            "desktop-3-1920-1080-160";
+    EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+    EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+    EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(33));
+    EXPECT_CALL(emu.mock_avd(), Arch()).WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+
+    const auto props = getBootProperties(emu.config(), "lavapipe");
+    for (const auto& [key, value] : props) {
+        EXPECT_NE(key, "androidboot.qemu.display.settings.xml") << value;
+        EXPECT_NE(key, "androidboot.qemu.display.0.configs") << value;
+    }
+}
+
+TEST(BootProperties, ResizableDesktopConfigDroppedBelowApi37) {
+    base::TestSystem sys("");
+    FakeEmulator emu;
+
+    auto hw = HardwareConfig();
+    hw.hw_lcd_width = 1080;
+    hw.hw_lcd_height = 2400;
+    hw.hw_lcd_density = 420;
+    hw.hw_resizable_configs =
+            "phone-0-1080-2400-420, unfolded-1-2208-1840-420, tablet-2-1920-1200-240, "
+            "desktop-3-1920-1080-160";
     EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
     EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
     EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(36));
     EXPECT_CALL(emu.mock_avd(), Arch()).WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
 
     const auto props = getBootProperties(emu.config(), "lavapipe");
-    EXPECT_THAT(props, testing::IsSupersetOf(std::vector{
-                           std::pair{"androidboot.qemu.external.displays", "1,1080,2092,420,0"},
-                           std::pair{"androidboot.qemu.autorotate", "1"},
-                       }));
+    EXPECT_THAT(props, testing::Contains(std::pair{"androidboot.qemu.display.settings.xml",
+                                                   "resizable"}));
+    EXPECT_THAT(props, testing::Contains(std::pair{
+                               "androidboot.qemu.display.0.configs",
+                               "0:1080:2400:420:420;1:2208:1840:420:420;2:1920:1200:240:240"}));
 }
 
 TEST(BootProperties, FoldableWithoutSecondaryDisplayRegionOmitsExternalDisplays) {

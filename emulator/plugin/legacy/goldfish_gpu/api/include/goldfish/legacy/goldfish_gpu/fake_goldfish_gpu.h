@@ -73,6 +73,14 @@ class FakeGoldfishGpu : public IGoldfishGpu {
     void DestroyProcessContext(uint64_t /*puid*/) override {}
     void ColorBufferRef(uint32_t /*handle*/) override {}
     void ColorBufferLastRef(uint32_t /*handle*/) override {}
+    void SetDisplayConfigs(int /*config_id*/, int /*w*/, int /*h*/, int /*dpi_x*/,
+                           int /*dpi_y*/) override {}
+    void SetDisplayActiveConfig(int /*config_id*/) override {}
+    bool GetDisplayConfig(int /*config_id*/, int* /*w*/, int* /*h*/, int* /*dpi_x*/,
+                          int* /*dpi_y*/) const override {
+        return false;
+    }
+    int GetDisplayActiveConfig() const override { return -1; }
     absl::StatusOr<uint32_t> CreateOpenglesPipe(OpenglesReadCallback /*on_host_data*/,
                                                 OpenglesWritableCallback /*on_writable*/) override {
         return absl::UnimplementedError("unused");
