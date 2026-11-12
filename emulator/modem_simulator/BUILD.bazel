@@ -136,6 +136,7 @@ cc_library(
         "//emulator/modem_simulator/deps",
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/synchronization",
     ],
 )
