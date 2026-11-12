@@ -1615,6 +1615,7 @@ TEST_F(LauncherTest, DisablesVirtioIoeventfdOnNonKvmAccelerators) {
 
     auto launch_config = emulator.launch_config();
     ASSERT_TRUE(launch_config.ok()) << launch_config.status();
+    EXPECT_THAT(launch_config->args, testing::Contains("virtio-serial-pci,max_ports=8"));
     EXPECT_THAT(launch_config->args, testing::Contains("virtio-serial-pci.ioeventfd=off"));
     EXPECT_THAT(launch_config->args, testing::Contains("virtio-blk-pci.ioeventfd=off"));
     EXPECT_THAT(launch_config->args, testing::Contains("virtio-net-pci.ioeventfd=off"));
@@ -1636,6 +1637,7 @@ TEST_F(LauncherTest, DisablesVirtioIoeventfdOnNonKvmAccelerators) {
                                            gpu_selection}};
     auto arm_launch_config = arm_emulator.launch_config();
     ASSERT_TRUE(arm_launch_config.ok()) << arm_launch_config.status();
+    EXPECT_THAT(arm_launch_config->args, testing::Contains("virtio-serial-pci,max_ports=8"));
     EXPECT_THAT(arm_launch_config->args, testing::Contains("virtio-serial-pci.ioeventfd=off"));
     EXPECT_THAT(arm_launch_config->args, testing::Contains("virtio-blk-pci.ioeventfd=off"));
     EXPECT_THAT(arm_launch_config->args, testing::Contains("virtio-net-pci.ioeventfd=off"));
@@ -1670,6 +1672,7 @@ TEST_F(LauncherTest, KeepsVirtioIoeventfdOnKvm) {
 
     auto launch_config = emulator.launch_config();
     ASSERT_TRUE(launch_config.ok()) << launch_config.status();
+    EXPECT_THAT(launch_config->args, testing::Contains("virtio-serial-pci,max_ports=8"));
     EXPECT_THAT(launch_config->args,
                 testing::Not(testing::Contains("virtio-serial-pci.ioeventfd=off")));
     EXPECT_THAT(launch_config->args,

@@ -62,8 +62,9 @@ TEST(MakeSnapshotVersionTest, LayoutAndHistory) {
     EXPECT_GT(MakeSnapshotVersion((1 << 15) - 1), 0) << "bit 31 must stay clear";
     // History: 2 -> 3 for the snapshots/<name>/renderer layout (b/574891578),
     // 3 -> 4 for the VM state moving to snapshots.qcow2 (b/576262656),
-    // 4 -> 5 for Location::accuracy in avd_info VMState.
-    EXPECT_EQ(kSnapshotVersionBase, 5);
+    // 4 -> 5 for Location::accuracy in avd_info VMState,
+    // 5 -> 6 for virtio-serial-pci max_ports capped from 31 to 8.
+    EXPECT_EQ(kSnapshotVersionBase, 6);
 }
 
 TEST(MakeSnapshotVersionTest, GpuDeviceField) {

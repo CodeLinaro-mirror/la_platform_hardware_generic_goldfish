@@ -60,6 +60,12 @@
 namespace android::goldfish {
 namespace {
 
+// QEMU's virtio-serial-pci defaults to max_ports=31, allocating (31 + 1) * 2 =
+// 64 virtqueues in both host QEMU and the guest virtio_console driver.
+// LaunchQemu attaches at most 6 ports (logcat_null, logcat, uwb, bluetooth,
+// nfc, modem), so capping max_ports at 8 reduces virtqueue allocation to 18.
+constexpr int kVirtioSerialMaxPorts = 8;
+
 bool SupportsVirtconsoleLogcat(std::string_view build_type) {
     return build_type == "userdebug" || build_type == "eng";
 }
@@ -149,9 +155,12 @@ absl::Status LaunchQemu::addDevices() {
     });
 
     // This is needed for virtconsole (logcat, bt, uwb).
+    // Cap max_ports at kVirtioSerialMaxPorts (8) on virtio-serial-pci: it
+    // defaults to max_ports=31 ((31 + 1) * 2 = 64 virtqueues), whereas at most
+    // 6 ports are attached.
     addDevice<ParameterList>(std::initializer_list<std::string>{
         "-device",
-        "virtio-serial-pci",
+        absl::StrCat("virtio-serial-pci,max_ports=", kVirtioSerialMaxPorts),
     });
 
     // virtio logcat consoles, note that order matters here!
