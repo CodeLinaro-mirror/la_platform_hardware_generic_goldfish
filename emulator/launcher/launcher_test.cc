@@ -1517,9 +1517,13 @@ TEST_F(LauncherTest, OmitsVirtioVsockDeviceOnApi30AndIncludesItOnApi31) {
         if (api_level < kVirtioVsockMinApiLevel) {
             EXPECT_THAT(launch_config->args,
                         testing::Not(testing::Contains("virtio-goldfish-vsock-pci,guest-cid=3")));
+            EXPECT_THAT(launch_config->args,
+                        testing::Not(testing::Contains(testing::HasSubstr("virtio-goldfish-adb"))));
         } else {
             EXPECT_THAT(launch_config->args,
                         testing::Contains("virtio-goldfish-vsock-pci,guest-cid=3"));
+            EXPECT_THAT(launch_config->args,
+                        testing::Contains("virtio-goldfish-adb,host_port=5555"));
         }
     }
 }

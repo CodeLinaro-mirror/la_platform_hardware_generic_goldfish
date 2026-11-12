@@ -141,6 +141,7 @@ cc_library(
     hdrs = ["adb_device.h"],
     deps = [
         ":device",
+        "//emulator/launcher:constants",
         "//emulator/libs/system",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/log",
