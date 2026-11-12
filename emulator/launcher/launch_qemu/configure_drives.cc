@@ -32,16 +32,21 @@ fs::path getWritableImgPath(const Avd& avd, Avd::ImageType user_image_type) {
     return avd.GetContentPath() / Avd::GetImageFilename(user_image_type);
 }
 
+fs::path to_qcow2(fs::path base) {
+    return base.concat(".qcow2");
+}
+
+bool hasImgOrValidQcow2(const fs::path& img_path) {
+    return base::file::is_file(img_path) ||
+           ::goldfish::fsimage::IsValidQcow2Image(to_qcow2(img_path));
+}
+
 fs::path getUserdataImgPath(const Avd& avd) {
     fs::path path = getWritableImgPath(avd, Avd::ImageType::USERDATA_OLD);
-    if (!base::file::is_file(path)) {
+    if (!hasImgOrValidQcow2(path)) {
         path = getWritableImgPath(avd, Avd::ImageType::USERDATA);
     }
     return path;
-}
-
-fs::path to_qcow2(fs::path base) {
-    return base.concat(".qcow2");
 }
 
 fs::path getQcow2Path(const Avd& avd, Avd::ImageType user_image_type) {
@@ -112,9 +117,9 @@ absl::StatusOr<SdCardConfig> GetSdCardConfig(const Avd& avd, const AndroidOption
 
     SdCardConfig cfg;
     cfg.backing_image = getWritableImgPath(avd, Avd::ImageType::SDCARD);
-    if (!base::file::is_file(cfg.backing_image)) {
+    if (!hasImgOrValidQcow2(cfg.backing_image)) {
         cfg.backing_image = getWritableImgPath(avd, Avd::ImageType::SDCARD_EMU);
-        cfg.backing_image_missing = !base::file::is_file(cfg.backing_image);
+        cfg.backing_image_missing = !hasImgOrValidQcow2(cfg.backing_image);
     }
 
     cfg.qcow2_image = to_qcow2(cfg.backing_image);
@@ -130,7 +135,7 @@ absl::StatusOr<std::vector<std::unique_ptr<PciDevice>>> getDiskConfigs(const Avd
     const auto userdata_path = getUserdataImgPath(avd);
     uint64_t userdata_create_size = 0;
     std::optional<fs::path> userdata_src_dir;
-    if (!base::file::is_file(userdata_path)) {
+    if (!hasImgOrValidQcow2(userdata_path)) {
         ASSIGN_OR_RETURN(userdata_src_dir, prepareUserdataSrcDir(avd, sys_img_paths.data_dir));
         userdata_create_size = getDataSize(avd, opts);
     }
@@ -185,7 +190,7 @@ absl::StatusOr<std::vector<std::unique_ptr<PciDevice>>> getDiskConfigs(const Avd
         if (avd.ApiLevel() < 28) {
             const auto cache_path = getWritableImgPath(avd, Avd::ImageType::CACHE);
             uint64_t cache_create_size = 0;
-            if (!base::file::is_file(cache_path)) {
+            if (!hasImgOrValidQcow2(cache_path)) {
                 constexpr uint64_t kDefaultCachePartitionSize = 66ULL * 1024 * 1024;
                 cache_create_size = kDefaultCachePartitionSize;
             }
@@ -235,7 +240,7 @@ absl::StatusOr<std::vector<std::unique_ptr<PciDevice>>> getDiskConfigs(const Avd
     if (avd.ApiLevel() > 0 && avd.ApiLevel() < 28) {
         const auto cache_path = getWritableImgPath(avd, Avd::ImageType::CACHE);
         uint64_t cache_create_size = 0;
-        if (!base::file::is_file(cache_path)) {
+        if (!hasImgOrValidQcow2(cache_path)) {
             constexpr uint64_t kDefaultCachePartitionSize = 66ULL * 1024 * 1024;
             cache_create_size = kDefaultCachePartitionSize;
         }

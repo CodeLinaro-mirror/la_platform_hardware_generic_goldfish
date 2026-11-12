@@ -417,6 +417,88 @@ TEST_F(ConfigureDrivesTest, OldUserdataImageIsNotNewWithValidQcow2Overlay) {
     EXPECT_THAT(IsUserdataNew(emu.config().avd()), IsFalse());
 }
 
+TEST_F(ConfigureDrivesTest, AddDrivesUsesQcow2OverlaysWithoutImgPlaceholders) {
+    const fs::path base_dir = launcher_path_ / "base_测试_🚀_é";
+    ASSERT_THAT(base::file::mkdir_recursive(base_dir, 0755), IsOk());
+    ASSERT_THAT(base::file::touch(base_dir / "userdata-qemu.img"), IsOk());
+    ASSERT_THAT(base::file::touch(base_dir / "sdcard.img"), IsOk());
+
+    ASSERT_THAT(::goldfish::fsimage::CreateQcow2Overlay(user_dir_ / "userdata-qemu.img.qcow2",
+                                                        base_dir / "userdata-qemu.img"),
+                IsOk());
+    ASSERT_THAT(::goldfish::fsimage::CreateQcow2Overlay(user_dir_ / "sdcard.img.qcow2",
+                                                        base_dir / "sdcard.img"),
+                IsOk());
+
+    FakeEmulator emu;
+    hw_.hw_sdCard = true;
+    // Foldable userdata initialization (API >= 34) must not run when a valid qcow2 overlay exists.
+    hw_.hw_sensor_hinge = true;
+    ConfigureMockAvd(emu.mock_avd());
+    EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(35));
+
+    EXPECT_THAT(IsUserdataNew(emu.config().avd()), IsFalse());
+
+    MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addWritableImgDrive("sdcard", "08.0", user_dir_ / "sdcard.img",
+                                                    user_dir_ / "sdcard.img.qcow2"))
+            .Times(1);
+    EXPECT_CALL(mock_container,
+                addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
+                                    user_dir_ / "encryptionkey.img.qcow2"))
+            .Times(1);
+    EXPECT_CALL(mock_container, addRoDrive("system", "03.0", system_dir_ / "system.img")).Times(1);
+    EXPECT_CALL(mock_container,
+                addWritableImgDrive("userdata", "05.0", user_dir_ / "userdata-qemu.img",
+                                    user_dir_ / "userdata-qemu.img.qcow2"))
+            .Times(1);
+    EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
+    EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
+
+    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    EXPECT_FALSE(base::file::exists(user_dir_ / "sdcard.emu.img"));
+    EXPECT_FALSE(base::file::exists(user_dir_ / "data"));
+}
+
+TEST_F(ConfigureDrivesTest, AddDrivesSdCardAndCacheUseQcow2OverlaysWithoutImgPlaceholders) {
+    const fs::path base_sdcard = launcher_path_ / "base_sdcard.emu.img";
+    const fs::path base_cache = launcher_path_ / "base_cache.img";
+    ASSERT_THAT(base::file::touch(base_sdcard), IsOk());
+    ASSERT_THAT(base::file::touch(base_cache), IsOk());
+    ASSERT_THAT(::goldfish::fsimage::CreateQcow2Overlay(user_dir_ / "sdcard.emu.img.qcow2",
+                                                        base_sdcard),
+                IsOk());
+    ASSERT_THAT(::goldfish::fsimage::CreateQcow2Overlay(user_dir_ / "cache.img.qcow2", base_cache),
+                IsOk());
+
+    FakeEmulator emu;
+    hw_.hw_sdCard = true;
+    ConfigureMockAvd(emu.mock_avd());
+    EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(27));
+
+    MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addWritableImgDrive("sdcard", "08.0", user_dir_ / "sdcard.emu.img",
+                                                    user_dir_ / "sdcard.emu.img.qcow2"))
+            .Times(1);
+    EXPECT_CALL(mock_container,
+                addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
+                                    user_dir_ / "encryptionkey.img.qcow2"))
+            .Times(1);
+    EXPECT_CALL(mock_container, addRoDrive("system", "03.0", system_dir_ / "system.img")).Times(1);
+    EXPECT_CALL(mock_container,
+                addBlankWritableDrive("userdata", "05.0", user_dir_ / "userdata.img",
+                                      user_dir_ / "userdata.img.qcow2"))
+            .Times(1);
+    EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
+    EXPECT_CALL(mock_container, addWritableImgDrive("cache", "04.0", user_dir_ / "cache.img",
+                                                    user_dir_ / "cache.img.qcow2"))
+            .Times(1);
+
+    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    EXPECT_FALSE(base::file::exists(user_dir_ / "sdcard.emu.img"));
+    EXPECT_TRUE(::goldfish::fsimage::IsValidQcow2Image(user_dir_ / "sdcard.emu.img.qcow2"));
+}
+
 TEST_F(ConfigureDrivesTest, AddDrivesLegacyArmOrdersSystemLastAndOmitsMissingNullDrives) {
     FakeEmulator emu;
     system_image_paths_.vendor_image.clear();
