@@ -86,6 +86,7 @@ class FakeNetsimTransport final : public NetsimModemClient::Transport {
     FrontendStubFactory frontend_factory_;
 };
 
+// Shared stateful fake behind MockCellServiceStub / MockFrontendServiceStub per call.
 struct FakeNetsimState {
     std::mutex mu;
     bool frontend_enabled = true;
@@ -125,6 +126,17 @@ bool IsValidCellActionPhoneNumber(const std::string_view number) {
     return std::all_of(number.begin(), number.end(), [](const char ch) {
         return (ch >= '0' && ch <= '9') || ch == '+' || ch == '-' || ch == ' ' || ch == '(' ||
                ch == ')' || ch == '*' || ch == '#';
+    });
+}
+
+bool IsValidSmsSender(const std::string_view sender) {
+    if (sender.empty()) {
+        return false;
+    }
+    return std::all_of(sender.begin(), sender.end(), [](const char ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+               (ch >= '0' && ch <= '9') || ch == '+' || ch == '-' || ch == ' ' || ch == '(' ||
+               ch == ')';
     });
 }
 
@@ -322,6 +334,10 @@ std::unique_ptr<NetsimModemClient> MakeClientWithFakeState(
                         return ::grpc::Status(::grpc::StatusCode::INTERNAL,
                                               "Failed to execute action: Invalid phone number");
                     }
+                    if (req.has_receive_sms() && !IsValidSmsSender(req.receive_sms().sender())) {
+                        return ::grpc::Status(::grpc::StatusCode::INTERNAL,
+                                              "Failed to execute action: Invalid sender address");
+                    }
                     state->executed_requests.push_back(req);
                     ApplyFakeCellAction(*state, req);
                     return ::grpc::Status::OK;
@@ -423,6 +439,10 @@ TEST(NetsimModemClientTest, EarlyBootCachesCellInfoAndSyncsWhenChipRegisters) {
     state->registered_chip_id = std::nullopt;  // Guest radio HAL has not opened vport yet.
     auto client = MakeClientWithFakeState(state);
 
+    auto early_calls = client->ListCalls();
+    ASSERT_TRUE(early_calls.ok()) << early_calls.status();
+    EXPECT_TRUE(early_calls->empty());
+
     CellInfo early_update;
     early_update.voiceStatus = CellStatus::ROAMING;
     early_update.rssi = 15;
@@ -482,6 +502,15 @@ TEST(NetsimModemClientTest, ReResolvesChipIdOnSnapshotRestoreOrGuestReconnect) {
     EXPECT_EQ(state->cell.rssi(), 10U);
     ASSERT_FALSE(state->executed_requests.empty());
     EXPECT_EQ(state->executed_requests.back().id(), 42U);
+
+    // Another reconnect assigning chip ID 99 also re-resolves and delivers SMS.
+    state->registered_chip_id = 99;
+    auto sms_res = client->ReceiveSmsUtf8("+1 (650) 555-1212", "测试_🚀_é");
+    ASSERT_TRUE(sms_res.ok()) << sms_res;
+    EXPECT_EQ(state->executed_requests.back().id(), 99U);
+    EXPECT_TRUE(state->executed_requests.back().has_receive_sms());
+    EXPECT_EQ(state->executed_requests.back().receive_sms().sender(), "+1 (650) 555-1212");
+    EXPECT_EQ(state->executed_requests.back().receive_sms().text(), "测试_🚀_é");
 }
 
 TEST(NetsimModemClientTest, FallsBackToCellServiceListWhenFrontendDisabled) {
@@ -1291,5 +1320,110 @@ TEST(NetsimModemClientTest, ConcurrentCallMutationsAreSerialized) {
     EXPECT_EQ((*listed)[1].state, CallState::HELD);
 }
 
+TEST(NetsimModemClientTest, ReceiveSmsSupportsAlphanumericAndValidatesEncodedPdu) {
+    auto state = std::make_shared<FakeNetsimState>();
+    auto client = MakeClientWithFakeState(state);
+
+    ASSERT_TRUE(client->ReceiveSmsUtf8("GoogleAlert", "Code: 1234 🚀").ok());
+    ASSERT_EQ(state->executed_requests.size(), 1U);
+    EXPECT_TRUE(state->executed_requests[0].has_receive_sms());
+    EXPECT_EQ(state->executed_requests[0].receive_sms().sender(), "GoogleAlert");
+    EXPECT_EQ(state->executed_requests[0].receive_sms().text(), "Code: 1234 🚀");
+    EXPECT_EQ(state->list_device_calls, 1U);
+
+    auto empty_sender = client->ReceiveSmsUtf8("", "Code: 1234");
+    EXPECT_EQ(empty_sender.code(), absl::StatusCode::kInvalidArgument);
+
+    // Senders with characters rejected by netsimd's CellAction::is_valid_sms_sender map INTERNAL
+    // on an active chip to InvalidArgumentError without evicting cached_chip_id_.
+    const absl::Status bad_sender = client->ReceiveSmsUtf8("Google_1!", "Code: 1234");
+    EXPECT_EQ(bad_sender.code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_THAT(std::string(bad_sender.message()), HasSubstr("rejected the sender address"));
+    EXPECT_EQ(state->list_device_calls, 1U);
+
+    // If the follow-up FetchCell probe fails with Unavailable after pre-action FetchCell succeeds,
+    // Unavailable propagates rather than InvalidArgument.
+    state->on_execute = [&]() {
+        const std::lock_guard<std::mutex> lock(state->mu);
+        state->fail_next_get = true;
+    };
+    EXPECT_EQ(client->ReceiveSmsUtf8("Google_1!", "Code: 1234").code(),
+              absl::StatusCode::kUnavailable);
+
+    // Genuine active-chip INTERNAL on ReceiveSmsUtf8 and ReceiveSmsEncoded propagates as kInternal
+    // without evicting cached_chip_id_.
+    state->fail_next_execute_internal = true;
+    EXPECT_EQ(client->ReceiveSmsUtf8("GoogleAlert", "Code: 1234").code(),
+              absl::StatusCode::kInternal);
+
+    ASSERT_TRUE(client->ReceiveSmsEncoded({0x00, 0x24, 0x0a}).ok());
+    EXPECT_EQ(state->list_device_calls, 1U);
+    ASSERT_EQ(state->executed_requests.size(), 2U);
+    EXPECT_TRUE(state->executed_requests[1].has_receive_pdu());
+    EXPECT_EQ(state->executed_requests[1].receive_pdu().pdu(), "00240A");
+
+    state->fail_next_execute_internal = true;
+    EXPECT_EQ(client->ReceiveSmsEncoded({0x00, 0x24, 0x0a}).code(), absl::StatusCode::kInternal);
+    ASSERT_TRUE(client->ReceiveSmsUtf8("GoogleAlert", "Code: 5678").ok());
+    EXPECT_EQ(state->list_device_calls, 1U);
+
+    // Invalid encoded PDUs (empty, zero TPDU bytes, or SCA length exceeding buffer) are rejected.
+    EXPECT_EQ(client->ReceiveSmsEncoded({}).code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_EQ(client->ReceiveSmsEncoded({0x00}).code(), absl::StatusCode::kInvalidArgument);
+    auto bad_pdu = client->ReceiveSmsEncoded({0x07, 0x91});
+    ASSERT_FALSE(bad_pdu.ok());
+    EXPECT_EQ(bad_pdu.code(), absl::StatusCode::kInvalidArgument);
+
+    // Downstream Execute failure propagates.
+    state->fail_next_execute = true;
+    EXPECT_EQ(client->ReceiveSmsUtf8("GoogleAlert", "Code").code(), absl::StatusCode::kUnavailable);
+    state->fail_next_execute = true;
+    EXPECT_EQ(client->ReceiveSmsEncoded({0x00, 0x24, 0x0a}).code(), absl::StatusCode::kUnavailable);
+}
+
+TEST(NetsimModemClientTest, ReceiveSmsWhenUnregisteredReturnsFailedPrecondition) {
+    auto state = std::make_shared<FakeNetsimState>();
+    auto client = MakeClientWithFakeState(state);
+
+    state->cell.set_voice_registration(::netsim::cell::RegistrationStatus::NOT_REGISTERED);
+    const absl::Status unreg_utf8 = client->ReceiveSmsUtf8("+16505551234", "Hello");
+    EXPECT_EQ(unreg_utf8.code(), absl::StatusCode::kFailedPrecondition);
+    EXPECT_THAT(std::string(unreg_utf8.message()), HasSubstr("airplane mode"));
+    EXPECT_THAT(std::string(unreg_utf8.message()), HasSubstr("HOME or ROAMING"));
+
+    const absl::Status unreg_pdu = client->ReceiveSmsEncoded({0x00, 0x24, 0x00});
+    EXPECT_EQ(unreg_pdu.code(), absl::StatusCode::kFailedPrecondition);
+    EXPECT_TRUE(state->executed_requests.empty());
+
+    state->cell.set_voice_registration(::netsim::cell::RegistrationStatus::REGISTERED_HOME);
+    state->registered_chip_id = std::nullopt;
+    const absl::Status no_chip_utf8 = client->ReceiveSmsUtf8("+16505551234", "Hello");
+    EXPECT_EQ(no_chip_utf8.code(), absl::StatusCode::kFailedPrecondition);
+    EXPECT_THAT(std::string(no_chip_utf8.message()), HasSubstr("guest radio HAL"));
+
+    const absl::Status no_chip_pdu = client->ReceiveSmsEncoded({0x00, 0x24, 0x00});
+    EXPECT_EQ(no_chip_pdu.code(), absl::StatusCode::kFailedPrecondition);
+    EXPECT_THAT(std::string(no_chip_pdu.message()), HasSubstr("guest radio HAL"));
+
+    // Mid-RPC chip disconnect during ExecuteAction (INTERNAL -> FetchCell NOT_FOUND ->
+    // GuestRadioNotReadyError). Use freshly primed clients (pending_cell_info_sync_ == false) so
+    // disconnect_chip_on_next_execute triggers during ReceiveSmsUtf8 / ReceiveSmsEncoded rather
+    // than during SyncCellInfo.
+    state->registered_chip_id = 7;
+    auto utf8_disc_client = MakeClientWithFakeState(state);
+    ASSERT_TRUE(utf8_disc_client->ListCalls().ok());
+    state->disconnect_chip_on_next_execute = true;
+    const absl::Status disconnected_utf8 = utf8_disc_client->ReceiveSmsUtf8("+16505551234", "Hello");
+    EXPECT_EQ(disconnected_utf8.code(), absl::StatusCode::kFailedPrecondition);
+    EXPECT_THAT(std::string(disconnected_utf8.message()), HasSubstr("guest radio HAL"));
+
+    state->registered_chip_id = 7;
+    auto pdu_disc_client = MakeClientWithFakeState(state);
+    ASSERT_TRUE(pdu_disc_client->ListCalls().ok());
+    state->disconnect_chip_on_next_execute = true;
+    const absl::Status disconnected_pdu = pdu_disc_client->ReceiveSmsEncoded({0x00, 0x24, 0x00});
+    EXPECT_EQ(disconnected_pdu.code(), absl::StatusCode::kFailedPrecondition);
+    EXPECT_THAT(std::string(disconnected_pdu.message()), HasSubstr("guest radio HAL"));
+}
 }  // namespace
 }  // namespace goldfish::netsim

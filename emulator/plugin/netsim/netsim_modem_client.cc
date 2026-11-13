@@ -26,6 +26,7 @@
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
@@ -33,6 +34,7 @@
 #include "android/emulation/control/absl_status_translate.h"
 #include "android/status/status_macros.h"
 #include "emulator/telnet/netsim_connection_provider.h"
+#include "goldfish/parsing/hexbin.h"
 #include "netsim/common.pb.h"
 
 namespace goldfish::netsim {
@@ -377,6 +379,19 @@ absl::Status VerifyCanTerminateVoiceCall(const ::netsim::cell::Cell& cell,
                 "': voice_registration=", ::netsim::cell::RegistrationStatus_Name(reg),
                 " (expected REGISTERED_HOME or ROAMING). Set cell_status_voice to HOME or "
                 "ROAMING via setCellInfo and retry."));
+    }
+    return absl::OkStatus();
+}
+
+absl::Status VerifyCanTerminateSms(const ::netsim::cell::Cell& cell) {
+    const auto reg = cell.voice_registration();
+    if (reg != ::netsim::cell::RegistrationStatus::REGISTERED_HOME &&
+        reg != ::netsim::cell::RegistrationStatus::ROAMING) {
+        return absl::FailedPreconditionError(absl::StrCat(
+                "Failed to deliver incoming SMS: voice_registration=",
+                ::netsim::cell::RegistrationStatus_Name(reg),
+                " (expected REGISTERED_HOME or ROAMING). Disable airplane mode on the Android "
+                "device and retry."));
     }
     return absl::OkStatus();
 }
@@ -963,15 +978,81 @@ absl::StatusOr<std::vector<Call>> NetsimModemClient::ListCalls() {
     return calls;
 }
 
-absl::Status NetsimModemClient::ReceiveSmsUtf8(const std::string_view /*sender*/,
-                                               const std::string_view /*message*/) {
-    return absl::UnimplementedError(
-            "Failed to execute receiveSms in NetsimModemClient: SMS RPCs are not implemented yet.");
+absl::Status NetsimModemClient::ReceiveSmsUtf8(const std::string_view sender,
+                                               const std::string_view message) {
+    if (sender.empty()) {
+        return absl::InvalidArgumentError(
+                "Failed to deliver SMS: sender address is empty. Provide a non-empty sender phone "
+                "number or alphanumeric address.");
+    }
+    std::optional<absl::Status> domain_error;
+    const absl::Status status = WithCellularChip(
+            [this, sender, message, &domain_error](const uint32_t chip_id) -> absl::Status {
+                domain_error = std::nullopt;
+                ASSIGN_OR_RETURN(const auto cell, FetchCell(chip_id));
+                RETURN_IF_ERROR(VerifyCanTerminateSms(cell));
+                ::netsim::cell::ExecuteCellRequest req;
+                auto* sms = req.mutable_receive_sms();
+                sms->set_sender(std::string(sender));
+                sms->set_text(std::string(message));
+                const absl::Status exec_status = ExecuteAction(chip_id, std::move(req));
+                if (absl::IsInternal(exec_status)) {
+                    const absl::Status probe_status = FetchCell(chip_id).status();
+                    if (!probe_status.ok()) {
+                        return probe_status;
+                    }
+                }
+                if (IsNetsimValidationFailure(exec_status)) {
+                    domain_error = absl::InvalidArgumentError(absl::StrCat(
+                            "Failed to deliver SMS from '", sender,
+                            "': netsimd rejected the sender address format (",
+                            exec_status.message(),
+                            "). Provide a non-empty sender containing only ASCII letters, digits, "
+                            "'+', '-', spaces, or parentheses."));
+                    return absl::OkStatus();
+                }
+                if (absl::IsInternal(exec_status)) {
+                    domain_error = exec_status;
+                    return absl::OkStatus();
+                }
+                return exec_status;
+            });
+    if (absl::IsNotFound(status)) {
+        return GuestRadioNotReadyError("receiveSms", avd_name_);
+    }
+    RETURN_IF_ERROR(status);
+    if (domain_error.has_value()) {
+        return *domain_error;
+    }
+    return absl::OkStatus();
 }
 
-absl::Status NetsimModemClient::ReceiveSmsEncoded(std::vector<uint8_t> /*binary*/) {
-    return absl::UnimplementedError(
-            "Failed to execute receiveSms in NetsimModemClient: SMS RPCs are not implemented yet.");
+absl::Status NetsimModemClient::ReceiveSmsEncoded(std::vector<uint8_t> binary) {
+    if (binary.empty()) {
+        return absl::InvalidArgumentError(
+                "Failed to deliver encoded SMS PDU: PDU payload is empty. Provide a valid 3GPP TS "
+                "23.040 SMS-DELIVER PDU prefixed by the SMSC length byte.");
+    }
+    const size_t sca_len = binary.front();
+    if (1U + sca_len >= binary.size()) {
+        return absl::InvalidArgumentError(
+                absl::StrCat("Failed to deliver encoded SMS PDU: SMSC header length byte (",
+                             sca_len, ") leaves 0 TPDU bytes in a ", binary.size(),
+                             "-byte payload. Prefix raw TPDUs with '00' for the default SMSC."));
+    }
+
+    const std::string hex_pdu = absl::AsciiStrToUpper(::goldfish::parsing::BinToHex(binary));
+    const absl::Status status = WithCellularChip([this, &hex_pdu](const uint32_t chip_id) {
+        ASSIGN_OR_RETURN(const auto cell, FetchCell(chip_id));
+        RETURN_IF_ERROR(VerifyCanTerminateSms(cell));
+        ::netsim::cell::ExecuteCellRequest req;
+        req.mutable_receive_pdu()->set_pdu(hex_pdu);
+        return ExecuteAction(chip_id, std::move(req));
+    });
+    if (absl::IsNotFound(status)) {
+        return GuestRadioNotReadyError("receiveSms", avd_name_);
+    }
+    return status;
 }
 
 absl::Status NetsimModemClient::UpdateClock() {
