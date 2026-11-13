@@ -38,6 +38,7 @@
 #include "android/base/system.h"
 #include "android/process/command.h"
 #include "android/status/status_macros.h"
+#include "goldfish/adb/adb_host_server.h"
 #include "goldfish/file/file.h"
 #include "goldfish/file/file_lock.h"
 
@@ -405,6 +406,38 @@ absl::StatusOr<AdbKeyResult> EnsurePrivateAdbKey(const fs::path& android_user_di
             android::base::file::mv_file(tmp_privkey, privkey_path, /*fallback_to_copy_rm=*/false));
 
     return AdbKeyResult{.private_key_path = privkey_path, .newly_created = true};
+}
+
+absl::StatusOr<std::string> ResolveHostAdbPublicKey(const fs::path& android_user_dir,
+                                                    const fs::path& sdk_directory,
+                                                    bool is_shared_user_directory) {
+    if (android_user_dir.empty()) {
+        return absl::NotFoundError(
+                "Android user directory is not configured; set HOME or ANDROID_SDK_HOME");
+    }
+
+    ASSIGN_OR_RETURN(const AdbKeyResult private_key,
+                     EnsurePrivateAdbKey(android_user_dir, sdk_directory));
+
+    if (private_key.newly_created && is_shared_user_directory) {
+        if (const absl::Status kill_status = AdbHostServer::killServer(); kill_status.ok()) {
+            LOG(WARNING) << "Generated new ADB key in " << android_user_dir
+                         << "; stopped running host ADB server so it reloads the new key.";
+        } else if (!absl::IsUnavailable(kill_status)) {
+            LOG(WARNING) << "Generated new ADB key in " << android_user_dir
+                         << ", but failed to stop running host ADB server: " << kill_status
+                         << "; run 'adb kill-server' so it reloads the new key.";
+        }
+    }
+
+    std::string public_key;
+    if (!PubkeyFromPrivkey(private_key.private_key_path, &public_key)) {
+        return absl::InternalError(absl::StrCat("failed to derive ADB public key from ",
+                                                private_key.private_key_path.string(),
+                                                "; remove the corrupted key so it can be "
+                                                "recreated"));
+    }
+    return public_key;
 }
 
 }  // namespace goldfish::adb

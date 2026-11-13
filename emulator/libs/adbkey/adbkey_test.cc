@@ -398,6 +398,34 @@ TEST_F(AdbKeyTest, ConcurrentEnsurePrivateAdbKeyGeneratesOnce) {
     EXPECT_EQ(newly_created_count, 1);
 }
 
+TEST_F(AdbKeyTest, ResolveHostAdbPublicKeyDerivesPublicKeyAndValidatesInput) {
+    EXPECT_THAT(ResolveHostAdbPublicKey(fs::path{}),
+                absl_testing::StatusIs(
+                        absl::StatusCode::kNotFound,
+                        ::testing::HasSubstr("Android user directory is not configured")));
+
+    const fs::path sdk_dir = test_dir_->Path() / "sdk";
+    CreateStubAdbExecutable(sdk_dir / "platform-tools");
+    const fs::path user_dir = test_dir_->Path() / ".android";
+
+    ScopedFakeAdbKeygen fake_keygen;
+    ASSERT_OK_AND_ASSIGN(
+            const std::string resolved_pubkey,
+            ResolveHostAdbPublicKey(user_dir, sdk_dir, /*is_shared_user_directory=*/false));
+    EXPECT_EQ(fake_keygen.invocations(), 1);
+
+    std::string expected_pubkey;
+    ASSERT_TRUE(PubkeyFromPrivkey(user_dir / "adbkey", &expected_pubkey));
+    EXPECT_EQ(resolved_pubkey, expected_pubkey);
+
+    {
+        std::ofstream(user_dir / "adbkey", std::ios::binary | std::ios::trunc) << "not-a-valid-pem";
+    }
+    EXPECT_THAT(ResolveHostAdbPublicKey(user_dir, sdk_dir, /*is_shared_user_directory=*/false),
+                absl_testing::StatusIs(absl::StatusCode::kInternal,
+                                       ::testing::HasSubstr("failed to derive ADB public key")));
+}
+
 // Test digest to verify.
 const uint8_t kDigest[] = {
     0x31, 0x5f, 0x5b, 0xdb, 0x76, 0xd0, 0x78, 0xc4, 0x3b, 0x8a, 0xc0, 0x06, 0x4e, 0x4a, 0x01, 0x64,

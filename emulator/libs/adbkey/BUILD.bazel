@@ -44,6 +44,7 @@ cc_library(
     includes = ["include"],
     visibility = ["//visibility:public"],
     deps = [
+        ":adb_host_server",
         "//emulator/libs/file",
         "//emulator/libs/file:file_lock",
         "//emulator/libs/process",
