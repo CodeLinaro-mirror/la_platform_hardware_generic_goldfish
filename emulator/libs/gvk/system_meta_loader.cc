@@ -156,8 +156,7 @@ std::filesystem::path ResolveIcdLibraryPath(const std::filesystem::path& icd_pat
 
 #if defined(_WIN32)
 IMetaLoader::Ptr TryLoadFromIcdDirectory(const std::filesystem::path& dir) {
-    std::vector<std::filesystem::path> files =
-            android::base::file::scan_dir(dir, /*fullPath=*/true);
+    std::vector<std::filesystem::path> files = android::base::file::scan_dir(dir);
     std::sort(files.begin(), files.end());
     bool found_json_manifest = false;
     for (const std::filesystem::path& file : files) {

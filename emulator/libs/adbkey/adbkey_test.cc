@@ -80,9 +80,9 @@ TEST_F(AdbKeyTest, KeyDoesNotExist) {
 TEST_F(AdbKeyTest, EmptyUserDirReturnsEmpty) {
     EXPECT_EQ(fs::path{}, GetPrivateAdbKeyPath(fs::path{}));
     auto res = EnsurePrivateAdbKey(fs::path{});
-    EXPECT_THAT(res, absl_testing::StatusIs(
-                             absl::StatusCode::kInvalidArgument,
-                             ::testing::HasSubstr("android_user_dir must not be empty")));
+    EXPECT_THAT(res,
+                absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                       ::testing::HasSubstr("android_user_dir must not be empty")));
 }
 
 TEST_F(AdbKeyTest, EmptyHomeDirDoesNotFallbackToTempDir) {
@@ -194,7 +194,7 @@ TEST_F(AdbKeyTest, EnsurePrivateAdbKeyGeneratesViaSdkPlatformTools) {
     EXPECT_TRUE(android::base::file::is_file(user_dir / "adbkey"));
     EXPECT_TRUE(android::base::file::is_file(user_dir / "adbkey.pub"));
     for (const fs::path& entry : android::base::file::scan_dir(user_dir)) {
-        EXPECT_FALSE(absl::StrContains(entry.string(), ".tmp.")) << entry;
+        EXPECT_FALSE(absl::StrContains(entry.filename().string(), ".tmp.")) << entry;
     }
 
     std::string derived_pub;
@@ -342,7 +342,7 @@ TEST_F(AdbKeyTest, EnsurePrivateAdbKeyFailsWhenAdbKeygenExitsNonZero) {
     EXPECT_THAT(res, absl_testing::StatusIs(absl::StatusCode::kInternal));
     EXPECT_FALSE(android::base::file::exists(user_dir / "adbkey"));
     for (const fs::path& entry : android::base::file::scan_dir(user_dir)) {
-        EXPECT_FALSE(absl::StrContains(entry.string(), ".tmp.")) << entry;
+        EXPECT_FALSE(absl::StrContains(entry.filename().string(), ".tmp.")) << entry;
     }
 }
 
@@ -402,9 +402,8 @@ TEST_F(AdbKeyTest, ConcurrentEnsurePrivateAdbKeyGeneratesOnce) {
 
 TEST_F(AdbKeyTest, ResolveHostAdbPublicKeyDerivesPublicKeyAndValidatesInput) {
     EXPECT_THAT(ResolveHostAdbPublicKey(fs::path{}),
-                absl_testing::StatusIs(
-                        absl::StatusCode::kInvalidArgument,
-                        ::testing::HasSubstr("android_user_dir must not be empty")));
+                absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                       ::testing::HasSubstr("android_user_dir must not be empty")));
 
     const fs::path sdk_dir = test_dir_->Path() / "sdk";
     CreateStubAdbExecutable(sdk_dir / "platform-tools");

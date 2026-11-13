@@ -71,7 +71,7 @@ bool JwkDirectoryObserver::Start() {
 void JwkDirectoryObserver::ScanJwkPath() {
     loaded_keys_.Clear();
     LOG(INFO) << "Scanning " << jwk_path_ << "for jwk keys.";
-    for (const auto& path : base::file::scan_dir(jwk_path_, true)) {
+    for (const auto& path : base::file::scan_dir(jwk_path_)) {
         if (!path_filter_(path)) {
             continue;
         }

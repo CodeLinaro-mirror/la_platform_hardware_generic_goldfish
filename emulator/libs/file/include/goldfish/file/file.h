@@ -16,8 +16,11 @@
 
 // NOLINTBEGIN
 #include <filesystem>
+#include <string>
+#include <vector>
 
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/time/time.h"
 
 #include "goldfish/base/storage_capacity.h"
@@ -47,8 +50,30 @@ absl::StatusOr<StorageCapacity> file_size(const fs::path& path) noexcept;
 absl::StatusOr<StorageCapacity> free_space(const fs::path& path) noexcept;
 absl::StatusOr<absl::Time> last_write_time(const fs::path& path) noexcept;
 
-std::vector<fs::path> scan_dir(const fs::path& dirPath, bool fullPath = false) noexcept;
-std::vector<fs::path> scan_dir_recursive(const fs::path& dirPath) noexcept;
+struct DirEntry {
+    fs::path path;
+    fs::file_type type = fs::file_type::none;
+
+    // Compares `path` lexically and `type` by value.
+    bool operator==(const DirEntry& other) const noexcept = default;
+};
+
+// Note: Loads all directory entries into memory at once.
+// Not intended for very large directory structures.
+// When `check_links` is true, populates `DirEntry::type` via `symlink_status`
+// without following symlinks; when false, leaves `type` as `file_type::none`
+// to avoid extra stat/lstat syscalls.
+// When `strict` is true, returns an error on any directory-read or stat failure
+// (other than concurrently removed entries); when false, logs warnings and skips
+// unreadable entries/subdirectories on a best-effort basis.
+absl::StatusOr<std::vector<DirEntry>> scan_dir_entries(const fs::path& dir_path,
+                                                       bool check_links = true,
+                                                       bool strict = true) noexcept;
+absl::StatusOr<std::vector<DirEntry>> scan_dir_entries_recursive(const fs::path& dir_path,
+                                                                 bool check_links = true,
+                                                                 bool strict = true) noexcept;
+std::vector<fs::path> scan_dir(const fs::path& dir_path) noexcept;
+std::vector<fs::path> scan_dir_recursive(const fs::path& dir_path) noexcept;
 
 absl::StatusOr<unsigned> mode(const fs::path& path) noexcept;
 

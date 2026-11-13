@@ -365,7 +365,7 @@ class FileBackedAvd : public Avd {
 
         if (options.wipe_data) {
             LOG(WARNING) << "Performing factory reset: clearing AVD for an initial cold boot";
-            for (const auto& entry : base::file::scan_dir(content_path_, /*fullPath=*/true)) {
+            for (const auto& entry : base::file::scan_dir(content_path_)) {
                 if (ShouldPreserveOnWipeData(entry.filename())) {
                     continue;
                 }
@@ -554,7 +554,7 @@ class FileBackedAvd : public Avd {
             return result;
         }
 
-        auto entries = android::base::file::scan_dir(snapshots_dir, /*fullPath=*/true);
+        auto entries = android::base::file::scan_dir(snapshots_dir);
         for (const auto& snap_path : entries) {
             if (!android::base::file::is_dir(snap_path)) {
                 continue;
@@ -599,7 +599,7 @@ class FileBackedAvd : public Avd {
 
             if (inspector) {
                 std::string img_info_accum;
-                auto files_in_snap = android::base::file::scan_dir(snap_path, /*fullPath=*/true);
+                auto files_in_snap = android::base::file::scan_dir(snap_path);
                 for (const auto& f : files_in_snap) {
                     std::string ext = f.extension().string();
                     if (ext == ".qcow2") {
@@ -630,7 +630,7 @@ class FileBackedAvd : public Avd {
                     ::goldfish::snapshot::FileSnapshotStore(content_dir, /*snapshot_version=*/0)
                             .VmStateImage();
             if (android::base::file::is_dir(content_dir)) {
-                auto root_files = android::base::file::scan_dir(content_dir, /*fullPath=*/true);
+                auto root_files = android::base::file::scan_dir(content_dir);
                 for (const auto& f : root_files) {
                     if (f.extension().string() == ".qcow2") {
                         std::string img_info = inspector(f);
