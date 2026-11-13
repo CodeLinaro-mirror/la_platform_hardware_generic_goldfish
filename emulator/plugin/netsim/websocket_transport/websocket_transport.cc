@@ -626,6 +626,7 @@ std::string WebSocketPath(const ChipConfig& chip, const TransportOptions& option
     AppendParam(path, sep, "variant", device.variant);
     AppendParam(path, sep, "arch", device.arch);
     AppendParam(path, sep, "avd_path", device.avd_path);
+    AppendParam(path, sep, "timezone", device.timezone);
     AppendParam(path, sep, "chip_id", chip.id);
     AppendParam(path, sep, "manufacturer", chip.manufacturer);
     AppendParam(path, sep, "product_name", chip.product_name);
