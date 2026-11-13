@@ -33,15 +33,21 @@
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/simulated_clock.h"
 #include "absl/time/time.h"
 
+#include "android/emulation/control/allow_list.h"
+#include "android/emulation/control/jwt_signer.h"
+#include "android/emulation/control/jwt_token_auth.h"
 #include "android/sockets/scoped_socket.h"
 #include "android/sockets/socket_utils.h"
 #include "emulator_controller.grpc.pb.h"
+#include "goldfish/file/file.h"
 #include "goldfish/file/file_atomic.h"
 
 using absl_testing::IsOk;
 using absl_testing::StatusIs;
+using android::emulation::control::AllowList;
 using android::emulation::control::BlockingEmulatorGrpcClient;
 using android::emulation::control::CallbackEmulatorGrpcClient;
 using android::emulation::control::ConnectionState;
@@ -49,6 +55,8 @@ using android::emulation::control::EmulatorController;
 using android::emulation::control::EmulatorGrpcClientBuilder;
 using android::emulation::control::EmulatorStatus;
 using android::emulation::control::Endpoint;
+using android::emulation::control::JwtSigner;
+using android::emulation::control::JwtTokenAuth;
 using ::google::protobuf::Empty;
 using ::testing::AllOf;
 using ::testing::HasSubstr;
@@ -313,6 +321,96 @@ TEST_F(BlockingClientTest, Rpc_WithValidStub_Succeeds) {
     auto context = std::move(*contextOrStatus);
     grpc::Status status = stub->getStatus(context.get(), request, &response);
     ASSERT_TRUE(status.ok());
+    EXPECT_EQ(response.version(), "test-version");
+}
+
+TEST_F(BlockingClientTest, Rpc_WithJwtSignerAndJwtProtectedServer_Succeeds) {
+    TmpDiscoveryFile jwk_dir;
+    auto signer = JwtSigner::Create();
+    ASSERT_THAT(signer, IsOk());
+
+    ASSERT_THAT(android::base::file::CreatePrivateFileExclusive(
+                        jwk_dir.path() / "custom_key_0.jwk", (*signer)->PublicJwkSet()),
+                IsOk());
+
+    auto allow_list = AllowList::FromJson(R"#({
+        "allowlist": [
+            {
+                "iss": "android-console",
+                "allowed": [
+                    "/android.emulation.control.EmulatorController/.*"
+                ]
+            }
+        ]
+    })#");
+
+    auto server_creds = ::grpc::experimental::LocalServerCredentials(LOCAL_TCP);
+    server_creds->SetAuthMetadataProcessor(std::make_shared<JwtTokenAuth>(
+            jwk_dir.path(), jwk_dir.path() / "active.jwk", allow_list.get()));
+
+    grpc::ServerBuilder builder;
+    int selected_port = 0;
+    builder.AddListeningPort("localhost:0", server_creds, &selected_port);
+    builder.RegisterService(&service);
+    server = builder.BuildAndStart();
+    ASSERT_NE(server, nullptr);
+    server_address = absl::StrCat("localhost:", selected_port);
+
+    Endpoint endpoint;
+    endpoint.set_target(server_address);
+    // Verify that WithJwtSigner overrides any stale static token header.
+    auto* stale_header = endpoint.add_required_headers();
+    stale_header->set_key("authorization");
+    stale_header->set_value("Bearer stale-static-token");
+
+    auto client = EmulatorGrpcClientBuilder()
+                          .WithEndpoint(endpoint)
+                          .WithJwtSigner(*signer)
+                          .BuildBlocking();
+    ASSERT_THAT(client, IsOk());
+    ASSERT_THAT((*client)->Connect(absl::Seconds(5)), IsOk());
+
+    auto stub = (*client)->Stub<EmulatorController>();
+    ASSERT_THAT(stub, IsOk());
+
+    Empty request;
+    EmulatorStatus response;
+    auto context = (*client)->NewContext();
+    ASSERT_THAT(context, IsOk());
+    grpc::Status rpc_status = (*stub)->getStatus(context->get(), request, &response);
+    ASSERT_TRUE(rpc_status.ok()) << rpc_status.error_message();
+    EXPECT_EQ(response.version(), "test-version");
+}
+
+TEST_F(BlockingClientTest, Rpc_WithFailingJwtSigner_LogsWarningAndLetsServerDecide) {
+    StartServer();
+
+    // A simulated clock set before the Unix epoch causes Tink's RawJwtBuilder::SetIssuedAt
+    // to fail when GetBearerToken() is called in HeaderInjector::GetMetadata.
+    absl::SimulatedClock invalid_clock(absl::FromUnixSeconds(-10));
+    auto signer = JwtSigner::Create("android-console", JwtSigner::DefaultConsoleRoles(),
+                                    JwtSigner::kDefaultTokenTtl, invalid_clock);
+    ASSERT_THAT(signer, IsOk());
+    EXPECT_FALSE((*signer)->GetBearerToken().ok());
+
+    Endpoint endpoint;
+    endpoint.set_target(server_address);
+    auto client = EmulatorGrpcClientBuilder()
+                          .WithEndpoint(endpoint)
+                          .WithJwtSigner(*signer)
+                          .BuildBlocking();
+    ASSERT_THAT(client, IsOk());
+    ASSERT_THAT((*client)->Connect(absl::Seconds(5)), IsOk());
+
+    auto stub = (*client)->Stub<EmulatorController>();
+    ASSERT_THAT(stub, IsOk());
+
+    Empty request;
+    EmulatorStatus response;
+    auto context = (*client)->NewContext();
+    ASSERT_THAT(context, IsOk());
+    grpc::Status rpc_status = (*stub)->getStatus(context->get(), request, &response);
+    ASSERT_TRUE(rpc_status.ok()) << rpc_status.error_message();
     EXPECT_EQ(response.version(), "test-version");
 }
 

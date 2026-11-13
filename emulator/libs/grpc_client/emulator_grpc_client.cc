@@ -27,6 +27,7 @@
 
 #include "android/emulation/control/basic_token_auth.h"
 #include "android/emulation/control/grpc_channel_factory.h"
+#include "android/emulation/control/jwt_signer.h"
 #include "android/goldfish/ini_file.h"
 #include "android/status/status_macros.h"
 #include "goldfish/eventing/event_sources.h"
@@ -61,8 +62,11 @@ class EmulatorGrpcClientImpl : public std::enable_shared_from_this<EmulatorGrpcC
     friend class CallbackEmulatorGrpcClient;
 
   public:
-    explicit EmulatorGrpcClientImpl(Endpoint dest, InterceptorFactories interceptors)
-            : endpoint_(std::move(dest)), interceptors_(std::move(interceptors)) {}
+    explicit EmulatorGrpcClientImpl(Endpoint dest, InterceptorFactories interceptors,
+                                    std::shared_ptr<const JwtSigner> jwt_signer = nullptr)
+            : endpoint_(std::move(dest))
+            , interceptors_(std::move(interceptors))
+            , jwt_signer_(std::move(jwt_signer)) {}
     virtual ~EmulatorGrpcClientImpl() { Disconnect(); }
 
     const Endpoint& GetEndpoint() const { return endpoint_; }
@@ -90,6 +94,7 @@ class EmulatorGrpcClientImpl : public std::enable_shared_from_this<EmulatorGrpcC
 
     Endpoint endpoint_;
     InterceptorFactories interceptors_;
+    std::shared_ptr<const JwtSigner> jwt_signer_;
     std::shared_ptr<grpc::CallCredentials> credentials_;
     std::atomic<ConnectionState> state_{ConnectionState::kDisconnected};
 
@@ -183,7 +188,7 @@ void EmulatorGrpcClientImpl::CreateChannelIfNeeded() {
     const absl::MutexLock lock(channel_mutex_);
     if (channel_) return;
 
-    GrpcChannelFactory factory(endpoint_, std::move(interceptors_));
+    GrpcChannelFactory factory(endpoint_, std::move(interceptors_), jwt_signer_);
     channel_ = factory.CreateChannel();
     credentials_ = factory.Credentials();
 }
@@ -305,13 +310,21 @@ EmulatorGrpcClientBuilder& EmulatorGrpcClientBuilder::WithInterceptor(
     return *this;
 }
 
+EmulatorGrpcClientBuilder& EmulatorGrpcClientBuilder::WithJwtSigner(
+        std::shared_ptr<const JwtSigner> jwt_signer) {
+    if (!status_.ok()) return *this;
+    jwt_signer_ = std::move(jwt_signer);
+    return *this;
+}
+
 template <typename TClient>
 absl::StatusOr<std::unique_ptr<TClient>> EmulatorGrpcClientBuilder::BuildClient() {
     if (!status_.ok()) {
         return status_;
     }
     auto client = std::make_unique<TClient>();
-    client->p_impl_ = std::make_shared<EmulatorGrpcClientImpl>(destination_, std::move(factories_));
+    client->p_impl_ = std::make_shared<EmulatorGrpcClientImpl>(destination_, std::move(factories_),
+                                                               std::move(jwt_signer_));
     return client;
 }
 
@@ -331,7 +344,7 @@ EmulatorGrpcClientBuilder::BuildTargetAndChannel() {
         return status_;
     }
     std::string target = destination_.target();
-    GrpcChannelFactory factory(destination_, std::move(factories_));
+    GrpcChannelFactory factory(destination_, std::move(factories_), std::move(jwt_signer_));
     auto channel = factory.CreateChannel();
     if (!channel) {
         return MakeChannelCreationError(target);

@@ -186,6 +186,14 @@ TEST(AllowListTest, can_parse_default_list) {
             list->IsRed("android-studio", "/android.emulation.v2.SystemService/GetSystemState"));
     EXPECT_TRUE(list->IsRed("android-studio", "/android.emulation.v2.RtcService/RequestRtcStream"));
 
+    // Telnet console and launcher issuer is allowed for V1 controller/snapshot/incubating RPCs.
+    EXPECT_TRUE(list->IsAllowed("android-console",
+                                "/android.emulation.control.EmulatorController/setVmState"));
+    EXPECT_TRUE(list->IsAllowed("android-console",
+                                "/android.emulation.control.SnapshotService/ListSnapshots"));
+    EXPECT_TRUE(
+            list->IsRed("android-console", "/android.emulation.v2.SystemService/GetSystemState"));
+
     // Gradle V1 allowed and protected endpoints must remain intact.
     EXPECT_TRUE(list->IsAllowed("gradle-utp-emulator-control",
                                 "/android.emulation.control.EmulatorController/getSensor"));
