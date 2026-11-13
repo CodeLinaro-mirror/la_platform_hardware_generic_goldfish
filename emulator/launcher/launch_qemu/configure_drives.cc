@@ -128,15 +128,16 @@ absl::StatusOr<SdCardConfig> GetSdCardConfig(const Avd& avd, const AndroidOption
 
 }  // namespace
 
-absl::StatusOr<std::vector<std::unique_ptr<PciDevice>>> getDiskConfigs(const Avd& avd,
-                                                                       const AndroidOptions& opts) {
+absl::StatusOr<std::vector<std::unique_ptr<PciDevice>>> getDiskConfigs(
+        const Avd& avd, const AndroidOptions& opts, const UserPaths& user_paths) {
     const auto& sys_img_paths = avd.GetSystemImagePaths();
 
     const auto userdata_path = getUserdataImgPath(avd);
     uint64_t userdata_create_size = 0;
     std::optional<fs::path> userdata_src_dir;
     if (!hasImgOrValidQcow2(userdata_path)) {
-        ASSIGN_OR_RETURN(userdata_src_dir, prepareUserdataSrcDir(avd, sys_img_paths.data_dir));
+        ASSIGN_OR_RETURN(userdata_src_dir,
+                         prepareUserdataSrcDir(avd, sys_img_paths.data_dir, user_paths));
         userdata_create_size = getDataSize(avd, opts);
     }
 
