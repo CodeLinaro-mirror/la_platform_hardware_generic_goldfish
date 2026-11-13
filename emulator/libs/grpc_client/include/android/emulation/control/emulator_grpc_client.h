@@ -39,6 +39,7 @@ namespace android::emulation::control {
 class BlockingEmulatorGrpcClient;
 class CallbackEmulatorGrpcClient;
 class EmulatorGrpcClientBuilder;
+class JwtSigner;
 
 using ::android::emulation::remote::Endpoint;
 using grpc::experimental::ClientInterceptorFactoryInterface;
@@ -376,6 +377,18 @@ class EmulatorGrpcClientBuilder {
             std::unique_ptr<ClientInterceptorFactoryInterface> factory);
 
     /**
+     * @brief Configures the client to sign and attach a local JWT on every RPC.
+     *
+     * When a non-null @p jwt_signer is provided, the client attaches a freshly
+     * signed Bearer JWT authorization header to every RPC call, taking
+     * precedence over any static `grpc.token` discovered from an `.ini` file.
+     *
+     * @param jwt_signer Shared pointer to the local `JwtSigner` instance.
+     * @return A reference to the builder for chaining.
+     */
+    EmulatorGrpcClientBuilder& WithJwtSigner(std::shared_ptr<const JwtSigner> jwt_signer);
+
+    /**
      * @brief Builds a `BlockingEmulatorGrpcClient`.
      *
      * This method constructs a synchronous client based on the configuration
@@ -419,6 +432,7 @@ class EmulatorGrpcClientBuilder {
     absl::Status status_{absl::OkStatus()};
     InterceptorFactories factories_;
     Endpoint destination_;
+    std::shared_ptr<const JwtSigner> jwt_signer_;
 };
 
 }  // namespace android::emulation::control

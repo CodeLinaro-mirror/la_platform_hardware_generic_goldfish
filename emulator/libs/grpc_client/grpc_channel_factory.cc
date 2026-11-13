@@ -17,52 +17,79 @@
 #include <grpcpp/grpcpp.h>
 
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
 #include "absl/log/log.h"
 #include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
+
+#include "android/emulation/control/basic_token_auth.h"
+#include "android/emulation/control/jwt_signer.h"
 
 namespace android::emulation::control {
 
 namespace {
-// A plugin that inserts a set of headers.
+// A plugin that inserts a set of headers and optional dynamically signed JWTs.
 class HeaderInjector : public grpc::MetadataCredentialsPlugin {
   public:
-    explicit HeaderInjector(std::unordered_map<std::string, std::string> headers)
-            : headers_(std::move(headers)) {}
+    explicit HeaderInjector(std::unordered_map<std::string, std::string> headers,
+                            std::shared_ptr<const JwtSigner> jwt_signer = nullptr)
+            : headers_(std::move(headers)), jwt_signer_(std::move(jwt_signer)) {}
     ~HeaderInjector() override = default;
 
-    grpc::Status GetMetadata(grpc::string_ref /*service_url*/, grpc::string_ref /*method_name*/,
+    grpc::Status GetMetadata(grpc::string_ref service_url, grpc::string_ref method_name,
                              const grpc::AuthContext& /*channel_auth_context*/,
                              std::multimap<grpc::string, grpc::string>* metadata) override {
         for (const auto& v : headers_) {
             metadata->insert(std::make_pair(v.first, v.second));
+        }
+        if (jwt_signer_) {
+            if (auto token = jwt_signer_->GetBearerToken(); token.ok()) {
+                metadata->insert(std::make_pair(BasicTokenAuth::kDefaultHeader,
+                                                absl::StrCat("Bearer ", *token)));
+            } else {
+                LOG(WARNING) << "Failed to mint Bearer JWT for issuer '" << jwt_signer_->Issuer()
+                             << "' on RPC '"
+                             << std::string_view(service_url.data(), service_url.size()) << "/"
+                             << std::string_view(method_name.data(), method_name.size())
+                             << "': " << token.status()
+                             << ". Proceeding without an 'authorization' header so the server can "
+                                "enforce its authentication policy.";
+            }
         }
         return grpc::Status::OK;
     }
 
   private:
     std::unordered_map<std::string, std::string> headers_;
+    std::shared_ptr<const JwtSigner> jwt_signer_;
 };
 
 }  // namespace
 
-GrpcChannelFactory::GrpcChannelFactory(Endpoint endpoint, InterceptorFactories interceptors)
-        : endpoint_(std::move(endpoint)), interceptors_(std::move(interceptors)) {}
+GrpcChannelFactory::GrpcChannelFactory(Endpoint endpoint, InterceptorFactories interceptors,
+                                       std::shared_ptr<const JwtSigner> jwt_signer)
+        : endpoint_(std::move(endpoint))
+        , interceptors_(std::move(interceptors))
+        , jwt_signer_(std::move(jwt_signer)) {}
 
 std::shared_ptr<grpc::CallCredentials> GrpcChannelFactory::Credentials() const {
     if (credentials_) {
         return credentials_;
     }
 
-    if (!endpoint_.required_headers().empty()) {
+    if (!endpoint_.required_headers().empty() || jwt_signer_ != nullptr) {
         std::unordered_map<std::string, std::string> map;
         for (const auto& header : endpoint_.required_headers()) {
+            if (jwt_signer_ != nullptr && header.key() == BasicTokenAuth::kDefaultHeader) {
+                continue;
+            }
             map[header.key()] = header.value();
         }
         credentials_ = grpc::MetadataCredentialsFromPlugin(
-                std::make_unique<HeaderInjector>(std::move(map)));
+                std::make_unique<HeaderInjector>(std::move(map), jwt_signer_));
     }
     return credentials_;
 }
