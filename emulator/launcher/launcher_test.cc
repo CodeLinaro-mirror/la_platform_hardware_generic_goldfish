@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "absl/base/log_severity.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/log/scoped_mock_log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -54,6 +55,7 @@
 #include "goldfish/metrics/studio_file_metrics_writer.h"
 #include "goldfish/network/endpoint.h"
 #include "host-common/constants.h"
+#include "launch_qemu/cpu_device.h"
 #include "launch_qemu/launch_qemu.h"
 #include "mock_avd.h"
 #include "uv.h"
@@ -1583,6 +1585,121 @@ TEST_F(LauncherTest, OmitsVirtioVsockDeviceOnApi30AndIncludesItOnApi31) {
                         testing::Contains("virtio-goldfish-adb,host_port=5555"));
         }
     }
+}
+
+TEST_F(LauncherTest, DisablesVirtioIoeventfdOnNonKvmAccelerators) {
+    const auto initial_accel = GetCurrentCpuAccelerator();
+    absl::Cleanup cleanup = [initial_accel] {
+        CpuDevice::forceHostArch_TestOnly(Avd::CpuArchitecture::kUnknown);
+        ResetCurrentCpuAccelerator(initial_accel);
+    };
+
+    auto avd = CreateMockAvd();
+    EXPECT_CALL(*avd, Arch()).WillRepeatedly(Return(Avd::CpuArchitecture::kX86));
+    EXPECT_CALL(*avd, Abi()).WillRepeatedly(Return("x86_64"));
+    CpuDevice::forceHostArch_TestOnly(Avd::CpuArchitecture::kX86);
+    SetCurrentCpuAcceleratorForTesting(CpuAccelerator::CPU_ACCELERATOR_WHPX,
+                                       AndroidCpuAcceleration::ANDROID_CPU_ACCELERATION_READY, "");
+
+    EmulatorPorts ports{.serial_number = 5554, .adb_port = 5555};
+    ChardevEndpoints chardev_endpoints;
+    LaunchQemu emulator{EmulatorConfig{ports,
+                                       chardev_endpoints,
+                                       {},
+                                       user_paths,
+                                       emulator_paths,
+                                       *avd,
+                                       opts,
+                                       feature_flags,
+                                       gpu_selection}};
+
+    auto launch_config = emulator.launch_config();
+    ASSERT_TRUE(launch_config.ok()) << launch_config.status();
+    EXPECT_THAT(launch_config->args, testing::Contains("virtio-serial-pci.ioeventfd=off"));
+    EXPECT_THAT(launch_config->args, testing::Contains("virtio-blk-pci.ioeventfd=off"));
+    EXPECT_THAT(launch_config->args, testing::Contains("virtio-net-pci.ioeventfd=off"));
+    EXPECT_THAT(launch_config->args, testing::Not(testing::Contains("virtio-mmio.ioeventfd=off")));
+
+    EXPECT_CALL(*avd, Arch()).WillRepeatedly(Return(Avd::CpuArchitecture::kArm));
+    EXPECT_CALL(*avd, Abi()).WillRepeatedly(Return("arm64-v8a"));
+    CpuDevice::forceHostArch_TestOnly(Avd::CpuArchitecture::kArm);
+    SetCurrentCpuAcceleratorForTesting(CpuAccelerator::CPU_ACCELERATOR_HVF,
+                                       AndroidCpuAcceleration::ANDROID_CPU_ACCELERATION_READY, "");
+    LaunchQemu arm_emulator{EmulatorConfig{ports,
+                                           chardev_endpoints,
+                                           {},
+                                           user_paths,
+                                           emulator_paths,
+                                           *avd,
+                                           opts,
+                                           feature_flags,
+                                           gpu_selection}};
+    auto arm_launch_config = arm_emulator.launch_config();
+    ASSERT_TRUE(arm_launch_config.ok()) << arm_launch_config.status();
+    EXPECT_THAT(arm_launch_config->args, testing::Contains("virtio-serial-pci.ioeventfd=off"));
+    EXPECT_THAT(arm_launch_config->args, testing::Contains("virtio-blk-pci.ioeventfd=off"));
+    EXPECT_THAT(arm_launch_config->args, testing::Contains("virtio-net-pci.ioeventfd=off"));
+    EXPECT_THAT(arm_launch_config->args, testing::Contains("virtio-mmio.ioeventfd=off"));
+}
+
+TEST_F(LauncherTest, KeepsVirtioIoeventfdOnKvm) {
+    const auto initial_accel = GetCurrentCpuAccelerator();
+    absl::Cleanup cleanup = [initial_accel] {
+        CpuDevice::forceHostArch_TestOnly(Avd::CpuArchitecture::kUnknown);
+        ResetCurrentCpuAccelerator(initial_accel);
+    };
+
+    auto avd = CreateMockAvd();
+    EXPECT_CALL(*avd, Arch()).WillRepeatedly(Return(Avd::CpuArchitecture::kX86));
+    EXPECT_CALL(*avd, Abi()).WillRepeatedly(Return("x86_64"));
+    CpuDevice::forceHostArch_TestOnly(Avd::CpuArchitecture::kX86);
+    SetCurrentCpuAcceleratorForTesting(CpuAccelerator::CPU_ACCELERATOR_KVM,
+                                       AndroidCpuAcceleration::ANDROID_CPU_ACCELERATION_READY, "");
+
+    EmulatorPorts ports{.serial_number = 5554, .adb_port = 5555};
+    ChardevEndpoints chardev_endpoints;
+    LaunchQemu emulator{EmulatorConfig{ports,
+                                       chardev_endpoints,
+                                       {},
+                                       user_paths,
+                                       emulator_paths,
+                                       *avd,
+                                       opts,
+                                       feature_flags,
+                                       gpu_selection}};
+
+    auto launch_config = emulator.launch_config();
+    ASSERT_TRUE(launch_config.ok()) << launch_config.status();
+    EXPECT_THAT(launch_config->args,
+                testing::Not(testing::Contains("virtio-serial-pci.ioeventfd=off")));
+    EXPECT_THAT(launch_config->args,
+                testing::Not(testing::Contains("virtio-blk-pci.ioeventfd=off")));
+    EXPECT_THAT(launch_config->args,
+                testing::Not(testing::Contains("virtio-net-pci.ioeventfd=off")));
+    EXPECT_THAT(launch_config->args, testing::Not(testing::Contains("virtio-mmio.ioeventfd=off")));
+
+    EXPECT_CALL(*avd, Arch()).WillRepeatedly(Return(Avd::CpuArchitecture::kArm));
+    EXPECT_CALL(*avd, Abi()).WillRepeatedly(Return("arm64-v8a"));
+    CpuDevice::forceHostArch_TestOnly(Avd::CpuArchitecture::kArm);
+    LaunchQemu arm_emulator{EmulatorConfig{ports,
+                                           chardev_endpoints,
+                                           {},
+                                           user_paths,
+                                           emulator_paths,
+                                           *avd,
+                                           opts,
+                                           feature_flags,
+                                           gpu_selection}};
+    auto arm_launch_config = arm_emulator.launch_config();
+    ASSERT_TRUE(arm_launch_config.ok()) << arm_launch_config.status();
+    EXPECT_THAT(arm_launch_config->args,
+                testing::Not(testing::Contains("virtio-serial-pci.ioeventfd=off")));
+    EXPECT_THAT(arm_launch_config->args,
+                testing::Not(testing::Contains("virtio-blk-pci.ioeventfd=off")));
+    EXPECT_THAT(arm_launch_config->args,
+                testing::Not(testing::Contains("virtio-net-pci.ioeventfd=off")));
+    EXPECT_THAT(arm_launch_config->args,
+                testing::Not(testing::Contains("virtio-mmio.ioeventfd=off")));
 }
 
 }  // namespace

@@ -64,6 +64,43 @@ bool SupportsVirtconsoleLogcat(std::string_view build_type) {
     return build_type == "userdebug" || build_type == "eng";
 }
 
+// Disables virtio ioeventfd on accelerators that lack kernel-level ioeventfd
+// support (e.g., Windows WHPX/AEHD, macOS HVF, TCG). Without kernel ioeventfd,
+// every guest virtqueue kick already causes a VM-exit and acquires the BQL in
+// memory_region_dispatch_write(), so ioeventfd=on only adds a redundant
+// userspace EventNotifier bounce through g_poll() and extra GPollFD handles
+// (which on Windows can exceed MAXIMUM_WAIT_OBJECTS - 1 = 63 in g_poll()).
+class VirtioIoeventfdConfig : public Device {
+  public:
+    explicit VirtioIoeventfdConfig(const CpuDevice& cpu_device)
+            : Device("virtio_ioeventfd_config"), cpu_device_(cpu_device) {}
+
+    absl::Status initialize(const EmulatorConfig& /*emulator*/) override {
+        return absl::OkStatus();
+    }
+
+    std::vector<std::string> getQemuParameters(const EmulatorConfig& emulator) const override {
+        if (cpu_device_.accelerator() == "kvm") {
+            return {};
+        }
+        std::vector<std::string> params = {
+            "-global", "virtio-serial-pci.ioeventfd=off", "-global", "virtio-blk-pci.ioeventfd=off",
+            "-global", "virtio-net-pci.ioeventfd=off",
+        };
+        if (emulator.avd().Arch() == Avd::CpuArchitecture::kArm) {
+            // ARM attaches virtio-blk-device and virtio-net-device via virtio-mmio
+            // (sysbus, hotpluggable=false). Only pass this global on ARM so x86
+            // avoids QEMU's unused non-hotpluggable global property warning.
+            params.emplace_back("-global");
+            params.emplace_back("virtio-mmio.ioeventfd=off");
+        }
+        return params;
+    }
+
+  private:
+    const CpuDevice& cpu_device_;
+};
+
 }  // namespace
 
 absl::Status LaunchQemu::addDevices() {
@@ -96,6 +133,7 @@ absl::Status LaunchQemu::addDevices() {
         "-name", absl::StrFormat("%s,debug-threads=on", Device::EscapeQemuOptionValue(a.Name()))});
     addDevice<Machine>();
     const auto& cpu_device = addDevice<CpuDevice>();
+    addDevice<VirtioIoeventfdConfig>(cpu_device);
     addDevice<MemoryDevice>();
     addDevice<HugePageDevice>();
     addDevice<KernelDevice>(cpu_device);
@@ -111,7 +149,6 @@ absl::Status LaunchQemu::addDevices() {
     });
 
     // This is needed for virtconsole (logcat, bt, uwb).
-    // TODO old emulator also created a virtio-serial device, do we need to?
     addDevice<ParameterList>(std::initializer_list<std::string>{
         "-device",
         "virtio-serial-pci",

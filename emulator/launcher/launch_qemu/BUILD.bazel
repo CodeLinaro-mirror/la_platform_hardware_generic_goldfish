@@ -201,6 +201,7 @@ cc_library(
     name = "cpu_device",
     srcs = ["cpu_device.cc"],
     hdrs = ["cpu_device.h"],
+    visibility = ["//emulator/launcher:__pkg__"],
     deps = [
         ":device",
         "//emulator/libs/cpu",
