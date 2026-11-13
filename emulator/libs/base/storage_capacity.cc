@@ -14,59 +14,83 @@
 #include "goldfish/base/storage_capacity.h"
 
 #include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
+#include <system_error>
 
-#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/ascii.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 
 namespace android::base {
 
 namespace {
 
-absl::StatusOr<uint64_t> ParseFromString(const std::string_view str) {
-    size_t processed_chars = 0;
-    uint64_t result = 0;
-
-    auto [ptr, ec] = std::from_chars(str.data(), str.data() + str.size(), result, 10);
-    if (ec != std::errc{}) {
-        if (ec == std::errc::invalid_argument)
-            return absl::InvalidArgumentError(absl::StrCat("Invalid number: ", str));
-        else if (ec == std::errc::result_out_of_range)
-            return absl::InvalidArgumentError(absl::StrCat("Number out of range: ", str));
-        else
-            return absl::UnknownError(absl::StrCat("Unknown error for: ", str));
+absl::StatusOr<unsigned> ParseUnitShift(const std::string_view suffix,
+                                        const std::string_view full_str) {
+    if (suffix.empty() || absl::EqualsIgnoreCase(suffix, "b")) {
+        return 0U;
     }
 
-    // Move the pointer past the processed characters
-    processed_chars = ptr - str.data();
+    unsigned shift = 0U;
+    switch (absl::ascii_tolower(static_cast<unsigned char>(suffix[0]))) {
+    case 'k':
+        shift = 10U;
+        break;
+    case 'm':
+        shift = 20U;
+        break;
+    case 'g':
+        shift = 30U;
+        break;
+    case 't':
+        shift = 40U;
+        break;
+    default:
+        return absl::InvalidArgumentError(absl::StrCat("Unknown label in: ", full_str));
+    }
 
-    if (processed_chars < str.size()) {
-        switch (*ptr) {
-        case 'b':
-        case 'B':
-            break;
-        case 'k':
-        case 'K':
-            result <<= 10;
-            break;
-        case 'm':
-        case 'M':
-            result <<= 20;
-            break;
-        case 'g':
-        case 'G':
-            result <<= 30;
-            break;
-        case 't':
-        case 'T':
-            result <<= 40;
-            break;
-        default:
-            return absl::InvalidArgumentError(absl::StrCat("Unknown label in: ", str));
+    const std::string_view tail = suffix.substr(1);
+    if (!tail.empty() && !absl::EqualsIgnoreCase(tail, "b") &&
+        !absl::EqualsIgnoreCase(tail, "ib")) {
+        return absl::InvalidArgumentError(absl::StrCat("Unknown label in: ", full_str));
+    }
+
+    return shift;
+}
+
+absl::StatusOr<uint64_t> ParseFromString(const std::string_view str) {
+    uint64_t result = 0U;
+    const char* const begin = str.data();
+    const char* const end = begin + str.size();
+
+    auto [ptr, ec] = std::from_chars(begin, end, result, 10);
+    if (ec == std::errc::invalid_argument) {
+        return absl::InvalidArgumentError(absl::StrCat("Invalid number: ", str));
+    }
+    if (ec == std::errc::result_out_of_range) {
+        return absl::InvalidArgumentError(absl::StrCat("Number out of range: ", str));
+    }
+    if (ec != std::errc{}) {
+        return absl::UnknownError(absl::StrCat("Unknown error for: ", str));
+    }
+
+    const std::string_view suffix(ptr, static_cast<size_t>(end - ptr));
+    absl::StatusOr<unsigned> shift = ParseUnitShift(suffix, str);
+    if (!shift.ok()) {
+        return shift.status();
+    }
+
+    if (*shift > 0U) {
+        if (result > (std::numeric_limits<uint64_t>::max() >> *shift)) {
+            return absl::InvalidArgumentError(absl::StrCat("Number out of range: ", str));
         }
+        result <<= *shift;
     }
 
     return result;
@@ -74,38 +98,19 @@ absl::StatusOr<uint64_t> ParseFromString(const std::string_view str) {
 
 }  // namespace
 
-StorageCapacity& StorageCapacity::operator-=(const StorageCapacity& rhs) {
-    // Handle potential underflow
-    if (bytes_ < rhs.Bytes()) {
-        LOG(WARNING) << "StorageCapacity cannot be negative";
-    }
-    bytes_ -= rhs.Bytes();
-    return *this;
-}
-
-StorageCapacity StorageCapacity::operator-(const StorageCapacity& rhs) const {
-    // Handle potential underflow
-    if (bytes_ < rhs.Bytes()) {
-        LOG(WARNING) << "StorageCapacity cannot be negative";
-    }
-    unsigned long long difference_bytes = bytes_ - rhs.Bytes();
-    return StorageCapacity(difference_bytes);
-}
-
 std::string StorageCapacity::String() const {
-    constexpr unsigned kShiftT = 40;
-    constexpr unsigned kShiftG = 30;
-    constexpr unsigned kShiftM = 20;
-    constexpr unsigned kShiftK = 10;
+    constexpr unsigned kShiftT = 40U;
+    constexpr unsigned kShiftG = 30U;
+    constexpr unsigned kShiftM = 20U;
+    constexpr unsigned kShiftK = 10U;
 
     const auto is_multiple_of = [](const ValueType value, const unsigned shift) -> ValueType {
-        constexpr ValueType kOne = 1;
+        constexpr ValueType kOne = 1ULL;
         const ValueType n = value >> shift;
-        if (n && !(value & ((kOne << shift) - 1U))) {
+        if (n != 0U && (value & ((kOne << shift) - 1ULL)) == 0U) {
             return n;
-        } else {
-            return 0;
         }
+        return 0U;
     };
 
     if (const ValueType n = is_multiple_of(bytes_, kShiftT); n != 0U) {
@@ -124,11 +129,12 @@ std::string StorageCapacity::String() const {
     return absl::StrCat(bytes_, "B");
 }
 
-absl::StatusOr<StorageCapacity> StorageCapacity::Parse(std::string_view str) {
-    auto parsed_bytes = ParseFromString(str);
-    if (parsed_bytes.ok()) return StorageCapacity(*parsed_bytes);
-
-    return parsed_bytes;
+absl::StatusOr<StorageCapacity> StorageCapacity::Parse(const std::string_view str) {
+    absl::StatusOr<uint64_t> parsed_bytes = ParseFromString(str);
+    if (!parsed_bytes.ok()) {
+        return parsed_bytes.status();
+    }
+    return StorageCapacity(*parsed_bytes);
 }
 
 }  // namespace android::base

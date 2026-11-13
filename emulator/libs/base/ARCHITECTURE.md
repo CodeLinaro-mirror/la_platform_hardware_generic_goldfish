@@ -9,7 +9,7 @@
 | :--- | :--- | :--- | :--- |
 | `IntrusivePtr` | `@goldfish//emulator/libs/base` | `include/goldfish/base/intrusive_ptr.h` | Smart pointer for objects with internal ref-counting. |
 | `UniqueHandle` | `@goldfish//emulator/libs/base` | `include/goldfish/base/unique_handle.h` | Generic RAII wrapper for handles (FDs, C-pointers). |
-| `StorageCapacity` | `@goldfish//emulator/libs/base:storage_capacity` | `include/goldfish/base/storage_capacity.h` | Type-safe handling of byte sizes (MiB, GiB, TiB) with literals (e.g. `512_MiB`). |
+| `StorageCapacity` | `@goldfish//emulator/libs/base:storage_capacity` | `include/goldfish/base/storage_capacity.h` | `constexpr` byte capacity value type (`_B`, `_KiB`, `_MiB`, `_GiB`, `_TiB`, `.Bytes()`..`.TiB()`, `Align()`, `Parse()`). |
 
 ## Critical Infrastructure
 * **Zero Overhead:** These classes are designed to have zero runtime overhead compared to manual management (template-based).
