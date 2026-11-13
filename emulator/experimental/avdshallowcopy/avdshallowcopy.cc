@@ -13,19 +13,17 @@
 #include <iostream>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
 
 #include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
-#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 
 #include "android/goldfish/ini_file.h"
 #include "android/status/status_macros.h"
 #include "goldfish/file/file.h"
-#include "goldfish/fsimage/qcow2.h"
+#include "goldfish/fsimage/shallow_copy.h"
 
 namespace {
 
@@ -91,45 +89,6 @@ absl::Status UpdateConfigIniFile(const fs::path& config_ini_path, std::string_vi
     return absl::OkStatus();
 }
 
-absl::Status ShallowCopyDirectoryRecursive(const fs::path& src_dir, const fs::path& dst_dir) {
-    std::error_code ec;
-    for (fs::directory_iterator it(src_dir, ec); !ec && it != fs::directory_iterator();
-         it.increment(ec)) {
-        const fs::path src_path = it->path();
-        const fs::path dst_path = dst_dir / src_path.filename();
-
-        const fs::file_status st = it->symlink_status(ec);
-        if (ec) {
-            return absl::InternalError(
-                    absl::StrFormat("Failed to stat '%s': %s", src_path.string(), ec.message()));
-        }
-
-        if (st.type() == fs::file_type::directory) {
-            RETURN_IF_ERROR(android::base::file::mkdir(dst_path, 0755));
-            RETURN_IF_ERROR(ShallowCopyDirectoryRecursive(src_path, dst_path));
-        } else if (st.type() == fs::file_type::regular) {
-            const std::string ext = src_path.extension().string();
-            if (absl::EqualsIgnoreCase(ext, ".img")) {
-                continue;
-            } else if (absl::EqualsIgnoreCase(ext, ".qcow2")) {
-                RETURN_IF_ERROR(goldfish::fsimage::CreateQcow2Overlay(dst_path, src_path));
-            } else {
-                RETURN_IF_ERROR(android::base::file::cp_file(src_path, dst_path));
-            }
-        } else {
-            // symlinks are not supported
-            return absl::InvalidArgumentError(absl::StrFormat("Unsupported file type (%d) at '%s'",
-                                                              static_cast<int>(st.type()),
-                                                              src_path.string()));
-        }
-    }
-    if (ec) {
-        return absl::InternalError(absl::StrFormat("Failed to iterate directory '%s': %s",
-                                                   src_dir.string(), ec.message()));
-    }
-    return absl::OkStatus();
-}
-
 absl::Status ShallowCopyAvd(const fs::path& avd_dir, std::string_view src_name,
                             std::string_view dst_name) {
     constexpr std::string_view kConfigIni = "config.ini";
@@ -176,7 +135,7 @@ absl::Status ShallowCopyAvd(const fs::path& avd_dir, std::string_view src_name,
     };
 
     RETURN_IF_ERROR(CopyIniFile(src_ini, dst_ini, dst_avd_dir, dst_name));
-    RETURN_IF_ERROR(ShallowCopyDirectoryRecursive(src_avd_dir, dst_avd_dir));
+    RETURN_IF_ERROR(goldfish::fsimage::ShallowCopyDirectory(src_avd_dir, dst_avd_dir));
     RETURN_IF_ERROR(UpdateConfigIniFile(dst_avd_dir / kConfigIni, dst_name));
     std::move(cleanup).Cancel();
     return absl::OkStatus();

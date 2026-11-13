@@ -8,7 +8,7 @@ cc_binary_with_manifest(
     visibility = ["//visibility:public"],
     deps = [
         "//emulator/libs/file",
-        "//emulator/libs/fsimage:qcow2",
+        "//emulator/libs/fsimage:shallow_copy",
         "//emulator/libs/ini_file",
         "//emulator/libs/status_macros",
         "@abseil-cpp//absl/cleanup",
