@@ -2,6 +2,42 @@ load("@aemu//tools/clang_tidy:defs.bzl", "clang_tidy_test")
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 
 cc_library(
+    name = "adb_host_server",
+    srcs = ["adb_host_server.cc"],
+    hdrs = ["include/goldfish/adb/adb_host_server.h"],
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//emulator/libs/sockets",
+        "//emulator/libs/status_macros",
+        "//emulator/libs/system",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+cc_test(
+    name = "adb_host_server_test",
+    size = "small",
+    srcs = [
+        "adb_host_server_test.cc",
+        "test_input_buffer_socket_server_thread.h",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":adb_host_server",
+        "//emulator/libs/sockets",
+        "//emulator/libs/system:test-headers",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/status",
+    ],
+)
+
+cc_library(
     name = "adbkey",
     srcs = ["adbkey.cc"],
     hdrs = ["include/goldfish/adb/adbkey.h"],
@@ -65,6 +101,7 @@ cc_test(
 clang_tidy_test(
     name = "tidy",
     targets = [
+        "adb_host_server",
         "adbkey",
         "adbkey_test",
         "test_support",
