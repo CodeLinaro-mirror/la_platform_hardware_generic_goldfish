@@ -24,10 +24,9 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
-
-#include "absl/cleanup/cleanup.h"
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 
 #include "android/base/testing/needs_winsock.h"
@@ -533,6 +532,121 @@ TEST_F(VsockTest, CreditStarvationBuffersWithoutCreditRequestStormAndResumesOnCr
     EXPECT_EQ(packets_[0].hdr.op, VIRTIO_VSOCK_OP_RW);
     EXPECT_EQ(packets_[0].payload, "89ABCDEF");
     socket.reset();
+}
+
+TEST_F(VsockTest, CreditStarvedStreamDoesNotBlockOtherStreamsAndResumesOnPiggybackedRwCredit) {
+    SocketPtr starved_socket = ConnectStream(kGuestPort, /*guest_buf_alloc=*/8);
+    ASSERT_FALSE(packets_.empty());
+    const uint32_t starved_host_port = packets_.back().hdr.src_port;
+
+    SocketPtr active_socket = ConnectStream(kGuestPort + 1, /*guest_buf_alloc=*/65536);
+    const uint32_t active_host_port = packets_.back().hdr.src_port;
+
+    SocketPtr idle_socket = ConnectStream(kGuestPort + 2, /*guest_buf_alloc=*/65536);
+    packets_.clear();
+
+    // Fill starved_socket's 8-byte credit window and leave 8 bytes buffered.
+    const std::string starved_payload = "0123456789ABCDEF";
+    starved_socket->SendAsync(starved_payload.data(), starved_payload.size());
+    ASSERT_EQ(packets_.size(), 1U);
+    EXPECT_EQ(packets_[0].hdr.src_port, starved_host_port);
+    EXPECT_EQ(packets_[0].payload, "01234567");
+    packets_.clear();
+
+    // Sending on active_socket while starved_socket is credit-starved must
+    // deliver active_socket's packet immediately without stalling behind
+    // starved_socket or touching idle_socket.
+    const std::string active_payload = "active-stream-payload";
+    active_socket->SendAsync(active_payload.data(), active_payload.size());
+    ASSERT_EQ(packets_.size(), 1U);
+    EXPECT_EQ(packets_[0].hdr.src_port, active_host_port);
+    EXPECT_EQ(packets_[0].hdr.op, VIRTIO_VSOCK_OP_RW);
+    EXPECT_EQ(packets_[0].payload, active_payload);
+    packets_.clear();
+
+    // Guest sends an OP_RW packet to starved_socket with piggybacked fwd_cnt=8,
+    // reopening its credit window without an explicit OP_CREDIT_UPDATE packet.
+    const std::string guest_reply = "ok";
+    struct virtio_vsock_hdr rw_hdr = {
+        .src_cid = kGuestCid,
+        .dst_cid = kHostCid,
+        .src_port = kGuestPort,
+        .dst_port = starved_host_port,
+        .len = static_cast<uint32_t>(guest_reply.size()),
+        .type = VIRTIO_VSOCK_TYPE_STREAM,
+        .op = VIRTIO_VSOCK_OP_RW,
+        .flags = 0,
+        .buf_alloc = 8,
+        .fwd_cnt = 8,
+    };
+    void* stream = goldfish_virtio_vsock_accept_guest_to_host_rw_start(impl_, &rw_hdr);
+    ASSERT_NE(stream, nullptr);
+    const int erase = goldfish_virtio_vsock_accept_guest_to_host_rw(
+            impl_, stream, guest_reply.data(), guest_reply.size());
+    EXPECT_EQ(erase, 0);
+    goldfish_virtio_vsock_accept_guest_to_host_rw_end(impl_, stream, erase);
+
+    EXPECT_NE(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+    ASSERT_EQ(packets_.size(), 2U);
+    EXPECT_EQ(packets_[0].hdr.src_port, starved_host_port);
+    EXPECT_EQ(packets_[0].hdr.op, VIRTIO_VSOCK_OP_CREDIT_UPDATE);
+    EXPECT_EQ(packets_[1].hdr.src_port, starved_host_port);
+    EXPECT_EQ(packets_[1].hdr.op, VIRTIO_VSOCK_OP_RW);
+    EXPECT_EQ(packets_[1].payload, "89ABCDEF");
+
+    idle_socket.reset();
+    active_socket.reset();
+    starved_socket.reset();
+}
+
+TEST_F(VsockTest, VqFullDuringMultiStreamSendResumesRemainingStreamsAndHandlesUnplugWhilePending) {
+    SocketPtr socket_a = ConnectStream(kGuestPort, /*guest_buf_alloc=*/65536);
+    const uint32_t host_port_a = packets_.back().hdr.src_port;
+
+    SocketPtr socket_b = ConnectStream(kGuestPort + 1, /*guest_buf_alloc=*/65536);
+    const uint32_t host_port_b = packets_.back().hdr.src_port;
+
+    SocketPtr socket_c = ConnectStream(kGuestPort + 2, /*guest_buf_alloc=*/65536);
+    const uint32_t host_port_c = packets_.back().hdr.src_port;
+    packets_.clear();
+
+    // Allow only 4 bytes before the virtqueue reports full.
+    vq_bytes_allowance_ = 4;
+    const std::string payload_a = "AAAAAAAA";
+    const std::string payload_b = "BBBB";
+    const std::string payload_c = "CCCC";
+    socket_a->SendAsync(payload_a.data(), payload_a.size());
+    socket_b->SendAsync(payload_b.data(), payload_b.size());
+    socket_c->SendAsync(payload_c.data(), payload_c.size());
+
+    // Only the first 4 bytes of socket_a fit before the virtqueue filled.
+    ASSERT_EQ(packets_.size(), 1U);
+    EXPECT_EQ(packets_[0].hdr.src_port, host_port_a);
+    EXPECT_EQ(packets_[0].payload, "AAAA");
+    packets_.clear();
+
+    // Unplug socket_b while it is queued in the middle of the pending list.
+    socket_b.reset();
+    ASSERT_EQ(packets_.size(), 1U);
+    EXPECT_EQ(packets_[0].hdr.src_port, host_port_b);
+    EXPECT_EQ(packets_[0].hdr.op, VIRTIO_VSOCK_OP_SHUTDOWN);
+    packets_.clear();
+
+    // Reopen virtqueue space and drain: socket_a's remaining 4 bytes and
+    // socket_c's 4 bytes must be sent in order, and socket_b's buffered data
+    // must not be sent after unplug.
+    vq_bytes_allowance_ = SIZE_MAX;
+    EXPECT_NE(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+    ASSERT_EQ(packets_.size(), 2U);
+    EXPECT_EQ(packets_[0].hdr.src_port, host_port_a);
+    EXPECT_EQ(packets_[0].hdr.op, VIRTIO_VSOCK_OP_RW);
+    EXPECT_EQ(packets_[0].payload, "AAAA");
+    EXPECT_EQ(packets_[1].hdr.src_port, host_port_c);
+    EXPECT_EQ(packets_[1].hdr.op, VIRTIO_VSOCK_OP_RW);
+    EXPECT_EQ(packets_[1].payload, "CCCC");
+
+    socket_c.reset();
+    socket_a.reset();
 }
 
 class MockAsyncSocketServer : public goldfish::async::AsyncSocketServer {
