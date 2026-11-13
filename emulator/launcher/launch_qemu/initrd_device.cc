@@ -335,7 +335,7 @@ std::vector<std::pair<std::string, std::string>> getUserspaceBootProperties(
             params.push_back({adbKeyProp, *key});
         } else {
             LOG(WARNING) << "No ADB public key available to pass to the guest (" << key.status()
-                         << "). Guest ADB connections may be unauthorized; resolve the issue above "
+                         << "). Guest ADB connections may be unauthorized; resolve the issue "
                             "and restart the emulator.";
         }
     }
