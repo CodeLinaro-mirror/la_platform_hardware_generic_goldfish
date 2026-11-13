@@ -18,6 +18,32 @@
 #include "absl/log/log.h"
 
 namespace cuttlefish {
+namespace {
+
+XMLElement* FindChildByMenuId(XMLElement* parent, std::string_view menu_id,
+                              const char* tag = nullptr) {
+  for (auto* child = parent->FirstChildElement(tag); child;
+       child = child->NextSiblingElement(tag)) {
+    auto* attr = child->FindAttribute("menuId");
+    if (attr && attr->Value() == menu_id) {
+      return child;
+    }
+  }
+  return nullptr;
+}
+
+std::string FormatProactiveCommand(XMLElement* element,
+                                   std::string_view prefix = "+CUSATP:") {
+  auto* text = element->FindAttribute("text");
+  return std::string(prefix) + (text ? text->Value() : "");
+}
+
+bool IsSelectItemCommand(XMLElement* element) {
+  auto* cmd = element->FindAttribute("cmd");
+  return cmd && std::string_view(cmd->Value()) == "24";
+}
+
+}  // namespace
 
 StkService::StkService(int32_t service_id, ChannelMonitor* channel_monitor,
                        ThreadLooper* thread_looper)
@@ -77,11 +103,7 @@ void StkService::HandleReportStkServiceIsRunning(const Client& client) {
   }
 
   XMLElement *setup_menu = root->FirstChildElement("SETUPMENU");
-  auto text = setup_menu->FindAttribute("text");
-
-  std::string unsol_command = "+CUSATP:";
-  unsol_command += text ? text->Value() : "";
-  SendUnsolicitedCommand(unsol_command);
+  SendUnsolicitedCommand(FormatProactiveCommand(setup_menu));
 }
 
 /**
@@ -127,32 +149,16 @@ void StkService::HandleSendEnvelope(const Client& client , std::string& command)
     return;
   }
 
-  auto select_item = setup_menu->FirstChildElement("SELECTITEM");
-  while (select_item) {
-    auto menu_id_attr = select_item->FindAttribute("menuId");
-    if (menu_id_attr && menu_id_attr->Value() == menu_id) {
-      break;
-    }
-    select_item = select_item->NextSiblingElement("SELECTITEM");
-  }
+  auto* select_item = FindChildByMenuId(setup_menu, menu_id, "SELECTITEM");
   if (!select_item) {
     LOG(ERROR) << "Not found menu id: " << menu_id;
     return;
   }
 
-  auto select_item_cmd = select_item->FindAttribute("cmd");
-  if (select_item_cmd) {
-    std::string cmd_str = select_item_cmd->Value();
-    if (cmd_str == "24") {  // SELECT_ITEM
-      current_select_item_menu_ids_.push_back(menu_id);
-    }
+  if (IsSelectItemCommand(select_item)) {  // SELECT_ITEM
+    current_select_item_menu_ids_.push_back(menu_id);
   }
-
-  std::string unsol_command = "+CUSATP:";
-  auto text = select_item->FindAttribute("text");
-  std::string text_value = text ? text->Value() : "";
-  unsol_command.append(text_value);
-  SendUnsolicitedCommand(unsol_command);
+  SendUnsolicitedCommand(FormatProactiveCommand(select_item));
 }
 
 /**
@@ -202,19 +208,8 @@ XMLElement* StkService::GetCurrentSelectItem() {
    * </SELECTITEM>
    */
   XMLElement* select_item = nullptr;
-  auto iter = current_select_item_menu_ids_.begin();
-  for (; iter != current_select_item_menu_ids_.end(); ++iter) {
-    select_item = menu->FirstChildElement("SELECTITEM");
-    while (select_item) {
-      auto menu_id_attr = select_item->FindAttribute("menuId");
-      if (menu_id_attr && menu_id_attr->Value() == *iter) {
-        auto menu_id_str = menu_id_attr->Value();
-        if (menu_id_str == *iter) {
-          break;
-        }
-      }
-      select_item = select_item->NextSiblingElement("SELECTITEM");
-    }
+  for (const auto& menu_id : current_select_item_menu_ids_) {
+    select_item = FindChildByMenuId(menu, menu_id, "SELECTITEM");
     if (!select_item) {
       break;
     }
@@ -229,75 +224,52 @@ void StkService::OnUnsolicitedCommandForTR(std::string& command) {
   cmd.SkipPrefix();
   auto data = cmd.GetNextStr();
   auto menu_id = data.substr(data.size() - 2);
+  auto end_session = [this]() {
+    current_select_item_menu_ids_.clear();
+    SendUnsolicitedCommand("+CUSATEND");
+  };
+  auto send_selected_text = [this](XMLElement* item) {
+    if (item && item->FindAttribute("text")) {
+      SendUnsolicitedCommand(FormatProactiveCommand(item, "+CUSATP: "));
+    }
+  };
 
   // '10': UICC_SESSION_TERM_BY_USER
   // '12': NO_RESPONSE_FROM_USER
   if (menu_id == "10" || menu_id == "12") {
-    current_select_item_menu_ids_.clear();
-    SendUnsolicitedCommand("+CUSATEND");
+    end_session();
     return;
   }
 
   XMLElement *select_item = GetCurrentSelectItem();
   if (!select_item) {
-    current_select_item_menu_ids_.clear();
-    SendUnsolicitedCommand("+CUSATEND");
+    end_session();
     return;
   }
 
   if (menu_id == "11") {  // BACKWARD_MOVE_BY_USER
     current_select_item_menu_ids_.pop_back();
     if (current_select_item_menu_ids_.size() >= 1) {
-      select_item = GetCurrentSelectItem();
-      auto text = select_item->FindAttribute("text");
-      if (text) {
-        std::string unsol_command = "+CUSATP: ";
-        unsol_command += text->Value();
-        SendUnsolicitedCommand(unsol_command);
-      }
+      send_selected_text(GetCurrentSelectItem());
     } else {
       SendUnsolicitedCommand("+CUSATEND");
     }
     return;
   } else if (menu_id == "00") {  // OK
-    auto text = select_item->FindAttribute("text");
-    if (text) {
-      std::string unsol_command = "+CUSATP: ";
-      unsol_command += text->Value();
-      SendUnsolicitedCommand(unsol_command);
-    }
+    send_selected_text(select_item);
     return;
   }
 
-  auto final = select_item->FirstChildElement();
-  while (final) {
-    auto attr = final->FindAttribute("menuId");
-    if (attr && attr->Value() == menu_id) {
-      std::string attr_value = attr->Value();
-      if (attr_value == menu_id) {
-        break;
-      }
-    }
-    final = final->NextSiblingElement();
-  }
+  auto* final = FindChildByMenuId(select_item, menu_id);
   if (!final) {
-    current_select_item_menu_ids_.clear();
-    SendUnsolicitedCommand("+CUSATEND");
+    end_session();
     return;
   }
 
-  auto cmd_attr = final->FindAttribute("cmd");
-  if (cmd_attr) {
-    std::string cmd_attr_str = cmd_attr->Value();
-    if (cmd_attr_str == "24") {
-      std::string menu_id_str(menu_id);
-      current_select_item_menu_ids_.push_back(menu_id_str);
-    }
+  if (IsSelectItemCommand(final)) {
+    current_select_item_menu_ids_.emplace_back(menu_id);
   }
-  auto text = final->FindAttribute("text");
-  std::string unsol_command = "+CUSATP:";
-  unsol_command += text ? text->Value() : "";
-  SendUnsolicitedCommand(unsol_command);
+  SendUnsolicitedCommand(FormatProactiveCommand(final));
 }
 
 }  // namespace cuttlefish
