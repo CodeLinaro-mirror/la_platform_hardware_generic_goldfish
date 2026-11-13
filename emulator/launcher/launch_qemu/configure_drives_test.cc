@@ -13,6 +13,8 @@
 #include "android/goldfish/hardware_config.h"
 #include "disk_drive.h"
 #include "fake_emulator.h"
+#include "goldfish/adb/adbkey.h"
+#include "goldfish/adb/testing/adbkey_test_support.h"
 #include "goldfish/file/file.h"
 #include "goldfish/file/storage_capacity.h"
 #include "goldfish/fsimage/exfat.h"
@@ -230,6 +232,44 @@ TEST_F(ConfigureDrivesTest, AddDrivesUserdataFromDirectory) {
     EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
     EXPECT_FALSE(hw_.hw_sdCard);
     ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+}
+
+TEST_F(ConfigureDrivesTest, AddDrivesUserdataFromLegacyDataDirInjectsAdbKey) {
+    base::file::rm(system_dir_ / "data" / "empty_data_disk").IgnoreError();
+    ASSERT_THAT(base::file::mkdir_recursive(system_dir_ / "data" / "app", 0755), IsOk());
+    ASSERT_THAT(base::file::touch(system_dir_ / "data" / "app" / "preinstalled.apk"), IsOk());
+
+    const fs::path android_user_dir = launcher_path_ / ".android";
+    ASSERT_THAT(base::file::mkdir_recursive(android_user_dir, 0750), IsOk());
+    const fs::path privkey_path = android_user_dir / "adbkey";
+    ASSERT_TRUE(::goldfish::adb::testing::GenerateTestAdbPrivateKey(privkey_path));
+
+    std::string expected_pubkey;
+    ASSERT_TRUE(::goldfish::adb::PubkeyFromPrivkey(privkey_path, &expected_pubkey));
+
+    FakeEmulator emu;
+    emu.user_paths().user_directory = android_user_dir;
+    ConfigureMockAvd(emu.mock_avd());
+    EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(30));
+
+    MockDeviceContainer mock_container;
+    EXPECT_CALL(mock_container, addNullDrive("sdcard", "08.0")).Times(1);
+    EXPECT_CALL(mock_container,
+                addWritableImgDrive("encrypt", "06.0", system_dir_ / "encryption_key.img",
+                                    user_dir_ / "encryptionkey.img.qcow2"))
+            .Times(1);
+    EXPECT_CALL(mock_container, addRoDrive("system", "03.0", system_dir_ / "system.img")).Times(1);
+    EXPECT_CALL(mock_container,
+                addWritableDirectoryDrive("userdata", "05.0", user_dir_ / "userdata.img",
+                                          user_dir_ / "userdata.img.qcow2", user_dir_ / "data"))
+            .Times(1);
+    EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
+    EXPECT_CALL(mock_container, addNullDrive("cache", "04.0")).Times(1);
+
+    ASSERT_THAT(addDrives(emu.config(), mock_container), IsOk());
+    EXPECT_TRUE(base::file::exists(user_dir_ / "data" / "app" / "preinstalled.apk"));
+    EXPECT_THAT(base::file::read_whole_file(user_dir_ / "data" / "misc" / "adb" / "adb_keys"),
+                ::absl_testing::IsOkAndHolds(absl::StrCat(expected_pubkey, "\n")));
 }
 
 TEST_F(ConfigureDrivesTest, AddDrivesSdCardCreatesEmuImageWhenMissing) {
@@ -486,8 +526,8 @@ TEST_F(ConfigureDrivesTest, AddDrivesSdCardAndCacheUseQcow2OverlaysWithoutImgPla
             .Times(1);
     EXPECT_CALL(mock_container, addRoDrive("system", "03.0", system_dir_ / "system.img")).Times(1);
     EXPECT_CALL(mock_container,
-                addBlankWritableDrive("userdata", "05.0", user_dir_ / "userdata.img",
-                                      user_dir_ / "userdata.img.qcow2"))
+                addWritableDirectoryDrive("userdata", "05.0", user_dir_ / "userdata.img",
+                                          user_dir_ / "userdata.img.qcow2", user_dir_ / "data"))
             .Times(1);
     EXPECT_CALL(mock_container, addRoDrive("vendor", "07.0", system_dir_ / "vendor.img")).Times(1);
     EXPECT_CALL(mock_container, addWritableImgDrive("cache", "04.0", user_dir_ / "cache.img",
@@ -510,8 +550,8 @@ TEST_F(ConfigureDrivesTest, AddDrivesLegacyArmOrdersSystemLastAndOmitsMissingNul
     MockDeviceContainer mock_container;
     ::testing::InSequence seq;
     EXPECT_CALL(mock_container,
-                addBlankWritableDrive("userdata", "05.0", user_dir_ / "userdata.img",
-                                      user_dir_ / "userdata.img.qcow2"))
+                addWritableDirectoryDrive("userdata", "05.0", user_dir_ / "userdata.img",
+                                          user_dir_ / "userdata.img.qcow2", user_dir_ / "data"))
             .Times(1);
     EXPECT_CALL(mock_container, addBlankWritableDrive("cache", "04.0", user_dir_ / "cache.img",
                                                       user_dir_ / "cache.img.qcow2"))

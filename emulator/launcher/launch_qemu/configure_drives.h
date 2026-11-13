@@ -28,7 +28,8 @@ namespace android::goldfish {
 
 namespace internal {
 absl::StatusOr<std::vector<std::unique_ptr<PciDevice>>> getDiskConfigs(const Avd& avd,
-                                                                       const AndroidOptions& opts);
+                                                                       const AndroidOptions& opts,
+                                                                       const UserPaths& user_paths);
 }  // namespace internal
 
 // Returns whether the userdata partition of the guest is new: the userdata drive creates a new
@@ -40,7 +41,8 @@ bool IsUserdataNew(const Avd& avd);
 // Templated for simplified testing.
 template <typename T>
 absl::Status addDrives(const EmulatorConfig& config, T& emulator) {
-    ASSIGN_OR_RETURN(auto disks, internal::getDiskConfigs(config.avd(), config.opts()));
+    ASSIGN_OR_RETURN(auto disks,
+                     internal::getDiskConfigs(config.avd(), config.opts(), config.user_paths()));
 
     for (std::unique_ptr<PciDevice>& disk : disks) {
         emulator.addDevice(std::move(disk));

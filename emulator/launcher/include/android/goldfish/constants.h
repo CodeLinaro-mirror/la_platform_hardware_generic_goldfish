@@ -27,6 +27,9 @@ constexpr int kMinSupportedApiLevel = 24;
 // goldfish-events ("qwerty2", ACPI GFSH0002) SysBus device.
 constexpr int kVirtioInputMinApiLevel = 29;
 
+// Minimum Android API level where adb keys are delivered through bootconfig.
+constexpr int kAdbKeysInBootconfigApiLevel = 31;
+
 // Minimum Android API level where virtio-vsock is available and used by adbd
 // and vendor HALs. Earlier APIs (API 24-30) disable virtio-vsock and use
 // goldfish_pipe ("pipe:qemud:adb:<port>") for ADB.
