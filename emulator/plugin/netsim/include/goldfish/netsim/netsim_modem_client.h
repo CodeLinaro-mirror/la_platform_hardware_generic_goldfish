@@ -53,9 +53,11 @@ class NetsimModemClient final : public ::goldfish::modem_simulator::IModemSimula
     absl::StatusOr<CellInfo> SetCellInfo(const CellInfo& cell_info) override
             ABSL_LOCKS_EXCLUDED(mutex_);
     absl::StatusOr<CellInfo> GetCellInfo() override ABSL_LOCKS_EXCLUDED(mutex_);
-    absl::StatusOr<Call> CreateCall(const Call& call) override ABSL_LOCKS_EXCLUDED(mutex_);
-    absl::StatusOr<Call> UpdateCall(const Call& call) override ABSL_LOCKS_EXCLUDED(mutex_);
-    absl::Status DeleteCall(const Call& call) override ABSL_LOCKS_EXCLUDED(mutex_);
+    absl::StatusOr<Call> CreateCall(const Call& call) override
+            ABSL_LOCKS_EXCLUDED(call_mutex_, mutex_);
+    absl::StatusOr<Call> UpdateCall(const Call& call) override
+            ABSL_LOCKS_EXCLUDED(call_mutex_, mutex_);
+    absl::Status DeleteCall(const Call& call) override ABSL_LOCKS_EXCLUDED(call_mutex_, mutex_);
     absl::StatusOr<std::vector<Call>> ListCalls() override ABSL_LOCKS_EXCLUDED(mutex_);
     absl::Status ReceiveSmsUtf8(std::string_view sender, std::string_view message) override
             ABSL_LOCKS_EXCLUDED(mutex_);
@@ -80,6 +82,7 @@ class NetsimModemClient final : public ::goldfish::modem_simulator::IModemSimula
     std::unique_ptr<Transport> transport_;
 
     mutable absl::Mutex mutex_;
+    mutable absl::Mutex call_mutex_ ABSL_ACQUIRED_BEFORE(mutex_);
     std::optional<uint32_t> cached_chip_id_ ABSL_GUARDED_BY(mutex_);
     CellInfo cell_info_ ABSL_GUARDED_BY(mutex_);
     bool pending_cell_info_sync_ ABSL_GUARDED_BY(mutex_) = false;
