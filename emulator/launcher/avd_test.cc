@@ -747,6 +747,24 @@ TEST_F(AvdTest, VendorProperty) {
     EXPECT_EQ(avd->VendorProperty("non_existent_key", "default_val"), "default_val");
 }
 
+TEST_F(AvdTest, BuildSdkFull) {
+    CreateTestAvd("sdk_full_avd", "android-37", 37);
+    const fs::path build_prop = paths_.sdk_directory / "sysimg" / "build.prop";
+
+    {
+        WriteToFile(build_prop, "ro.system.build.version.sdk=37\nro.product.cpu.abi=x86_64\n");
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("sdk_full_avd"));
+        EXPECT_EQ(avd->BuildSdkFull(), "");
+    }
+    {
+        WriteToFile(build_prop,
+                    "ro.system.build.version.sdk=37\nro.build.version.sdk_full=37.2\n"
+                    "ro.product.cpu.abi=x86_64\n");
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("sdk_full_avd"));
+        EXPECT_EQ(avd->BuildSdkFull(), "37.2");
+    }
+}
+
 TEST_F(AvdTest, ListSnapshotsWithoutInspector) {
     fs::path avd_dir = CreateTestAvd("snap_avd", "android-30", 30);
     fs::path snap1 = avd_dir / "snapshots" / "snap1";

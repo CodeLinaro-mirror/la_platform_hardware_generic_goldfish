@@ -236,6 +236,7 @@ struct BuildProp {
     }
 
     std::string Sdk() const { return build_ini.GetString("ro.build.version.sdk", "unknown"); }
+    std::string SdkFull() const { return build_ini.GetString("ro.build.version.sdk_full", ""); }
     std::string Number() const {
         return build_ini.GetString("ro.build.version.incremental", "unknown");
     }
@@ -441,6 +442,7 @@ class FileBackedAvd : public Avd {
     }
 
     std::string BuildSdk() const override { return build_ini_.Sdk(); }
+    std::string BuildSdkFull() const override { return build_ini_.SdkFull(); }
     std::string BuildId() const override { return build_ini_.Id(); }
     std::string BuildFingerprint() const override { return build_ini_.Fingerprint(); }
     int64_t BuildTimestamp() const override { return build_ini_.Timestamp(); }
