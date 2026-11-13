@@ -80,7 +80,9 @@ TEST_F(AdbKeyTest, KeyDoesNotExist) {
 TEST_F(AdbKeyTest, EmptyUserDirReturnsEmpty) {
     EXPECT_EQ(fs::path{}, GetPrivateAdbKeyPath(fs::path{}));
     auto res = EnsurePrivateAdbKey(fs::path{});
-    EXPECT_THAT(res, absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(res, absl_testing::StatusIs(
+                             absl::StatusCode::kInvalidArgument,
+                             ::testing::HasSubstr("android_user_dir must not be empty")));
 }
 
 TEST_F(AdbKeyTest, EmptyHomeDirDoesNotFallbackToTempDir) {
@@ -401,8 +403,8 @@ TEST_F(AdbKeyTest, ConcurrentEnsurePrivateAdbKeyGeneratesOnce) {
 TEST_F(AdbKeyTest, ResolveHostAdbPublicKeyDerivesPublicKeyAndValidatesInput) {
     EXPECT_THAT(ResolveHostAdbPublicKey(fs::path{}),
                 absl_testing::StatusIs(
-                        absl::StatusCode::kNotFound,
-                        ::testing::HasSubstr("Android user directory is not configured")));
+                        absl::StatusCode::kInvalidArgument,
+                        ::testing::HasSubstr("android_user_dir must not be empty")));
 
     const fs::path sdk_dir = test_dir_->Path() / "sdk";
     CreateStubAdbExecutable(sdk_dir / "platform-tools");
@@ -419,11 +421,25 @@ TEST_F(AdbKeyTest, ResolveHostAdbPublicKeyDerivesPublicKeyAndValidatesInput) {
     EXPECT_EQ(resolved_pubkey, expected_pubkey);
 
     {
+        std::ofstream(user_dir / "adbkey", std::ios::binary | std::ios::trunc);
+    }
+    EXPECT_THAT(ResolveHostAdbPublicKey(user_dir, sdk_dir, /*is_shared_user_directory=*/false),
+                absl_testing::StatusIs(
+                        absl::StatusCode::kDataLoss,
+                        ::testing::AllOf(::testing::HasSubstr("RSA private key file is empty"),
+                                         ::testing::HasSubstr((user_dir / "adbkey").string()),
+                                         ::testing::HasSubstr("remove the empty key file"))));
+
+    {
         std::ofstream(user_dir / "adbkey", std::ios::binary | std::ios::trunc) << "not-a-valid-pem";
     }
     EXPECT_THAT(ResolveHostAdbPublicKey(user_dir, sdk_dir, /*is_shared_user_directory=*/false),
-                absl_testing::StatusIs(absl::StatusCode::kInternal,
-                                       ::testing::HasSubstr("failed to derive ADB public key")));
+                absl_testing::StatusIs(
+                        absl::StatusCode::kDataLoss,
+                        ::testing::AllOf(
+                                ::testing::HasSubstr("failed to parse PEM RSA private key from"),
+                                ::testing::HasSubstr((user_dir / "adbkey").string()),
+                                ::testing::HasSubstr("remove the corrupted key file"))));
 }
 
 // Test digest to verify.

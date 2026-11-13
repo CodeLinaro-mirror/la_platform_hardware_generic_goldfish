@@ -15,6 +15,7 @@
 #include <openssl/base64.h>
 #include <openssl/bio.h>
 #include <openssl/bn.h>
+#include <openssl/err.h>
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
 
@@ -90,28 +91,34 @@ std::string_view Unquote(std::string_view value) {
     return value;
 }
 
-bssl::UniquePtr<RSA> ReadKeyFile(const fs::path& file) {
-    auto contents = android::base::file::read_whole_file(file, /*binary=*/true);
-    if (!contents.ok()) {
-        LOG(ERROR) << "Failed to open rsa file: " << file << ": " << contents.status();
-        return nullptr;
-    }
-    if (contents->empty()) {
-        LOG(ERROR) << "Empty rsa file: " << file;
-        return nullptr;
+absl::StatusOr<bssl::UniquePtr<RSA>> ReadKeyFile(const fs::path& file) {
+    ASSIGN_OR_RETURN(const std::string contents,
+                     android::base::file::read_whole_file(file, /*binary=*/true));
+    if (contents.empty()) {
+        return absl::DataLossError(absl::StrCat(
+                "RSA private key file is empty: ", file.string(),
+                "; remove the empty key file so the emulator can regenerate it"));
     }
 
     const bssl::UniquePtr<BIO> bio(
-            BIO_new_mem_buf(contents->data(), static_cast<int>(contents->size())));
+            BIO_new_mem_buf(contents.data(), static_cast<int>(contents.size())));
     if (!bio) {
-        LOG(ERROR) << "Failed to allocate BIO for rsa file: " << file;
-        return nullptr;
+        return absl::InternalError(absl::StrCat(
+                "failed to allocate BoringSSL BIO for RSA private key file: ", file.string()));
     }
 
+    ERR_clear_error();
     bssl::UniquePtr<RSA> key(PEM_read_bio_RSAPrivateKey(bio.get(), nullptr, nullptr, nullptr));
     if (!key) {
-        LOG(ERROR) << "Failed to read rsa key";
-        return nullptr;
+        const uint32_t err = ERR_get_error();
+        char err_buf[256] = {};
+        if (err != 0) {
+            ERR_error_string_n(err, err_buf, sizeof(err_buf));
+        }
+        return absl::DataLossError(absl::StrCat(
+                "failed to parse PEM RSA private key from ", file.string(),
+                err != 0 ? absl::StrCat(" (", err_buf, ")") : "",
+                "; remove the corrupted key file so the emulator can regenerate it"));
     }
 
     return key;
@@ -140,25 +147,33 @@ struct RSAPublicKey {
 };
 
 // From ${AOSP}/system/core/adb/client/auth.cpp
-bool CalculatePublicKey(std::string* out, RSA* private_key) {
+absl::StatusOr<std::string> CalculatePublicKey(RSA* private_key) {
     uint8_t binary_key_data[kAndroidPubkeyEncodedSize];
     if (!AndroidPubkeyEncode(private_key, binary_key_data, sizeof(binary_key_data))) {
-        LOG(ERROR) << "Failed to convert to public key";
-        return false;
+        return absl::InvalidArgumentError(absl::StrCat(
+                "failed to encode ", RSA_size(private_key) * 8,
+                "-bit RSA key into Android ADB public key format (expected ",
+                kAndroidPubkeyModulusSize * 8, "-bit RSA key)"));
     }
 
     size_t expected_length = 0;
     if (!EVP_EncodedLength(&expected_length, sizeof(binary_key_data))) {
-        LOG(ERROR) << "Public key too large to base64 encode";
-        return false;
+        return absl::InternalError(absl::StrCat(
+                "failed to compute base64 length for ", sizeof(binary_key_data),
+                "-byte Android ADB public key"));
     }
 
-    out->resize(expected_length);
-    const size_t actual_length = EVP_EncodeBlock(reinterpret_cast<uint8_t*>(out->data()),
+    std::string out(expected_length, '\0');
+    const size_t actual_length = EVP_EncodeBlock(reinterpret_cast<uint8_t*>(out.data()),
                                                  binary_key_data, sizeof(binary_key_data));
-    out->resize(actual_length);
-    out->append(GetUserInfo());
-    return true;
+    out.resize(actual_length);
+    out.append(GetUserInfo());
+    return out;
+}
+
+absl::StatusOr<std::string> DerivePublicKeyFromPrivateKeyFile(const fs::path& path) {
+    ASSIGN_OR_RETURN(const bssl::UniquePtr<RSA> privkey, ReadKeyFile(path));
+    return CalculatePublicKey(privkey.get());
 }
 
 fs::path FindAdbExecutable(const fs::path& sdk_directory) {
@@ -277,11 +292,16 @@ bool AndroidPubkeyEncode(const RSA* key, uint8_t* key_buffer, size_t size) {
 }  // namespace internal
 
 bool PubkeyFromPrivkey(const fs::path& path, std::string* out) {
-    const bssl::UniquePtr<RSA> privkey = internal::ReadKeyFile(path);
-    if (!privkey) {
+    if (!out) {
         return false;
     }
-    return internal::CalculatePublicKey(out, privkey.get());
+    absl::StatusOr<std::string> pubkey = internal::DerivePublicKeyFromPrivateKeyFile(path);
+    if (!pubkey.ok()) {
+        LOG(ERROR) << pubkey.status();
+        return false;
+    }
+    *out = *std::move(pubkey);
+    return true;
 }
 
 fs::path GetPrivateAdbKeyPath(const fs::path& android_user_dir) {
@@ -332,7 +352,10 @@ fs::path GetPrivateAdbKeyPath(const fs::path& android_user_dir) {
 absl::StatusOr<AdbKeyResult> EnsurePrivateAdbKey(const fs::path& android_user_dir,
                                                  const fs::path& sdk_directory) {
     if (android_user_dir.empty()) {
-        return absl::InvalidArgumentError("android_user_dir must not be empty");
+        return absl::InvalidArgumentError(
+                "android_user_dir must not be empty; specify a valid Android user directory (for "
+                "example via ANDROID_EMULATOR_HOME, ANDROID_PREFS_ROOT, or the user home "
+                "directory)");
     }
 
     if (fs::path existing = GetPrivateAdbKeyPath(android_user_dir); !existing.empty()) {
@@ -411,33 +434,21 @@ absl::StatusOr<AdbKeyResult> EnsurePrivateAdbKey(const fs::path& android_user_di
 absl::StatusOr<std::string> ResolveHostAdbPublicKey(const fs::path& android_user_dir,
                                                     const fs::path& sdk_directory,
                                                     bool is_shared_user_directory) {
-    if (android_user_dir.empty()) {
-        return absl::NotFoundError(
-                "Android user directory is not configured; set HOME or ANDROID_SDK_HOME");
-    }
-
     ASSIGN_OR_RETURN(const AdbKeyResult private_key,
                      EnsurePrivateAdbKey(android_user_dir, sdk_directory));
 
     if (private_key.newly_created && is_shared_user_directory) {
         if (const absl::Status kill_status = AdbHostServer::killServer(); kill_status.ok()) {
-            LOG(WARNING) << "Generated new ADB key in " << android_user_dir
-                         << "; stopped running host ADB server so it reloads the new key.";
+            LOG(INFO) << "Generated new ADB key in " << android_user_dir.string()
+                      << "; stopped running host ADB server so it reloads the new key.";
         } else if (!absl::IsUnavailable(kill_status)) {
-            LOG(WARNING) << "Generated new ADB key in " << android_user_dir
+            LOG(WARNING) << "Generated new ADB key in " << android_user_dir.string()
                          << ", but failed to stop running host ADB server: " << kill_status
                          << "; run 'adb kill-server' so it reloads the new key.";
         }
     }
 
-    std::string public_key;
-    if (!PubkeyFromPrivkey(private_key.private_key_path, &public_key)) {
-        return absl::InternalError(absl::StrCat("failed to derive ADB public key from ",
-                                                private_key.private_key_path.string(),
-                                                "; remove the corrupted key so it can be "
-                                                "recreated"));
-    }
-    return public_key;
+    return internal::DerivePublicKeyFromPrivateKeyFile(private_key.private_key_path);
 }
 
 }  // namespace goldfish::adb
