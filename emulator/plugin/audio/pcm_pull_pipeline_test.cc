@@ -19,10 +19,12 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <numbers>
 #include <vector>
 
@@ -518,6 +520,56 @@ TEST(PcmPullPipelineTest, MutedMixIntoAdvancesSourceAndResamplerButAddsNothing) 
 
     EXPECT_GT(pulled, 0U);
     EXPECT_THAT(mix, ::testing::Each(0.125F));
+}
+
+TEST(PcmPullPipelineTest, EncodeGuestSamplesMatchesSingleSampleEncodingAcrossAllFormatsAndEndians) {
+    const std::vector<float> samples = {
+        -2.5F,
+        -1.0F,
+        -0.9999695F,
+        -0.5F,
+        -0.5F / 128.0F,
+        -0.5F / 32768.0F,
+        -1.0e-7F,
+        -0.0F,
+        0.0F,
+        1.0e-7F,
+        0.5F / 32768.0F,
+        0.5F / 128.0F,
+        0.5F,
+        0.9999695F,
+        1.0F,
+        2.5F,
+        -std::numeric_limits<float>::infinity(),
+        std::numeric_limits<float>::infinity(),
+    };
+
+    constexpr std::array<GuestPcmFormat, 7> kFormats = {
+        GuestPcmFormat::kS8,  GuestPcmFormat::kU8,  GuestPcmFormat::kS16, GuestPcmFormat::kU16,
+        GuestPcmFormat::kS32, GuestPcmFormat::kU32, GuestPcmFormat::kF32,
+    };
+
+    for (const GuestPcmFormat format : kFormats) {
+        const size_t bps = BytesPerGuestSample(format);
+        for (const bool big_endian : {false, true}) {
+            const GuestAudioConfig config{
+                .sample_rate_hz = 48000,
+                .channels = 2,
+                .format = format,
+                .big_endian = big_endian,
+            };
+            const bool swap_endian = big_endian != (std::endian::native == std::endian::big);
+
+            std::vector<uint8_t> actual(samples.size() * bps, 0xAA);
+            EncodeGuestSamples(config, samples.data(), samples.size(), actual.data());
+
+            std::vector<uint8_t> expected(samples.size() * bps, 0x55);
+            for (size_t i = 0; i < samples.size(); ++i) {
+                EncodeGuestSample(format, swap_endian, samples[i], expected.data() + i * bps);
+            }
+            EXPECT_EQ(actual, expected);
+        }
+    }
 }
 
 }  // namespace

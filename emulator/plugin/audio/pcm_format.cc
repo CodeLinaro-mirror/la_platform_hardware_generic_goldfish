@@ -23,77 +23,125 @@
 #include <cstring>
 
 namespace goldfish::audio {
+namespace {
+
+uint8_t EncodeS8(double clamped) {
+    const auto v = static_cast<int8_t>(std::clamp(std::lround(clamped * 128.0), -128L, 127L));
+    return std::bit_cast<uint8_t>(v);
+}
+
+uint8_t EncodeU8(double clamped) {
+    return static_cast<uint8_t>(std::clamp(std::lround(clamped * 128.0) + 128L, 0L, 255L));
+}
+
+uint16_t EncodeS16(double clamped) {
+    const auto s =
+            static_cast<int16_t>(std::clamp(std::lround(clamped * 32768.0), -32768L, 32767L));
+    return std::bit_cast<uint16_t>(s);
+}
+
+uint16_t EncodeU16(double clamped) {
+    return static_cast<uint16_t>(std::clamp(std::lround(clamped * 32768.0) + 32768L, 0L, 65535L));
+}
+
+uint32_t EncodeS32(double clamped) {
+    const auto s = static_cast<int32_t>(
+            std::clamp(std::llround(clamped * 2147483648.0), -2147483648LL, 2147483647LL));
+    return std::bit_cast<uint32_t>(s);
+}
+
+uint32_t EncodeU32(double clamped) {
+    return static_cast<uint32_t>(
+            std::clamp(std::llround(clamped * 2147483648.0) + 2147483648LL, 0LL, 4294967295LL));
+}
+
+uint32_t EncodeF32(double clamped) {
+    return std::bit_cast<uint32_t>(static_cast<float>(clamped));
+}
+
+template <typename Word>
+void WriteSampleWord(Word raw, bool swap_endian, uint8_t* dst) {
+    if constexpr (sizeof(Word) > 1) {
+        if (swap_endian) {
+            raw = std::byteswap(raw);
+        }
+    }
+    std::memcpy(dst, &raw, sizeof(Word));
+}
+
+template <bool kSwapEndian, typename Word, typename EncodeFn>
+void EncodeSamplesLoop(const float* samples, size_t sample_count, uint8_t* dst,
+                       EncodeFn encode_sample) {
+    for (size_t i = 0; i < sample_count; ++i) {
+        const double clamped = std::clamp(static_cast<double>(samples[i]), -1.0, 1.0);
+        WriteSampleWord<Word>(encode_sample(clamped), kSwapEndian, dst + i * sizeof(Word));
+    }
+}
+
+template <typename Word, typename EncodeFn>
+void DispatchEndianSamplesLoop(bool swap_endian, const float* samples, size_t sample_count,
+                               uint8_t* dst, EncodeFn encode_sample) {
+    if (swap_endian) {
+        EncodeSamplesLoop<true, Word>(samples, sample_count, dst, encode_sample);
+    } else {
+        EncodeSamplesLoop<false, Word>(samples, sample_count, dst, encode_sample);
+    }
+}
+
+}  // namespace
 
 void EncodeGuestSample(GuestPcmFormat format, bool swap_endian, double sample, uint8_t* dst) {
     const double clamped = std::clamp(sample, -1.0, 1.0);
     switch (format) {
-    case GuestPcmFormat::kS8: {
-        const auto v = static_cast<int8_t>(std::clamp(std::lround(clamped * 128.0), -128L, 127L));
-        std::memcpy(dst, &v, sizeof(v));
+    case GuestPcmFormat::kS8:
+        WriteSampleWord(EncodeS8(clamped), /*swap_endian=*/false, dst);
         return;
-    }
-    case GuestPcmFormat::kU8: {
-        const auto v =
-                static_cast<uint8_t>(std::clamp(std::lround(clamped * 128.0) + 128L, 0L, 255L));
-        std::memcpy(dst, &v, sizeof(v));
+    case GuestPcmFormat::kU8:
+        WriteSampleWord(EncodeU8(clamped), /*swap_endian=*/false, dst);
         return;
-    }
-    case GuestPcmFormat::kS16: {
-        const auto s =
-                static_cast<int16_t>(std::clamp(std::lround(clamped * 32768.0), -32768L, 32767L));
-        uint16_t raw = std::bit_cast<uint16_t>(s);
-        if (swap_endian) {
-            raw = std::byteswap(raw);
-        }
-        std::memcpy(dst, &raw, sizeof(raw));
+    case GuestPcmFormat::kS16:
+        WriteSampleWord(EncodeS16(clamped), swap_endian, dst);
         return;
-    }
-    case GuestPcmFormat::kU16: {
-        auto raw = static_cast<uint16_t>(
-                std::clamp(std::lround(clamped * 32768.0) + 32768L, 0L, 65535L));
-        if (swap_endian) {
-            raw = std::byteswap(raw);
-        }
-        std::memcpy(dst, &raw, sizeof(raw));
+    case GuestPcmFormat::kU16:
+        WriteSampleWord(EncodeU16(clamped), swap_endian, dst);
         return;
-    }
-    case GuestPcmFormat::kS32: {
-        const auto s = static_cast<int32_t>(
-                std::clamp(std::llround(clamped * 2147483648.0), -2147483648LL, 2147483647LL));
-        uint32_t raw = std::bit_cast<uint32_t>(s);
-        if (swap_endian) {
-            raw = std::byteswap(raw);
-        }
-        std::memcpy(dst, &raw, sizeof(raw));
+    case GuestPcmFormat::kS32:
+        WriteSampleWord(EncodeS32(clamped), swap_endian, dst);
         return;
-    }
-    case GuestPcmFormat::kU32: {
-        auto raw = static_cast<uint32_t>(
-                std::clamp(std::llround(clamped * 2147483648.0) + 2147483648LL, 0LL, 4294967295LL));
-        if (swap_endian) {
-            raw = std::byteswap(raw);
-        }
-        std::memcpy(dst, &raw, sizeof(raw));
+    case GuestPcmFormat::kU32:
+        WriteSampleWord(EncodeU32(clamped), swap_endian, dst);
         return;
-    }
-    case GuestPcmFormat::kF32: {
-        const auto clamped_f = static_cast<float>(clamped);
-        uint32_t raw = std::bit_cast<uint32_t>(clamped_f);
-        if (swap_endian) {
-            raw = std::byteswap(raw);
-        }
-        std::memcpy(dst, &raw, sizeof(raw));
+    case GuestPcmFormat::kF32:
+        WriteSampleWord(EncodeF32(clamped), swap_endian, dst);
         return;
-    }
     }
 }
 
 void EncodeGuestSamples(const GuestAudioConfig& config, const float* samples, size_t sample_count,
                         uint8_t* dst) {
     const bool swap_endian = config.big_endian != (std::endian::native == std::endian::big);
-    const size_t bytes_per_sample = BytesPerGuestSample(config.format);
-    for (size_t i = 0; i < sample_count; ++i) {
-        EncodeGuestSample(config.format, swap_endian, samples[i], dst + i * bytes_per_sample);
+    switch (config.format) {
+    case GuestPcmFormat::kS8:
+        EncodeSamplesLoop<false, uint8_t>(samples, sample_count, dst, EncodeS8);
+        return;
+    case GuestPcmFormat::kU8:
+        EncodeSamplesLoop<false, uint8_t>(samples, sample_count, dst, EncodeU8);
+        return;
+    case GuestPcmFormat::kS16:
+        DispatchEndianSamplesLoop<uint16_t>(swap_endian, samples, sample_count, dst, EncodeS16);
+        return;
+    case GuestPcmFormat::kU16:
+        DispatchEndianSamplesLoop<uint16_t>(swap_endian, samples, sample_count, dst, EncodeU16);
+        return;
+    case GuestPcmFormat::kS32:
+        DispatchEndianSamplesLoop<uint32_t>(swap_endian, samples, sample_count, dst, EncodeS32);
+        return;
+    case GuestPcmFormat::kU32:
+        DispatchEndianSamplesLoop<uint32_t>(swap_endian, samples, sample_count, dst, EncodeU32);
+        return;
+    case GuestPcmFormat::kF32:
+        DispatchEndianSamplesLoop<uint32_t>(swap_endian, samples, sample_count, dst, EncodeF32);
+        return;
     }
 }
 

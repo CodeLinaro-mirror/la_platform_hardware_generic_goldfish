@@ -6,6 +6,7 @@ load(
     "QTEST_TARGET_COMPATIBLE_WITH",
 )
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+load("//emulator/tools:cc_binary_with_manifest.bzl", "cc_binary_with_manifest")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -45,6 +46,16 @@ cc_library(
     srcs = ["pcm_format.cc"],
     hdrs = ["include/goldfish/audio/pcm_format.h"],
     includes = ["include"],
+)
+
+cc_binary_with_manifest(
+    name = "pcm_format_perf",
+    srcs = ["pcm_format_perf.cc"],
+    tags = ["benchmark"],
+    deps = [
+        ":pcm_format",
+        "@google_benchmark//:benchmark",
+    ],
 )
 
 cc_library(
@@ -390,6 +401,7 @@ clang_tidy_test(
         ":goldfish_audio_mux",
         ":goldfish_audio_mux_hdrs",
         ":pcm_format",
+        ":pcm_format_perf",
         ":pcm_pull_pipeline",
         ":pcm_pull_pipeline_test",
         ":qemu_audio_capture",
