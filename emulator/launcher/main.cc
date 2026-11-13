@@ -38,6 +38,7 @@
 #include "absl/strings/substitute.h"
 #include "absl/time/time.h"
 
+#include "android/base/fd_util.h"
 #include "android/base/studio_log_sink.h"
 #include "android/base/system.h"
 #include "android/cmdline_option.h"
@@ -350,6 +351,10 @@ MainResult RunMain(int argc, char** argv) {
     configureLogging(opts);
     android_log_parse_warnings();
 
+    if (auto status = android::base::RaiseFileDescriptorLimit(); !status.ok()) {
+        LOG(WARNING) << status;
+    }
+
     if (!android::base::System::IsUtf8CodePage()) {
         LOG(ERROR) << "Active system code page is not UTF-8. The Android Emulator requires "
                       "Windows 11 or later with UTF-8 code page manifest support; non-ASCII "
@@ -420,7 +425,7 @@ MainResult RunMain(int argc, char** argv) {
     }
 
     if (auto status = android::crashreport::CrashSystem::Get().Initialize({
-                .handler_path = emulator_paths->crashpad_handler_binary,
+            .handler_path = emulator_paths->crashpad_handler_binary,
         });
         !status.ok()) {
         LOG(WARNING) << "Failed to initialize crashreporting: " << status.message();

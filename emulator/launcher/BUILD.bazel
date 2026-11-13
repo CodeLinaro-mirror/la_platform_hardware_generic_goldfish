@@ -82,12 +82,6 @@ cc_library(
     name = "feature_flags",
     srcs = ["feature_flags.cc"],
     hdrs = ["include/android/goldfish/feature_flags.h"],
-    implementation_deps = [
-        "//emulator/libs/cpu:version",
-        "//emulator/libs/file",
-        "@abseil-cpp//absl/base:no_destructor",
-        "@protobuf",
-    ],
     includes = ["include"],
     visibility = ["//visibility:public"],
     deps = [
@@ -98,6 +92,12 @@ cc_library(
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
+    ],
+    implementation_deps = [
+        "//emulator/libs/cpu:version",
+        "//emulator/libs/file",
+        "@abseil-cpp//absl/base:no_destructor",
+        "@protobuf",
     ],
 )
 
@@ -130,6 +130,11 @@ cc_library(
     name = "feature_pattern_downloader",
     srcs = ["feature_pattern_downloader.cc"],
     hdrs = ["feature_pattern_downloader.h"],
+    deps = [
+        "//emulator/libs/network:http_client",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/time",
+    ],
     implementation_deps = [
         ":feature_flags",
         "//emulator/launcher/protos:emulator_feature_patterns_cc_proto",
@@ -139,11 +144,6 @@ cc_library(
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/strings",
         "@protobuf",
-    ],
-    deps = [
-        "//emulator/libs/network:http_client",
-        "@abseil-cpp//absl/status:statusor",
-        "@abseil-cpp//absl/time",
     ],
 )
 
@@ -912,6 +912,7 @@ cc_library(
         "//emulator/libs/metrics:configure_metrics_writer",
         "//emulator/libs/metrics:studio_config",
         "//emulator/libs/system",
+        "//emulator/libs/system:fd_util",
         "//emulator/libs/update_check",
         "//emulator/telnet:legacy_console_controller",
         "//emulator/tools:aemu_version",

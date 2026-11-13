@@ -55,9 +55,11 @@ class LegacyConsoleBridge : public LineCommandHandler {
      * @param token_path Path to the file containing the console authentication
      * token.
      * @param metrics_reporter Reporter for sending telnet command usage metrics.
+     * @param client_provider Optional factory for creating the shared gRPC client.
      */
     LegacyConsoleBridge(int port, std::filesystem::path token_path,
-                        goldfish::metrics::MetricsReporter& metrics_reporter);
+                        goldfish::metrics::MetricsReporter& metrics_reporter,
+                        ConsoleContext::ClientProvider client_provider = {});
 
     ~LegacyConsoleBridge() override;
 
@@ -71,12 +73,19 @@ class LegacyConsoleBridge : public LineCommandHandler {
     void ReportMetrics();
 
   private:
+    absl::StatusOr<std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient>>
+    SharedClient() const;
     void RecordCommand(std::string_view top_level_name, std::string_view canonical_path);
 
     int port_;
     std::filesystem::path token_path_;
     goldfish::metrics::MetricsReporter& metrics_reporter_;
+    ConsoleContext::ClientProvider client_provider_;
     std::unique_ptr<CommandRegistry> registry_;
+
+    mutable absl::Mutex client_mutex_;
+    mutable std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient> client_
+            ABSL_GUARDED_BY(client_mutex_);
 
     absl::Mutex metrics_mutex_;
     absl::flat_hash_map<std::string_view, int64_t> command_counts_ ABSL_GUARDED_BY(metrics_mutex_);
