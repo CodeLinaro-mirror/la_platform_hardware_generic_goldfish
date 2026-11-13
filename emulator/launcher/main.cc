@@ -335,6 +335,13 @@ MainResult RunMain(int argc, char** argv) {
     if (android_parse_options(&argc, &argv, &opts) < 0) {
         return {.exit_code = 1};
     }
+    // The parser stops at the first argument it does not recognize. The legacy
+    // emulator accepts command lines that this parser does not (e.g. several
+    // arguments after -qemu), and it gets the original arguments when we
+    // trampoline, so this only becomes an error once we know that this
+    // launcher handles the request.
+    const std::string unparsed_option_error =
+            argc > 1 ? android_describe_unparsed_option(argv[1]) : std::string();
 
 #ifdef _WIN32
     if (!opts.no_boot_anim && !opts.boot_anim) {
@@ -397,6 +404,11 @@ MainResult RunMain(int argc, char** argv) {
             android::goldfish::ResolveUserPaths(emulator_paths->launcher_directory, opts.verbose);
     if (!user_paths.ok()) {
         LOG(ERROR) << "Failed to resolve user paths: " << user_paths.status();
+        return {.exit_code = 1};
+    }
+
+    if ((opts.list_avds || opts.snapshot_list) && !unparsed_option_error.empty()) {
+        LOG(ERROR) << unparsed_option_error;
         return {.exit_code = 1};
     }
 
@@ -502,6 +514,10 @@ MainResult RunMain(int argc, char** argv) {
         // TODO also support -sysdir without -avd
     }
     if (avd_name.empty()) {
+        if (!unparsed_option_error.empty()) {
+            // The AVD may have been named after the argument that stopped the parser.
+            LOG(ERROR) << unparsed_option_error;
+        }
         LOG(ERROR) << "No AVD specified. Use '@foo' or '-avd foo' to launch a virtual device named "
                       "'foo'";
         return {.exit_code = 1};
@@ -567,6 +583,11 @@ MainResult RunMain(int argc, char** argv) {
                                                       [&] { reporter->Shutdown(); });
         LOG(ERROR) << s;
         return {.exit_code = 1};
+    }
+
+    if (!unparsed_option_error.empty()) {
+        LOG(ERROR) << unparsed_option_error;
+        return {.exit_code = 1, .studio_fatal_message = unparsed_option_error};
     }
 
     // We currently expect AVD load failures to trigger trampoline and not reach this point.

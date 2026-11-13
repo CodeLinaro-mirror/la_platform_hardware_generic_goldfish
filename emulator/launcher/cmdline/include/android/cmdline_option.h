@@ -28,7 +28,13 @@ ANDROID_BEGIN_HEADER
 
 /* Parse command-line arguments options and remove them from (argc,argv)
  * 'opt' will be set to the content of parsed options
- * returns 0 on success, -1 on error (unknown option)
+ *
+ * Parsing stops at the first argument that is not a recognized option. That
+ * argument and everything after it are left in (argc,argv), so *pargc > 1 on
+ * return means the command line was not fully parsed; the caller decides
+ * whether that is an error (see android_describe_unparsed_option()).
+ *
+ * returns 0 on success, -1 on error (-debug without tags)
  */
 extern int android_parse_options(int* pargc, char*** pargv, AndroidOptions* opt);
 
@@ -88,3 +94,11 @@ bool android_parse_debug_tags_option(const char* opt, bool parse_as_suffix);
 bool android_validate_user_mode_networking_option(const char* opt);
 
 ANDROID_END_HEADER
+
+#ifdef __cplusplus
+#include <string>
+
+// Returns a user-facing error message for |arg|, the first argument that
+// android_parse_options() left in argv.
+std::string android_describe_unparsed_option(const char* arg);
+#endif

@@ -14,6 +14,7 @@
 
 #include "launcher.h"
 
+#include <algorithm>
 #include <atomic>
 #include <fstream>
 #include <future>
@@ -1700,6 +1701,55 @@ TEST_F(LauncherTest, KeepsVirtioIoeventfdOnKvm) {
                 testing::Not(testing::Contains("virtio-net-pci.ioeventfd=off")));
     EXPECT_THAT(arm_launch_config->args,
                 testing::Not(testing::Contains("virtio-mmio.ioeventfd=off")));
+}
+
+TEST_F(LauncherTest, FiltersLegacyAndroidCpuModelsFromQemuPassthroughArgs) {
+    char qemu_args[] = "-L /custom/share/qemu -smp cores=2 -cpu android64-xts";
+    opts.qemu = qemu_args;
+    auto avd = CreateMockAvd();
+    EmulatorPorts ports{.serial_number = 5554, .adb_port = 5555};
+    ChardevEndpoints chardev_endpoints{.modem_simulator = "localhost:5678"};
+    LaunchQemu emulator{EmulatorConfig{ports,
+                                       chardev_endpoints,
+                                       {},
+                                       user_paths,
+                                       emulator_paths,
+                                       *avd,
+                                       opts,
+                                       feature_flags,
+                                       gpu_selection}};
+
+    auto launch_config = emulator.launch_config();
+    ASSERT_TRUE(launch_config.ok()) << launch_config.status();
+    EXPECT_THAT(launch_config->args, testing::Contains("/custom/share/qemu"));
+    EXPECT_THAT(launch_config->args, testing::Contains("cores=2"));
+    EXPECT_THAT(launch_config->args, testing::Not(testing::Contains("android64-xts")));
+    EXPECT_THAT(launch_config->args, testing::Not(testing::Contains("android64")));
+}
+
+TEST_F(LauncherTest, KeepsOtherQemuPassthroughArgsAroundLegacyAndroidCpuModel) {
+    char qemu_args[] = "-cpu android64 -L /custom/share/qemu -cpu custom-cpu-model";
+    opts.qemu = qemu_args;
+    auto avd = CreateMockAvd();
+    EmulatorPorts ports{.serial_number = 5554, .adb_port = 5555};
+    ChardevEndpoints chardev_endpoints{.modem_simulator = "localhost:5678"};
+    LaunchQemu emulator{EmulatorConfig{ports,
+                                       chardev_endpoints,
+                                       {},
+                                       user_paths,
+                                       emulator_paths,
+                                       *avd,
+                                       opts,
+                                       feature_flags,
+                                       gpu_selection}};
+
+    auto launch_config = emulator.launch_config();
+    ASSERT_TRUE(launch_config.ok()) << launch_config.status();
+    const std::vector<std::string>& args = launch_config->args;
+    EXPECT_THAT(args, testing::Not(testing::Contains("android64")));
+    // Only the legacy model and its -cpu are dropped; what follows is kept in order.
+    const std::vector<std::string> kept = {"-L", "/custom/share/qemu", "-cpu", "custom-cpu-model"};
+    EXPECT_NE(args.end(), std::search(args.begin(), args.end(), kept.begin(), kept.end()));
 }
 
 }  // namespace
