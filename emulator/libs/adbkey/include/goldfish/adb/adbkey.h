@@ -57,4 +57,12 @@ absl::StatusOr<AdbKeyResult> EnsurePrivateAdbKey(const std::filesystem::path& an
 // Creates an Android ADB public key string given the private key at `path`.
 bool PubkeyFromPrivkey(const std::filesystem::path& path, std::string* out);
 
+// Ensures a private ADB key exists in `android_user_dir` (generating one if
+// missing and stopping any running host ADB server when
+// `is_shared_user_directory` is true) and derives its OpenSSH-style Android
+// public key string.
+absl::StatusOr<std::string> ResolveHostAdbPublicKey(const std::filesystem::path& android_user_dir,
+                                                    const std::filesystem::path& sdk_directory = {},
+                                                    bool is_shared_user_directory = false);
+
 }  // namespace goldfish::adb

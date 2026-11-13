@@ -17,10 +17,10 @@ cc_library(
         "include",
     ],
     deps = [
+        "//emulator/libs/adbkey:adb_host_server",
         "//emulator/libs/async:async_api",
         "//emulator/libs/async:libuv_sockets",
         "//emulator/libs/network",
-        "//emulator/plugin/adb-vsock/host",
         "//emulator/plugin/adb-vsock/logger",
         "//emulator/plugin/hal/connector:cable",
         "//emulator/plugin/hal/connector:connector_registry",
