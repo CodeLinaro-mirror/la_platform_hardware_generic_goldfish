@@ -24,6 +24,7 @@ cc_test(
     srcs = ["avdshallowcopy_test.cc"],
     data = [":avdshallowcopy"],
     deps = [
+        "//emulator/libs/base:storage_capacity",
         "//emulator/libs/file",
         "//emulator/libs/fsimage:qcow2",
         "//emulator/libs/process",

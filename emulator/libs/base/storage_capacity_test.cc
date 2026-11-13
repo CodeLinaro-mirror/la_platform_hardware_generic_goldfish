@@ -1,4 +1,3 @@
-
 // Copyright (C) 2024 The Android Open Source Project
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,7 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-#include "goldfish/file/storage_capacity.h"
+#include "goldfish/base/storage_capacity.h"
 
 #include <gtest/gtest.h>
 
@@ -38,9 +37,9 @@ TEST(StorageCapacityTest, ParseValidStrings) {
 
     EXPECT_EQ(result.value().Bytes(), 1024ULL);
     EXPECT_EQ(result_kb.value().Bytes(), 1024ULL * 1024ULL);
-    EXPECT_EQ(result_mb.value().Bytes(), 2 * 1024ULL * 1024ULL);
-    EXPECT_EQ(result_gb.value().Bytes(), 4 * 1024ULL * 1024ULL * 1024ULL);
-    EXPECT_EQ(result_tb.value().Bytes(), 4 * 1024ULL * 1024ULL * 1024ULL * 1024ULL);
+    EXPECT_EQ(result_mb.value().Bytes(), 2ULL * 1024ULL * 1024ULL);
+    EXPECT_EQ(result_gb.value().Bytes(), 4ULL * 1024ULL * 1024ULL * 1024ULL);
+    EXPECT_EQ(result_tb.value().Bytes(), 4ULL * 1024ULL * 1024ULL * 1024ULL * 1024ULL);
 }
 
 TEST(StorageCapacityTest, ParseValidStringViewWithoutNullTerminate) {
@@ -65,27 +64,27 @@ TEST(StorageCapacityTest, ParseInvalidStrings) {
 // Test cases for the string() method
 TEST(StorageCapacityTest, StringRepresentation) {
     // Test cases with different storage capacities
-    EXPECT_EQ(StorageCapacity(1024).String(), "1K");
-    EXPECT_EQ(StorageCapacity(1024 * 1024).String(), "1M");
-    EXPECT_EQ(StorageCapacity(1024 * 1024 * 1024).String(), "1G");
-    EXPECT_EQ(StorageCapacity(2048).String(), "2K");
-    EXPECT_EQ(StorageCapacity(1, StorageCapacity::Unit::kTiB).String(), "1T");
+    EXPECT_EQ(StorageCapacity(1024ULL).String(), "1K");
+    EXPECT_EQ(StorageCapacity(1024ULL * 1024ULL).String(), "1M");
+    EXPECT_EQ(StorageCapacity(1024ULL * 1024ULL * 1024ULL).String(), "1G");
+    EXPECT_EQ(StorageCapacity(2048ULL).String(), "2K");
+    EXPECT_EQ(StorageCapacity(1ULL, StorageCapacity::Unit::kTiB).String(), "1T");
 }
 
 TEST(StorageCapacityTest, AlignMethod) {
     // Test cases with different alignments
-    StorageCapacity capacity1(1500);
-    StorageCapacity alignment1(1024);
+    StorageCapacity capacity1(1500ULL);
+    StorageCapacity alignment1(1024ULL);
     EXPECT_EQ(capacity1.Align(alignment1).Bytes(),
               2048ULL);  // 1500 rounded up to the nearest 1024
 
-    StorageCapacity capacity2(3000);
-    StorageCapacity alignment2(2048);
+    StorageCapacity capacity2(3000ULL);
+    StorageCapacity alignment2(2048ULL);
     EXPECT_EQ(capacity2.Align(alignment2).Bytes(),
               4096ULL);  // 3000 rounded up to the nearest 2048
 
-    StorageCapacity capacity3(5000);
-    StorageCapacity alignment3(4096);
+    StorageCapacity capacity3(5000ULL);
+    StorageCapacity alignment3(4096ULL);
     EXPECT_EQ(capacity3.Align(alignment3).Bytes(),
               8192ULL);  // 5000 rounded up to the nearest 4096
 }
@@ -97,7 +96,7 @@ TEST(StorageCapacityTest, UserDefinedLiterals) {
     StorageCapacity y = 2_MiB;
     StorageCapacity z = 4_GiB;
 
-    EXPECT_EQ(a.Bytes(), 8);
+    EXPECT_EQ(a.Bytes(), 8ULL);
     EXPECT_EQ(x.Bytes(), 1024ULL * 1024ULL);
     EXPECT_EQ(y.Bytes(), 2ULL * 1024ULL * 1024ULL);
     EXPECT_EQ(z.Bytes(), 4ULL * 1024ULL * 1024ULL * 1024ULL);
@@ -110,8 +109,8 @@ TEST(StorageCapacityTest, ComparisonOperators) {
 
     // Test equality
     EXPECT_EQ(x, StorageCapacity(1024ULL));
-    EXPECT_EQ(y, StorageCapacity(1024 * 1024));
-    EXPECT_EQ(z, StorageCapacity(2 * 1024 * 1024));
+    EXPECT_EQ(y, StorageCapacity(1024ULL * 1024ULL));
+    EXPECT_EQ(z, StorageCapacity(2ULL * 1024ULL * 1024ULL));
 
     // Test inequality
     EXPECT_NE(x, y);

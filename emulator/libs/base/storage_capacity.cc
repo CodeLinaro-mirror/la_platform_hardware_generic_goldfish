@@ -1,4 +1,3 @@
-
 // Copyright (C) 2024 The Android Open Source Project
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,7 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-#include "goldfish/file/storage_capacity.h"
+#include "goldfish/base/storage_capacity.h"
 
 #include <charconv>
 #include <string>
@@ -27,7 +26,7 @@ namespace android::base {
 
 namespace {
 
-absl::StatusOr<uint64_t> parseFromString(const std::string_view str) {
+absl::StatusOr<uint64_t> ParseFromString(const std::string_view str) {
     size_t processed_chars = 0;
     uint64_t result = 0;
 
@@ -89,8 +88,8 @@ StorageCapacity StorageCapacity::operator-(const StorageCapacity& rhs) const {
     if (bytes_ < rhs.Bytes()) {
         LOG(WARNING) << "StorageCapacity cannot be negative";
     }
-    unsigned long long differenceBytes = bytes_ - rhs.Bytes();
-    return StorageCapacity(differenceBytes);
+    unsigned long long difference_bytes = bytes_ - rhs.Bytes();
+    return StorageCapacity(difference_bytes);
 }
 
 std::string StorageCapacity::String() const {
@@ -109,16 +108,16 @@ std::string StorageCapacity::String() const {
         }
     };
 
-    if (ValueType n = is_multiple_of(bytes_, kShiftT)) {
+    if (const ValueType n = is_multiple_of(bytes_, kShiftT); n != 0U) {
         return absl::StrCat(n, "T");
     }
-    if (ValueType n = is_multiple_of(bytes_, kShiftG)) {
+    if (const ValueType n = is_multiple_of(bytes_, kShiftG); n != 0U) {
         return absl::StrCat(n, "G");
     }
-    if (ValueType n = is_multiple_of(bytes_, kShiftM)) {
+    if (const ValueType n = is_multiple_of(bytes_, kShiftM); n != 0U) {
         return absl::StrCat(n, "M");
     }
-    if (ValueType n = is_multiple_of(bytes_, kShiftK)) {
+    if (const ValueType n = is_multiple_of(bytes_, kShiftK); n != 0U) {
         return absl::StrCat(n, "K");
     }
 
@@ -126,7 +125,7 @@ std::string StorageCapacity::String() const {
 }
 
 absl::StatusOr<StorageCapacity> StorageCapacity::Parse(std::string_view str) {
-    auto parsed_bytes = parseFromString(str);
+    auto parsed_bytes = ParseFromString(str);
     if (parsed_bytes.ok()) return StorageCapacity(*parsed_bytes);
 
     return parsed_bytes;

@@ -472,6 +472,7 @@ cc_library(
     hdrs = ["memory_device.h"],
     deps = [
         ":device",
+        "//emulator/libs/base:storage_capacity",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
     ],
@@ -566,6 +567,7 @@ cc_library(
         ":device",
         "//emulator/launcher:input_paths",
         "//emulator/libs/adbkey",
+        "//emulator/libs/base:storage_capacity",
         "//emulator/libs/file",
         "//emulator/libs/status_macros",
         "@abseil-cpp//absl/cleanup",
@@ -600,6 +602,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":device",
+        "//emulator/libs/base:storage_capacity",
         "//emulator/libs/file",
         "//emulator/libs/fsimage:ext4",
         "//emulator/libs/fsimage:qcow2",
@@ -652,6 +655,7 @@ cc_test(
         "//emulator/launcher:mock_avd",
         "//emulator/libs/adbkey",
         "//emulator/libs/adbkey:test_support",
+        "//emulator/libs/base:storage_capacity",
         "//emulator/libs/fsimage:exfat",
         "//emulator/libs/fsimage:qcow2",
         "//emulator/libs/system:test-headers",

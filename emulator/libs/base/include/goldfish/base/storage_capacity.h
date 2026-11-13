@@ -1,7 +1,6 @@
-
 // Copyright (C) 2024 The Android Open Source Project
 //
-// Licensed under the Apache License, Version 2.0 (the "License";
+// Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -16,6 +15,7 @@
 
 #include <cstdint>
 #include <iostream>
+#include <string>
 #include <string_view>
 
 #include "absl/status/statusor.h"
@@ -80,6 +80,9 @@ class StorageCapacity {
             break;
         case Unit::kTiB:
             bytes_ = bytes * 1024ULL * 1024ULL * 1024ULL * 1024ULL;
+            break;
+        default:
+            bytes_ = bytes;
             break;
         }
     }
@@ -207,8 +210,8 @@ class StorageCapacity {
  * @param value The value to convert to bytes.
  * @return StorageCapacity object representing the capacity in bytes.
  */
-constexpr StorageCapacity operator""_B(unsigned long long value) {
-    return StorageCapacity(value);  // NOLINT
+constexpr StorageCapacity operator""_B(unsigned long long value) {  // NOLINT
+    return StorageCapacity(value);                                  // NOLINT
 }
 
 /**
@@ -216,8 +219,8 @@ constexpr StorageCapacity operator""_B(unsigned long long value) {
  * @param value The value to convert to kilobytes.
  * @return StorageCapacity object representing the capacity in kilobytes.
  */
-constexpr StorageCapacity operator""_KiB(unsigned long long value) {
-    return StorageCapacity(value, StorageCapacity::Unit::kKiB);  // NOLINT
+constexpr StorageCapacity operator""_KiB(unsigned long long value) {  // NOLINT
+    return StorageCapacity(value, StorageCapacity::Unit::kKiB);       // NOLINT
 }
 
 /**
@@ -225,8 +228,8 @@ constexpr StorageCapacity operator""_KiB(unsigned long long value) {
  * @param value The value to convert to megabytes.
  * @return StorageCapacity object representing the capacity in megabytes.
  */
-constexpr StorageCapacity operator""_MiB(unsigned long long value) {
-    return StorageCapacity(value, StorageCapacity::Unit::kMiB);  // NOLINT
+constexpr StorageCapacity operator""_MiB(unsigned long long value) {  // NOLINT
+    return StorageCapacity(value, StorageCapacity::Unit::kMiB);       // NOLINT
 }
 
 /**
@@ -234,8 +237,8 @@ constexpr StorageCapacity operator""_MiB(unsigned long long value) {
  * @param value The value to convert to gigabytes.
  * @return StorageCapacity object representing the capacity in gigabytes.
  */
-constexpr StorageCapacity operator""_GiB(unsigned long long value) {
-    return StorageCapacity(value, StorageCapacity::Unit::kGiB);  // NOLINT
+constexpr StorageCapacity operator""_GiB(unsigned long long value) {  // NOLINT
+    return StorageCapacity(value, StorageCapacity::Unit::kGiB);       // NOLINT
 }
 
 /**
@@ -243,8 +246,8 @@ constexpr StorageCapacity operator""_GiB(unsigned long long value) {
  * @param value The value to convert to gigabytes.
  * @return StorageCapacity object representing the capacity in gigabytes.
  */
-constexpr StorageCapacity operator""_TiB(unsigned long long value) {
-    return StorageCapacity(value, StorageCapacity::Unit::kTiB);  // NOLINT
+constexpr StorageCapacity operator""_TiB(unsigned long long value) {  // NOLINT
+    return StorageCapacity(value, StorageCapacity::Unit::kTiB);       // NOLINT
 }
 
 }  // namespace android::base

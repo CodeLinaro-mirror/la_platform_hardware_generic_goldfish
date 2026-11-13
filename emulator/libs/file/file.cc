@@ -30,8 +30,8 @@
 
 #include "android/base/eintr_wrapper.h"
 #include "android/status/status_macros.h"
+#include "goldfish/base/storage_capacity.h"
 #include "goldfish/file/file.h"
-#include "goldfish/file/storage_capacity.h"
 
 // NOLINTBEGIN
 namespace android::base::file {
@@ -322,7 +322,8 @@ absl::Status mv_file(const fs::path& from, const fs::path& to, bool fallback_to_
         return absl::InternalError(absl::StrCat("Failed to atomically rename file: ", from.string(),
                                                 "->", to.string(), " - ", ec.message()));
     }
-    // fs::rename can fail if files are on different disks or locked on Windows, so fallback to copy then rm.
+    // fs::rename can fail if files are on different disks or locked on Windows, so fallback to copy
+    // then rm.
     VLOG(1) << "fs::rename failed for " << from.string() << " -> " << to.string()
             << " - reverting to slower copy-then-delete: " << ec.message();
     RETURN_IF_ERROR(cp_file(from, to, /*overwrite=*/true));

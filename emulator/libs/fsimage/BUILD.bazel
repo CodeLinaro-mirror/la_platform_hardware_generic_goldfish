@@ -12,6 +12,7 @@ cc_library(
     includes = ["include"],
     visibility = ["//visibility:public"],
     deps = [
+        "//emulator/libs/base:storage_capacity",
         "//emulator/libs/file",
         "//third_party/ext4_utils",
         "@abseil-cpp//absl/status",
@@ -31,6 +32,7 @@ cc_library(
     includes = ["include"],
     visibility = ["//visibility:public"],
     deps = [
+        "//emulator/libs/base:storage_capacity",
         "//emulator/libs/file",
         "//emulator/libs/status_macros",
         "@abseil-cpp//absl/cleanup",
@@ -69,6 +71,7 @@ cc_library(
     includes = ["include"],
     visibility = ["//visibility:public"],
     deps = [
+        "//emulator/libs/base:storage_capacity",
         "//emulator/libs/file",
         "//emulator/libs/status_macros",
         "@abseil-cpp//absl/cleanup",
@@ -88,6 +91,7 @@ cc_test(
     ],
     deps = [
         ":exfat",
+        "//emulator/libs/base:storage_capacity",
         "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
         "@abseil-cpp//absl/status:status_matchers",

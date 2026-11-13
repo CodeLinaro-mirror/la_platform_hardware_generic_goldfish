@@ -19,7 +19,7 @@
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 
-#include "goldfish/file/storage_capacity.h"
+#include "goldfish/base/storage_capacity.h"
 
 namespace goldfish::fsimage {
 

@@ -27,8 +27,8 @@
 #include "android/goldfish/hardware_config.h"
 #include "android/goldfish/memory_config.h"
 #include "android/status/status_macros.h"
+#include "goldfish/base/storage_capacity.h"
 #include "goldfish/file/file.h"
-#include "goldfish/file/storage_capacity.h"
 
 namespace android::goldfish {
 
