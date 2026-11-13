@@ -17,7 +17,7 @@
 #include <gtest/gtest.h>
 
 #include "android/goldfish/ini_file.h"
-#include "goldfish/file/storage_capacity.h"
+#include "goldfish/base/storage_capacity.h"
 
 namespace android::goldfish {
 namespace {

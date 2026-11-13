@@ -27,8 +27,8 @@
 #include "android/base/bazel_info.h"
 #include "android/base/testing/test_temp_dir.h"
 #include "android/process/command.h"
+#include "goldfish/base/storage_capacity.h"
 #include "goldfish/file/file.h"
-#include "goldfish/file/storage_capacity.h"
 #include "goldfish/fsimage/qcow2.h"
 
 namespace {
