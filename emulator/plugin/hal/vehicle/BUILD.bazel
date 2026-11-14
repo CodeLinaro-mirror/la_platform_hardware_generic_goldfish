@@ -1,6 +1,19 @@
+load("@protobuf//bazel:cc_proto_library.bzl", "cc_proto_library")
+load("@protobuf//bazel:proto_library.bzl", "proto_library")
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 
 package(features = ["-warnings_as_errors"])
+
+proto_library(
+    name = "vehicle_hal_proto",
+    srcs = ["VehicleHalProto.proto"],
+    strip_import_prefix = "",
+)
+
+cc_proto_library(
+    name = "vehicle_hal_cc_proto",
+    deps = [":vehicle_hal_proto"],
+)
 
 cc_library(
     name = "vehicle",
@@ -9,9 +22,12 @@ cc_library(
     includes = ["include"],
     visibility = ["//visibility:public"],
     deps = [
+        ":vehicle_hal_cc_proto",
         "//emulator/plugin/avd_universe:vehicle",
         "//emulator/plugin/hal/connector:connector_registry",
+        "//emulator/plugin/hal/connector:qemud",
         "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/strings",
         "@aemu//protos/services/incubating/car:vehicle_service_cc_proto",
     ],
 )
@@ -22,8 +38,10 @@ cc_test(
     srcs = ["vehicle_device_test.cc"],
     deps = [
         ":vehicle",
+        ":vehicle_hal_cc_proto",
         "//emulator/libs/async:async_testing",
         "//emulator/libs/test:googletest_main",
+        "//emulator/plugin/hal/connector:qemud",
         "//emulator/plugin/hal/connector:test-helpers",
         "//emulator/plugin/hal/plug:fake_vsock",
         "@abseil-cpp//absl/log",

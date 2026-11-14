@@ -29,7 +29,7 @@ using namespace std::string_view_literals;
 class IVehicleDevice : public HalPlug {
   public:
     // Name under which you should register this in qemu
-    static constexpr std::string_view kServiceName = "vehicle"sv;
+    static constexpr std::string_view kServiceName = "car"sv;
 
     /**
      * @brief Registers the vehicle device with the connector registry.
