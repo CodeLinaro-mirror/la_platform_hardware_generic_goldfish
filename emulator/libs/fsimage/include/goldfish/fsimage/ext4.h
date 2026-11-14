@@ -16,7 +16,7 @@
 
 #include "absl/status/status.h"
 
-#include "goldfish/base/storage_capacity.h"
+#include "goldfish/storage/storage_capacity.h"
 
 namespace goldfish::fsimage {
 

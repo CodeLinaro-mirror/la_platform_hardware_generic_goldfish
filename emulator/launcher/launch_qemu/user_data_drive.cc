@@ -31,8 +31,8 @@
 #include "android/goldfish/constants.h"
 #include "android/status/status_macros.h"
 #include "goldfish/adb/adbkey.h"
-#include "goldfish/base/storage_capacity.h"
 #include "goldfish/file/file.h"
+#include "goldfish/storage/storage_capacity.h"
 
 namespace android::goldfish {
 

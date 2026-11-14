@@ -19,36 +19,18 @@ cc_library(
     alwayslink = True,
 )
 
-cc_library(
-    name = "storage_capacity",
-    srcs = ["storage_capacity.cc"],
-    hdrs = ["include/goldfish/base/storage_capacity.h"],
-    includes = ["include"],
-    visibility = ["//visibility:public"],
-    deps = [
-        "@abseil-cpp//absl/status",
-        "@abseil-cpp//absl/status:statusor",
-        "@abseil-cpp//absl/strings",
-        "@abseil-cpp//absl/strings:str_format",
-    ],
-)
-
 cc_test(
     name = "base_unittests",
     size = "small",
     srcs = [
         "intrusive_ptr_test.cc",
-        "storage_capacity_test.cc",
         "unique_handle_test.cc",
     ],
     includes = ["test"],
     visibility = ["//visibility:public"],
     deps = [
         ":base",
-        ":storage_capacity",
         "//emulator/libs/test:googletest_main",
-        "@abseil-cpp//absl/status",
-        "@abseil-cpp//absl/status:statusor",
     ],
 )
 
@@ -58,7 +40,6 @@ clang_tidy_test(
         ":base",
         ":base_unittests",
         ":array_size",
-        ":storage_capacity",
     ],
     tidy_config_file = "//:clang_tidy_config",
 )

@@ -24,6 +24,7 @@ clang_tidy_test(
         # "//emulator/libs/physics:glm_helpers",
         # "//emulator/libs/physics:physics",
         # "//emulator/libs/sensors:physical_model",
+        "//emulator/libs/storage:storage",
     ],
     tidy_config_file = "//:clang_tidy_config",
 )

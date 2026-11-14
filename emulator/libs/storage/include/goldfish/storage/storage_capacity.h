@@ -321,7 +321,7 @@ constexpr StorageCapacity operator""_TiB(unsigned long long value) noexcept {  /
 
 }  // namespace android::base
 
-namespace goldfish::base {
+namespace goldfish::storage {
 
 using ::android::base::StorageCapacity;
 using ::android::base::operator""_B;
@@ -330,4 +330,4 @@ using ::android::base::operator""_MiB;
 using ::android::base::operator""_GiB;
 using ::android::base::operator""_TiB;
 
-}  // namespace goldfish::base
+}  // namespace goldfish::storage

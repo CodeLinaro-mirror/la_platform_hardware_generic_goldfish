@@ -20,7 +20,7 @@
 #include "absl/status/status.h"
 #include "absl/time/time.h"
 
-#include "goldfish/base/storage_capacity.h"
+#include "goldfish/storage/storage_capacity.h"
 
 namespace fs = std::filesystem;
 
