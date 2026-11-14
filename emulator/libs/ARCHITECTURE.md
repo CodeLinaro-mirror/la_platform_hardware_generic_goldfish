@@ -41,6 +41,7 @@
 | **parsing** | String splitting, key-value parsing, and type-safe argument streams (`ArgStream`). | [Architecture](parsing/ARCHITECTURE.md) |
 | **UniqueIdAllocator** | ID generation and recycling. | [Architecture](UniqueIdAllocator/ARCHITECTURE.md) |
 | **fsimage** | Utilities for creating and resizing ext4 and exFAT filesystem images. | [Architecture](fsimage/ARCHITECTURE.md) |
+| **storage** | Byte capacity value type (`StorageCapacity`) and binary unit literals. | [Architecture](storage/ARCHITECTURE.md) |
 
 ### gRPC & Security
 | Library | Description | Documentation |

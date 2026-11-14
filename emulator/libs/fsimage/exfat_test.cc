@@ -29,7 +29,7 @@
 #include "absl/time/time.h"
 
 #include "android/base/testing/test_temp_dir.h"
-#include "goldfish/base/storage_capacity.h"
+#include "goldfish/storage/storage_capacity.h"
 
 namespace goldfish::fsimage {
 namespace {

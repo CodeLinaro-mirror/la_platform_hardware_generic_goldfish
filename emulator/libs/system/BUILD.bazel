@@ -97,9 +97,9 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":eintr_wrapper",
-        "//emulator/libs/base:storage_capacity",
         "//emulator/libs/file",
         "//emulator/libs/process",
+        "//emulator/libs/storage",
         "@abseil-cpp//absl/algorithm:container",
         "@abseil-cpp//absl/base",
         "@abseil-cpp//absl/log",

@@ -21,8 +21,8 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_split.h"
 
-#include "goldfish/base/storage_capacity.h"
 #include "goldfish/file/file.h"
+#include "goldfish/storage/storage_capacity.h"
 
 #ifdef _WIN32
 #include <windows.h>

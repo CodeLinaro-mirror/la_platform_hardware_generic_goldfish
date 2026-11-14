@@ -15,10 +15,10 @@
 #include "fake_emulator.h"
 #include "goldfish/adb/adbkey.h"
 #include "goldfish/adb/testing/adbkey_test_support.h"
-#include "goldfish/base/storage_capacity.h"
 #include "goldfish/file/file.h"
 #include "goldfish/fsimage/exfat.h"
 #include "goldfish/fsimage/qcow2.h"
+#include "goldfish/storage/storage_capacity.h"
 #include "mock_avd.h"
 
 namespace android::goldfish {

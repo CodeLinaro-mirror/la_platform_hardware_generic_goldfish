@@ -19,7 +19,7 @@
 * **Non-Inheritable Cross-Process Locks:** `ScopedFileLock` and `ScopedSharedFileLock` open all descriptors/handles with `O_CLOEXEC` / `bInheritHandle = FALSE` so long-lived daemons (e.g. `netsimd`) never inherit active AVD locks.
 
 ## Dependencies
-* **Base:** `//emulator/libs/base`, `//emulator/libs/base:storage_capacity`, `//emulator/libs/status_macros`, `//emulator/libs/system:eintr_wrapper`.
+* **Base:** `//emulator/libs/base`, `//emulator/libs/status_macros`, `//emulator/libs/storage`, `//emulator/libs/system:eintr_wrapper`.
 * **Abseil:** `@abseil-cpp//absl/status:statusor`, `@abseil-cpp//absl/strings`, `@abseil-cpp//absl/log`, `@abseil-cpp//absl/synchronization`, `@abseil-cpp//absl/time`, `@abseil-cpp//absl/time:clock_interface`.
 
 ## Threading Model

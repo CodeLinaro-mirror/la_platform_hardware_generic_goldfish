@@ -11,7 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-#include "goldfish/base/storage_capacity.h"
+#include "goldfish/storage/storage_capacity.h"
 
 #include <cstdint>
 #include <limits>
@@ -47,6 +47,7 @@ static_assert((2_MiB - 5_MiB) == 0_B);
 static_assert((1500_B).Align(1_KiB) == 2_KiB);
 static_assert((1500_B).Align(0_B) == 1500_B);
 static_assert(1_KiB < 1_MiB);
+static_assert(goldfish::storage::StorageCapacity(64_MiB).MiB() == 64ULL);
 
 TEST(StorageCapacityTest, ParseValidStrings) {
     absl::StatusOr<StorageCapacity> result = StorageCapacity::Parse("1024");

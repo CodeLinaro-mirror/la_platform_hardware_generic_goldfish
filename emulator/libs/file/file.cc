@@ -31,8 +31,8 @@
 
 #include "android/base/eintr_wrapper.h"
 #include "android/status/status_macros.h"
-#include "goldfish/base/storage_capacity.h"
 #include "goldfish/file/file.h"
+#include "goldfish/storage/storage_capacity.h"
 
 // NOLINTBEGIN
 namespace android::base::file {
