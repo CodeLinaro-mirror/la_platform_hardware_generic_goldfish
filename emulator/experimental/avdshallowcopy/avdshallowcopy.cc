@@ -10,7 +10,6 @@
 // GNU General Public License for more details.
 
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -56,23 +55,6 @@ absl::Status ValidateAvdName(std::string_view name) {
         fs::path(name) != fs::path(name).filename()) {
         return absl::InvalidArgumentError(
                 absl::StrFormat("Invalid AVD name '%s': must be a simple name", name));
-    }
-    return absl::OkStatus();
-}
-
-absl::Status WritePlaceholderFile(const fs::path& dst_path, const fs::path& src_path) {
-    std::ofstream ofs(dst_path, std::ios_base::binary | std::ios_base::trunc);
-    if (!ofs.good()) {
-        return absl::InternalError(absl::StrFormat(
-                "Failed to open placeholder file '%s' for writing", dst_path.string()));
-    }
-
-    const std::string content = absl::StrCat("Placeholder: ", src_path.string());
-    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
-    ofs.close();
-    if (!ofs.good()) {
-        return absl::InternalError(
-                absl::StrFormat("Failed to write placeholder file '%s'", dst_path.string()));
     }
     return absl::OkStatus();
 }
@@ -128,7 +110,7 @@ absl::Status ShallowCopyDirectoryRecursive(const fs::path& src_dir, const fs::pa
         } else if (st.type() == fs::file_type::regular) {
             const std::string ext = src_path.extension().string();
             if (absl::EqualsIgnoreCase(ext, ".img")) {
-                RETURN_IF_ERROR(WritePlaceholderFile(dst_path, src_path));
+                continue;
             } else if (absl::EqualsIgnoreCase(ext, ".qcow2")) {
                 RETURN_IF_ERROR(goldfish::fsimage::CreateQcow2Overlay(dst_path, src_path));
             } else {
