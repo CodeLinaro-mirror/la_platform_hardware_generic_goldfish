@@ -110,7 +110,7 @@ class MockScreenRecordingStub : public ScreenRecording::StubInterface {
 };
 
 struct MockConsoleContext : public LegacyConsoleBridge::ConsoleContext {
-    explicit MockConsoleContext(int port) : ConsoleContext(port) {}
+    explicit MockConsoleContext(int port) : ConsoleContext(port, {}) {}
 
     absl::StatusOr<std::unique_ptr<
             android::emulation::control::incubating::ScreenRecording::StubInterface>>
@@ -129,9 +129,10 @@ struct MockConsoleContext : public LegacyConsoleBridge::ConsoleContext {
         return absl::NotFoundError("No mock emu stub set");
     }
 
+    using ConsoleContext::NewContext;
+
     absl::StatusOr<std::unique_ptr<grpc::ClientContext>> NewContext(
-            std::chrono::time_point<std::chrono::system_clock> deadline =
-                    std::chrono::system_clock::now() + std::chrono::milliseconds(500)) override {
+            std::chrono::time_point<std::chrono::system_clock> deadline) override {
         auto ctx = std::make_unique<grpc::ClientContext>();
         ctx->set_deadline(deadline);
         return ctx;
@@ -142,7 +143,7 @@ struct MockConsoleContext : public LegacyConsoleBridge::ConsoleContext {
 };
 
 TEST(ScreenRecordCommandsTest, ParseStartCommand) {
-    CommandRegistryBuilder builder("/dummy/token");
+    CommandRegistryBuilder builder("/dummy/token", nullptr);
     auto screenrecord = builder.Command("screenrecord", "desc");
     RegisterScreenRecordCommands(screenrecord);
     auto registry = builder.Build();
@@ -174,7 +175,7 @@ TEST(ScreenRecordCommandsTest, ParseStartCommand) {
 }
 
 TEST(ScreenRecordCommandsTest, ParseStopCommand) {
-    CommandRegistryBuilder builder("/dummy/token");
+    CommandRegistryBuilder builder("/dummy/token", nullptr);
     auto screenrecord = builder.Command("screenrecord", "desc");
     RegisterScreenRecordCommands(screenrecord);
     auto registry = builder.Build();
@@ -215,7 +216,7 @@ TEST(ScreenRecordCommandsTest, ParseStopCommand) {
 }
 
 TEST(ScreenRecordCommandsTest, ParseScreenshotCommand) {
-    CommandRegistryBuilder builder("/dummy/token");
+    CommandRegistryBuilder builder("/dummy/token", nullptr);
     auto screenrecord = builder.Command("screenrecord", "desc");
     RegisterScreenRecordCommands(screenrecord);
     auto registry = builder.Build();
@@ -251,7 +252,7 @@ TEST(ScreenRecordCommandsTest, ParseScreenshotCommand) {
 }
 
 TEST(ScreenRecordCommandsTest, ParseStartCommandExtendedTimeLimit) {
-    CommandRegistryBuilder builder("/dummy/token");
+    CommandRegistryBuilder builder("/dummy/token", nullptr);
     auto screenrecord = builder.Command("screenrecord", "desc");
     RegisterScreenRecordCommands(screenrecord);
     auto registry = builder.Build();
@@ -274,7 +275,7 @@ TEST(ScreenRecordCommandsTest, ParseStartCommandExtendedTimeLimit) {
 }
 
 TEST(ScreenRecordCommandsTest, ParseStartCommandExceedsTimeLimitFails) {
-    CommandRegistryBuilder builder("/dummy/token");
+    CommandRegistryBuilder builder("/dummy/token", nullptr);
     auto screenrecord = builder.Command("screenrecord", "desc");
     RegisterScreenRecordCommands(screenrecord);
     auto registry = builder.Build();
@@ -288,7 +289,7 @@ TEST(ScreenRecordCommandsTest, ParseStartCommandExceedsTimeLimitFails) {
 }
 
 TEST(ScreenRecordCommandsTest, ParseStartCommandPreservesWindowsPaths) {
-    CommandRegistryBuilder builder("/dummy/token");
+    CommandRegistryBuilder builder("/dummy/token", nullptr);
     auto screenrecord = builder.Command("screenrecord", "desc");
     RegisterScreenRecordCommands(screenrecord);
     auto registry = builder.Build();
@@ -314,7 +315,7 @@ TEST(ScreenRecordCommandsTest, ParseStartCommandPreservesWindowsPaths) {
 }
 
 TEST(ScreenRecordCommandsTest, ParseStartCommandPreservesPathsWithSpaces) {
-    CommandRegistryBuilder builder("/dummy/token");
+    CommandRegistryBuilder builder("/dummy/token", nullptr);
     auto screenrecord = builder.Command("screenrecord", "desc");
     RegisterScreenRecordCommands(screenrecord);
     auto registry = builder.Build();
@@ -340,7 +341,7 @@ TEST(ScreenRecordCommandsTest, ParseStartCommandPreservesPathsWithSpaces) {
 }
 
 TEST(ScreenRecordCommandsTest, ParseStartCommandRejectsInvalidOptionsAndValues) {
-    CommandRegistryBuilder builder("/dummy/token");
+    CommandRegistryBuilder builder("/dummy/token", nullptr);
     auto screenrecord = builder.Command("screenrecord", "desc");
     RegisterScreenRecordCommands(screenrecord);
     auto registry = builder.Build();
@@ -401,7 +402,7 @@ TEST(ScreenRecordCommandsTest, ParseStartCommandRejectsInvalidOptionsAndValues) 
 }
 
 TEST(ScreenRecordCommandsTest, StartAndStopCommandsPreserveGrpcStatusAndDetails) {
-    CommandRegistryBuilder builder("/dummy/token");
+    CommandRegistryBuilder builder("/dummy/token", nullptr);
     auto screenrecord = builder.Command("screenrecord", "desc");
     RegisterScreenRecordCommands(screenrecord);
     auto registry = builder.Build();
@@ -481,7 +482,7 @@ TEST(ScreenRecordCommandsTest, StartAndStopCommandsPreserveGrpcStatusAndDetails)
 }
 
 TEST(ScreenRecordCommandsTest, ScreenshotCommandReportsSpecificErrorsAndSupportsUtf8Paths) {
-    CommandRegistryBuilder builder("/dummy/token");
+    CommandRegistryBuilder builder("/dummy/token", nullptr);
     auto screenrecord = builder.Command("screenrecord", "desc");
     RegisterScreenRecordCommands(screenrecord);
     auto registry = builder.Build();

@@ -88,12 +88,11 @@ struct EventAlias {
     int value;
 };
 
-constexpr EventAlias kEventTypes[] = {
-        {"EV_SYN", 0}, {"EV_KEY", 1}, {"EV_REL", 2}, {"EV_ABS", 3}};
+constexpr EventAlias kEventTypes[] = {{"EV_SYN", 0}, {"EV_KEY", 1}, {"EV_REL", 2}, {"EV_ABS", 3}};
 
 constexpr EventAlias kEventKeyCodes[] = {
-        {"KEY_ESC", 1},    {"KEY_BACKSPACE", 14}, {"KEY_ENTER", 28}, {"KEY_SPACE", 57},
-        {"KEY_HOME", 102}, {"KEY_POWER", 116},    {"KEY_BACK", 158}};
+    {"KEY_ESC", 1},    {"KEY_BACKSPACE", 14}, {"KEY_ENTER", 28}, {"KEY_SPACE", 57},
+    {"KEY_HOME", 102}, {"KEY_POWER", 116},    {"KEY_BACK", 158}};
 
 template <size_t count>
 bool ParseEventIntOrAlias(std::string_view input, const EventAlias (&aliases)[count], int* out) {
@@ -231,28 +230,26 @@ struct BatteryEnumMapping {
 
 constexpr BatteryEnumMapping<android::emulation::control::BatteryState::BatteryStatus>
         kBatteryStatuses[] = {
-                {android::emulation::control::BatteryState::UNKNOWN, "unknown", "Unknown"},
-                {android::emulation::control::BatteryState::CHARGING, "charging", "Charging"},
-                {android::emulation::control::BatteryState::DISCHARGING, "discharging",
-                 "Discharging"},
-                {android::emulation::control::BatteryState::NOT_CHARGING, "not-charging",
-                 "Not charging"},
-                {android::emulation::control::BatteryState::FULL, "full", "Full"},
-};
+            {android::emulation::control::BatteryState::UNKNOWN, "unknown", "Unknown"},
+            {android::emulation::control::BatteryState::CHARGING, "charging", "Charging"},
+            {android::emulation::control::BatteryState::DISCHARGING, "discharging", "Discharging"},
+            {android::emulation::control::BatteryState::NOT_CHARGING, "not-charging",
+             "Not charging"},
+            {android::emulation::control::BatteryState::FULL, "full", "Full"},
+        };
 
 constexpr BatteryEnumMapping<android::emulation::control::BatteryState::BatteryHealth>
         kBatteryHealths[] = {
-                {android::emulation::control::BatteryState::GOOD, "good", "Good"},
-                {android::emulation::control::BatteryState::OVERHEATED, "overheat", "Overheat"},
-                {android::emulation::control::BatteryState::DEAD, "dead", "Dead"},
-                {android::emulation::control::BatteryState::OVERVOLTAGE, "overvoltage",
-                 "Overvoltage"},
-                {android::emulation::control::BatteryState::FAILED, "failure",
-                 "Unspecified failure"},
-};
+            {android::emulation::control::BatteryState::GOOD, "good", "Good"},
+            {android::emulation::control::BatteryState::OVERHEATED, "overheat", "Overheat"},
+            {android::emulation::control::BatteryState::DEAD, "dead", "Dead"},
+            {android::emulation::control::BatteryState::OVERVOLTAGE, "overvoltage", "Overvoltage"},
+            {android::emulation::control::BatteryState::FAILED, "failure", "Unspecified failure"},
+        };
 
 template <typename EnumType, size_t count>
-const char* BatteryEnumToString(const BatteryEnumMapping<EnumType> (&table)[count], EnumType value) {
+const char* BatteryEnumToString(const BatteryEnumMapping<EnumType> (&table)[count],
+                                EnumType value) {
     for (const auto& entry : table) {
         if (entry.value == value) {
             return entry.display_name;
@@ -274,8 +271,12 @@ absl::StatusOr<EnumType> ParseBatteryEnum(const BatteryEnumMapping<EnumType> (&t
 }  // namespace
 
 LegacyConsoleBridge::LegacyConsoleBridge(int port, std::filesystem::path token_path,
-                                         goldfish::metrics::MetricsReporter& metrics_reporter)
-        : port_(port), token_path_(std::move(token_path)), metrics_reporter_(metrics_reporter) {
+                                         goldfish::metrics::MetricsReporter& metrics_reporter,
+                                         ConsoleContext::ClientProvider client_provider)
+        : port_(port)
+        , token_path_(std::move(token_path))
+        , metrics_reporter_(metrics_reporter)
+        , client_provider_(std::move(client_provider)) {
     if (auto status = TelnetAuth::LoadOrCreateToken(16, token_path_); !status.ok()) {
         LOG(WARNING) << "Failed to load or create telnet auth token at " << token_path_ << ": "
                      << status.status();
@@ -388,8 +389,7 @@ LegacyConsoleBridge::LegacyConsoleBridge(int port, std::filesystem::path token_p
            unimplemented_no_args);
     avd.On("hostmicoff" /* do_avd_hostmicoff */, "deactivate the host audio input device",
            unimplemented_no_args);
-    avd.On("bugreport" /* do_avd_bugreport */, "generate bug report info.",
-           unimplemented_no_args);
+    avd.On("bugreport" /* do_avd_bugreport */, "generate bug report info.", unimplemented_no_args);
     avd.On("id" /* do_avd_id */, "query virtual device ID",
            [](ConsoleContext& ctx) { return GetPlatformConfigProperty(ctx, "avd.id"); });
     avd.On("windowtype" /* do_avd_windowtype */, "query virtual device headless or qtwindow",
@@ -770,25 +770,24 @@ LegacyConsoleBridge::LegacyConsoleBridge(int port, std::filesystem::path token_p
                         ac_str, status_str, health_str, present_str, state.chargelevel());
             });
 
-    power.On("ac" /* do_ac_state */, "set AC charging state",
-             [update_battery](ConsoleContext& ctx, const std::string& state) -> absl::Status {
-                 if (!absl::EqualsIgnoreCase(state, "on") &&
-                     !absl::EqualsIgnoreCase(state, "off")) {
-                     return absl::InvalidArgumentError("Usage: \"ac on\" or \"ac off\"");
-                 }
-                 const auto charger = absl::EqualsIgnoreCase(state, "on")
-                                              ? android::emulation::control::BatteryState::AC
-                                              : android::emulation::control::BatteryState::NONE;
-                 return update_battery(ctx, [charger](auto& b) { b.set_charger(charger); });
-             });
+    power.On(
+            "ac" /* do_ac_state */, "set AC charging state",
+            [update_battery](ConsoleContext& ctx, const std::string& state) -> absl::Status {
+                if (!absl::EqualsIgnoreCase(state, "on") && !absl::EqualsIgnoreCase(state, "off")) {
+                    return absl::InvalidArgumentError("Usage: \"ac on\" or \"ac off\"");
+                }
+                const auto charger = absl::EqualsIgnoreCase(state, "on")
+                                             ? android::emulation::control::BatteryState::AC
+                                             : android::emulation::control::BatteryState::NONE;
+                return update_battery(ctx, [charger](auto& b) { b.set_charger(charger); });
+            });
 
     power.On("status" /* do_battery_status */, "set battery status",
              [update_battery](ConsoleContext& ctx, const std::string& state) -> absl::Status {
-                 ASSIGN_OR_RETURN(
-                         auto battery_status,
-                         ParseBatteryEnum(kBatteryStatuses, state, "invalid battery status"));
-                 return update_battery(
-                         ctx, [battery_status](auto& b) { b.set_status(battery_status); });
+                 ASSIGN_OR_RETURN(auto battery_status, ParseBatteryEnum(kBatteryStatuses, state,
+                                                                        "invalid battery status"));
+                 return update_battery(ctx,
+                                       [battery_status](auto& b) { b.set_status(battery_status); });
              });
 
     power.On("present" /* do_battery_present */, "set battery present state",
@@ -803,11 +802,10 @@ LegacyConsoleBridge::LegacyConsoleBridge(int port, std::filesystem::path token_p
 
     power.On("health" /* do_battery_health */, "set battery health state",
              [update_battery](ConsoleContext& ctx, const std::string& state) -> absl::Status {
-                 ASSIGN_OR_RETURN(
-                         auto battery_health,
-                         ParseBatteryEnum(kBatteryHealths, state, "invalid battery health"));
-                 return update_battery(
-                         ctx, [battery_health](auto& b) { b.set_health(battery_health); });
+                 ASSIGN_OR_RETURN(auto battery_health, ParseBatteryEnum(kBatteryHealths, state,
+                                                                        "invalid battery health"));
+                 return update_battery(ctx,
+                                       [battery_health](auto& b) { b.set_health(battery_health); });
              });
 
     power.On("capacity" /* do_battery_capacity */, "set battery capacity percentage",
@@ -1037,31 +1035,29 @@ LegacyConsoleBridge::LegacyConsoleBridge(int port, std::filesystem::path token_p
     };
 
     auto multidisplay = builder.Command("multidisplay", "configure the multi-display");
-    multidisplay.On(
-            "add" /* do_multi_display_add */, "add new or modify existing display",
-            [update_secondary_displays](ConsoleContext& ctx, int id, int width, int height, int dpi,
-                                        int flag) -> absl::Status {
-                if (id < 1 || id > 8) {
-                    return absl::InvalidArgumentError(
-                            "invalid display id; valid ids are from 1 to 8 inclusive");
-                }
-                android::emulation::control::DisplayConfiguration disp;
-                disp.set_display(id);
-                disp.set_width(width);
-                disp.set_height(height);
-                disp.set_dpi(dpi);
-                disp.set_flags(flag);
-                return update_secondary_displays(ctx, id, &disp);
-            });
+    multidisplay.On("add" /* do_multi_display_add */, "add new or modify existing display",
+                    [update_secondary_displays](ConsoleContext& ctx, int id, int width, int height,
+                                                int dpi, int flag) -> absl::Status {
+                        if (id < 1 || id > 8) {
+                            return absl::InvalidArgumentError(
+                                    "invalid display id; valid ids are from 1 to 8 inclusive");
+                        }
+                        android::emulation::control::DisplayConfiguration disp;
+                        disp.set_display(id);
+                        disp.set_width(width);
+                        disp.set_height(height);
+                        disp.set_dpi(dpi);
+                        disp.set_flags(flag);
+                        return update_secondary_displays(ctx, id, &disp);
+                    });
 
-    multidisplay.On(
-            "del" /* do_multi_display_del */, "remove existing display",
-            [update_secondary_displays](ConsoleContext& ctx, int id) -> absl::Status {
-                if (id < 1 || id > 10) {
-                    return absl::InvalidArgumentError("invalid display id");
-                }
-                return update_secondary_displays(ctx, id, nullptr);
-            });
+    multidisplay.On("del" /* do_multi_display_del */, "remove existing display",
+                    [update_secondary_displays](ConsoleContext& ctx, int id) -> absl::Status {
+                        if (id < 1 || id > 10) {
+                            return absl::InvalidArgumentError("invalid display id");
+                        }
+                        return update_secondary_displays(ctx, id, nullptr);
+                    });
     // --- Proxy Commands ---
     auto proxy = builder.Command("proxy", "manage network proxy server settings");
     proxy.On("set" /* do_proxy_set */, "set the proxy server to use", unimplemented_str_arg);
@@ -1258,11 +1254,23 @@ std::string LegacyConsoleBridge::WelcomeMessage(const Context& ctx) const {
 }
 
 std::unique_ptr<LineCommandHandler::Context> LegacyConsoleBridge::CreateContext() const {
-    auto ctx = std::make_unique<ConsoleContext>(port_);
+    auto ctx = std::make_unique<ConsoleContext>(port_, [this]() { return SharedClient(); });
     if (TelnetAuth::GetStatus(token_path_) == AuthStatus::kDisabled) {
         ctx->authenticated = true;
     }
     return ctx;
+}
+
+absl::StatusOr<std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient>>
+LegacyConsoleBridge::SharedClient() const {
+    const absl::MutexLock lock(client_mutex_);
+    if (client_) {
+        return client_;
+    }
+
+    ASSIGN_OR_RETURN(client_,
+                     client_provider_ ? client_provider_() : ConsoleContext::CreateClient(port_));
+    return client_;
 }
 
 void LegacyConsoleBridge::RecordCommand(std::string_view top_level_name,

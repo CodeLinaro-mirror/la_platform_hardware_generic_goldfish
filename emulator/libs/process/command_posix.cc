@@ -461,7 +461,7 @@ std::vector<std::unique_ptr<Process>> Process::FromName(const std::string& name)
         }
     }
 #else
-    for (const auto& entry : android::base::file::scan_dir("/proc", /*fullPath=*/true)) {
+    for (const auto& entry : android::base::file::scan_dir("/proc")) {
         int pid = 0;
         if (std::sscanf(entry.string().c_str(), "/proc/%d", &pid) == 1) {
             if (ReadProcLinux(pid).find(name) != std::string::npos) {

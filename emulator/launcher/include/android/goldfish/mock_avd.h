@@ -27,6 +27,11 @@ namespace fs = std::filesystem;
 
 class MockAvd : public Avd {
   public:
+    MockAvd() {
+        ON_CALL(*this, GetDeviceType()).WillByDefault([]() { return DeviceType::kPhone; });
+        ON_CALL(*this, Name()).WillByDefault([]() { return std::string("mock_avd"); });
+    }
+
     using Avd::PrepareWritableState;
 
     MOCK_METHOD(std::string, Details, (bool verbose), (const, override));
@@ -47,9 +52,11 @@ class MockAvd : public Avd {
     MOCK_METHOD(std::string, Id, (), (const, override));
     MOCK_METHOD(std::string, Abi, (), (const, override));
     MOCK_METHOD(std::string, BuildSdk, (), (const, override));
+    MOCK_METHOD(std::string, BuildSdkFull, (), (const, override));
     MOCK_METHOD(std::string, BuildId, (), (const, override));
     MOCK_METHOD(std::string, BuildFingerprint, (), (const, override));
     MOCK_METHOD(int64_t, BuildTimestamp, (), (const, override));
+    MOCK_METHOD(std::string, BuildType, (), (const, override));
     MOCK_METHOD(std::string, BuildFlavor, (), (const, override));
     MOCK_METHOD(std::string, BuildNumber, (), (const, override));
     MOCK_METHOD(std::string, VendorProperty, (std::string_view key, std::string_view default_value),

@@ -176,6 +176,134 @@ TEST_F(SensorServiceIncubatingTest, ReceivePhysicalModelEvents) {
     (void)reader->Finish();
 }
 
+TEST_F(SensorServiceIncubatingTest, SetGetSensorValidTargets) {
+    SensorValue set_request;
+    set_request.set_target(SensorValue::SENSOR_SENSOR_TYPE_ACCELERATION);
+    set_request.mutable_value()->add_data(1.5F);
+    set_request.mutable_value()->add_data(2.5F);
+    set_request.mutable_value()->add_data(3.5F);
+
+    Empty set_reply;
+    auto set_context = getContextWithTimeout();
+    Status status = mStub->setSensor(set_context.get(), set_request, &set_reply);
+    ASSERT_TRUE(status.ok()) << status.error_message();
+
+    SensorValue get_request;
+    get_request.set_target(SensorValue::SENSOR_SENSOR_TYPE_ACCELERATION);
+    SensorValue get_reply;
+    auto get_context = getContextWithTimeout();
+    status = mStub->getSensor(get_context.get(), get_request, &get_reply);
+    ASSERT_TRUE(status.ok()) << status.error_message();
+
+    EXPECT_EQ(get_reply.target(), SensorValue::SENSOR_SENSOR_TYPE_ACCELERATION);
+    EXPECT_EQ(get_reply.status(), SensorValue::SENSOR_STATE_OK);
+    ASSERT_EQ(get_reply.value().data_size(), 3);
+    EXPECT_NEAR(get_reply.value().data(0), 1.5F, 0.1F);
+    EXPECT_NEAR(get_reply.value().data(1), 2.5F, 0.1F);
+    EXPECT_NEAR(get_reply.value().data(2), 3.5F, 0.1F);
+
+    SensorValue uncalibrated_set;
+    uncalibrated_set.set_target(SensorValue::SENSOR_SENSOR_TYPE_ACCELERATION_UNCALIBRATED);
+    uncalibrated_set.mutable_value()->add_data(4.0F);
+    uncalibrated_set.mutable_value()->add_data(5.0F);
+    uncalibrated_set.mutable_value()->add_data(6.0F);
+
+    auto uncalibrated_set_context = getContextWithTimeout();
+    status = mStub->setSensor(uncalibrated_set_context.get(), uncalibrated_set, &set_reply);
+    ASSERT_TRUE(status.ok()) << status.error_message();
+
+    SensorValue uncalibrated_get;
+    uncalibrated_get.set_target(SensorValue::SENSOR_SENSOR_TYPE_ACCELERATION_UNCALIBRATED);
+    SensorValue uncalibrated_reply;
+    auto uncalibrated_get_context = getContextWithTimeout();
+    status = mStub->getSensor(uncalibrated_get_context.get(), uncalibrated_get,
+                              &uncalibrated_reply);
+    ASSERT_TRUE(status.ok()) << status.error_message();
+    EXPECT_EQ(uncalibrated_reply.target(),
+              SensorValue::SENSOR_SENSOR_TYPE_ACCELERATION_UNCALIBRATED);
+    ASSERT_EQ(uncalibrated_reply.value().data_size(), 3);
+    EXPECT_NEAR(uncalibrated_reply.value().data(0), 4.0F, 0.1F);
+    EXPECT_NEAR(uncalibrated_reply.value().data(1), 5.0F, 0.1F);
+    EXPECT_NEAR(uncalibrated_reply.value().data(2), 6.0F, 0.1F);
+}
+
+TEST_F(SensorServiceIncubatingTest, RejectsInvalidSensorTargets) {
+    const std::vector<int> invalid_targets = {
+            -1,
+            SensorValue::SENSOR_SENSOR_TYPE_UNSPECIFIED,
+            12,
+            13,
+            14,
+            17,
+            19,
+            99,
+    };
+
+    for (const int raw_target : invalid_targets) {
+        const auto target = static_cast<SensorValue::SensorType>(raw_target);
+
+        SensorValue get_request;
+        get_request.set_target(target);
+        SensorValue get_reply;
+        auto get_context = getContextWithTimeout();
+        const Status get_status = mStub->getSensor(get_context.get(), get_request, &get_reply);
+        EXPECT_EQ(get_status.error_code(), grpc::StatusCode::INVALID_ARGUMENT)
+                << "Expected INVALID_ARGUMENT for getSensor target=" << raw_target;
+
+        SensorValue set_request;
+        set_request.set_target(target);
+        set_request.mutable_value()->add_data(1.0F);
+        Empty set_reply;
+        auto set_context = getContextWithTimeout();
+        const Status set_status = mStub->setSensor(set_context.get(), set_request, &set_reply);
+        EXPECT_EQ(set_status.error_code(), grpc::StatusCode::INVALID_ARGUMENT)
+                << "Expected INVALID_ARGUMENT for setSensor target=" << raw_target;
+    }
+}
+
+TEST_F(SensorServiceIncubatingTest, RejectsInvalidPhysicalModelTargets) {
+    const std::vector<int> invalid_targets = {
+            -1,
+            PhysicalModelValue::PHYSICAL_TYPE_UNSPECIFIED,
+            21,
+            99,
+    };
+
+    for (const int raw_target : invalid_targets) {
+        const auto target = static_cast<PhysicalModelValue::PhysicalType>(raw_target);
+
+        PhysicalModelValue get_request;
+        get_request.set_target(target);
+        PhysicalModelValue get_reply;
+        auto get_context = getContextWithTimeout();
+        const Status get_status =
+                mStub->getPhysicalModel(get_context.get(), get_request, &get_reply);
+        EXPECT_EQ(get_status.error_code(), grpc::StatusCode::INVALID_ARGUMENT)
+                << "Expected INVALID_ARGUMENT for getPhysicalModel target=" << raw_target;
+
+        PhysicalModelValue set_request;
+        set_request.set_target(target);
+        set_request.mutable_value()->add_data(1.0F);
+        Empty set_reply;
+        auto set_context = getContextWithTimeout();
+        const Status set_status =
+                mStub->setPhysicalModel(set_context.get(), set_request, &set_reply);
+        EXPECT_EQ(set_status.error_code(), grpc::StatusCode::INVALID_ARGUMENT)
+                << "Expected INVALID_ARGUMENT for setPhysicalModel target=" << raw_target;
+
+        PhysicalModelValue stream_request;
+        stream_request.set_target(target);
+        auto stream_context = getContextWithTimeout();
+        auto reader = mStub->receivePhysicalModelEvents(stream_context.get(), stream_request);
+        PhysicalModelValue event;
+        EXPECT_FALSE(reader->Read(&event));
+        const Status stream_status = reader->Finish();
+        EXPECT_EQ(stream_status.error_code(), grpc::StatusCode::INVALID_ARGUMENT)
+                << "Expected INVALID_ARGUMENT for receivePhysicalModelEvents target=" << raw_target;
+        EXPECT_EQ(mPhysicalModel->CallbackCount(), 0U);
+    }
+}
+
 }  // namespace incubating
 }  // namespace control
 }  // namespace emulation

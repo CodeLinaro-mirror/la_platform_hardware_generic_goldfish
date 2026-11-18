@@ -27,6 +27,7 @@
 
 #include "absl/synchronization/notification.h"
 
+#include "goldfish/archive/deque_archive.h"
 #include "goldfish/async/libuv_event_loop.h"
 #include "goldfish/async/testing/test_event_loop.h"
 #include "goldfish/async/threaded_event_loop.h"
@@ -91,7 +92,7 @@ TEST(MultiDisplayDeviceTest, BindDispatchesVirtioGpuReadbackOntoQemuLoopNotClien
     auto qemu_loop = TestEventLoop::Create("qemu");
     TestConnectorRegistry registry;
 
-    auto device = std::make_shared<MultiDisplayDevice>(client_loop.get());
+    auto device = std::make_shared<MultiDisplayDevice>(client_loop.get(), nullptr);
     MultiDisplayDevice::RegisterDevice(device, &registry, client_loop.get(), qemu_loop.get());
     auto* constructed = registry.ConstructHalDevice<MultiDisplayDevice>();
     ASSERT_EQ(constructed, device.get());
@@ -254,6 +255,193 @@ TEST(MultiDisplayDeviceTest, ConcurrentBindDeleteAndReadAcrossThreadsIsRaceFree)
                         })
                         .ok());
     closed.WaitForNotification();
+}
+
+// The guest MultiDisplayService (API <= 36) never reopens its pipe, so the
+// connection must survive a snapshot load: a half-received frame completes on
+// the restored connection and host commands still reach the guest afterwards.
+TEST(MultiDisplayDeviceTest, SnapshotRoundTripKeepsConnectionAndPartialFrame) {
+    auto client_loop = TestEventLoop::Create("client");
+    auto qemu_loop = TestEventLoop::Create("qemu");
+    TestConnectorRegistry registry;
+
+    auto device = std::make_shared<MultiDisplayDevice>(client_loop.get(), qemu_loop.get());
+    MultiDisplayDevice::RegisterDevice(device, &registry, client_loop.get(), qemu_loop.get());
+    (void)registry.ConstructHalDevice<MultiDisplayDevice>();
+    EXPECT_TRUE(device->SupportsSnapshot());
+
+    device->SendAddDisplay(/*display_id=*/1, /*width=*/2, /*height=*/2, /*dpi=*/160, /*flag=*/0);
+    client_loop->RunAll();
+
+    // The guest had sent only the first 6 bytes of a kCmdBind frame.
+    const std::string bind = MakeBindPacket(1, 42);
+    device->OnReceive(std::string_view(bind).substr(0, 6));
+    EXPECT_EQ(device->GetDisplayColorBuffer(1), 0U);
+
+    archive::DequeArchive archive;
+    ASSERT_TRUE(device->SaveToSnapshot(archive));
+
+    // The loader builds the restored connection through the same factory, which
+    // hands back this process-wide device; OnRestore() replaces OnConnect().
+    TestConnectorRegistry restored_registry;
+    MultiDisplayDevice::RegisterDevice(device, &restored_registry, client_loop.get(),
+                                       qemu_loop.get());
+    ASSERT_EQ(restored_registry.ConstructHalDevice<MultiDisplayDevice>(), device.get());
+    bool loaded = false;
+    ASSERT_TRUE(client_loop
+                        ->Post([&] {
+                            loaded = device->LoadFromSnapshot(archive);
+                            if (loaded) device->OnRestore();
+                        })
+                        .ok());
+    client_loop->RunAll();
+    ASSERT_TRUE(loaded);
+    EXPECT_TRUE(archive.Empty()) << "LoadFromSnapshot must consume exactly what was saved";
+
+    // The rest of the frame completes the bind on the restored connection.
+    device->OnReceive(std::string_view(bind).substr(6));
+    EXPECT_EQ(device->GetDisplayColorBuffer(1), 42U);
+
+    // And host -> guest commands go out on the restored socket.
+    auto* restored_socket = restored_registry.HalSocket();
+    restored_socket->storage.clear();
+    device->SendSetDisplay(/*mode_id=*/2, /*width=*/1920, /*height=*/1200, /*dpi=*/240,
+                           /*flag=*/0);
+    client_loop->RunAll();
+    qemu_loop->RunAll();
+    ASSERT_GE(restored_socket->storage.size(), sizeof(uint32_t) + 1);
+    EXPECT_EQ(static_cast<uint8_t>(restored_socket->storage[sizeof(uint32_t)]),
+              MultiDisplayDevice::kCmdSetDisplay);
+
+    // A corrupt blob (wrong version) is rejected.
+    archive::DequeArchive bad;
+    bad << uint32_t{99} << size_t{0};
+    EXPECT_FALSE(device->LoadFromSnapshot(bad));
+
+    qemu_loop->RunAll();
+    restored_registry.Close();
+    registry.Close();
+    client_loop->RunAll();
+}
+
+TEST(MultiDisplayDeviceTest, IsConnectedTracksConnectCloseAndRestore) {
+    auto client_loop = TestEventLoop::Create("client");
+    auto qemu_loop = TestEventLoop::Create("qemu");
+    TestConnectorRegistry registry;
+
+    auto device = std::make_shared<MultiDisplayDevice>(client_loop.get(), qemu_loop.get());
+    EXPECT_FALSE(device->IsConnected());
+
+    MultiDisplayDevice::RegisterDevice(device, &registry, client_loop.get(), qemu_loop.get());
+    (void)registry.ConstructHalDevice<MultiDisplayDevice>();
+    device->OnConnect();
+    client_loop->RunAll();
+    EXPECT_TRUE(device->IsConnected());
+
+    device->SendAddDisplay(1, 720, 1280, 320, 0);
+    client_loop->RunAll();
+    device->OnReceive(MakeBindPacket(1, 55));
+    EXPECT_EQ(device->GetDisplayColorBuffer(1), 55U);
+
+    registry.Close();
+    client_loop->RunAll();
+    EXPECT_FALSE(device->IsConnected());
+    EXPECT_EQ(device->GetDisplayColorBuffer(1), 0U);
+
+    device->OnRestore();
+    EXPECT_TRUE(device->IsConnected());
+}
+
+TEST(MultiDisplayDeviceTest, SnapshotPersistsBoundColorBuffersAcrossFreshDeviceAndSyncOrders) {
+    auto client_loop = TestEventLoop::Create("client");
+    auto qemu_loop = TestEventLoop::Create("qemu");
+    TestConnectorRegistry registry;
+
+    auto saved_device = std::make_shared<MultiDisplayDevice>(client_loop.get(), qemu_loop.get());
+    MultiDisplayDevice::RegisterDevice(saved_device, &registry, client_loop.get(), qemu_loop.get());
+    (void)registry.ConstructHalDevice<MultiDisplayDevice>();
+    client_loop->RunAll();
+
+    saved_device->SendAddDisplay(/*display_id=*/1, /*width=*/4, /*height=*/4, /*dpi=*/213,
+                                 /*flag=*/0);
+    saved_device->SendAddDisplay(/*display_id=*/2, /*width=*/8, /*height=*/6, /*dpi=*/320,
+                                 /*flag=*/2);
+    client_loop->RunAll();
+    saved_device->OnReceive(MakeBindPacket(1, 366));
+    saved_device->OnReceive(MakeBindPacket(2, 380));
+    qemu_loop->RunAll();
+
+    archive::DequeArchive snap_order_a;
+    ASSERT_TRUE(saved_device->SaveToSnapshot(snap_order_a));
+    archive::DequeArchive snap_order_b = snap_order_a;
+
+    const MultiDisplayDevice::RestoredDisplay restored_list[] = {
+        {.display_id = 1, .width = 4, .height = 4, .dpi = 213, .flag = 0},
+        {.display_id = 2, .width = 8, .height = 6, .dpi = 320, .flag = 2},
+    };
+
+    // Order A (cold process, LoadFromSnapshot runs before SyncRestoredDisplays):
+    // cb_handle 366 and 380 must survive without sending spurious guest packets.
+    {
+        TestConnectorRegistry restored_reg;
+        auto fresh = std::make_shared<MultiDisplayDevice>(client_loop.get(), qemu_loop.get());
+        MultiDisplayDevice::RegisterDevice(fresh, &restored_reg, client_loop.get(),
+                                           qemu_loop.get());
+        (void)restored_reg.ConstructHalDevice<MultiDisplayDevice>();
+        restored_reg.HalSocket()->storage.clear();
+
+        ASSERT_TRUE(fresh->LoadFromSnapshot(snap_order_a));
+        fresh->OnRestore();
+        EXPECT_TRUE(snap_order_a.Empty());
+        EXPECT_EQ(fresh->GetDisplayColorBuffer(1), 366U);
+        EXPECT_EQ(fresh->GetDisplayColorBuffer(2), 380U);
+
+        fresh->SyncRestoredDisplays(restored_list);
+        client_loop->RunAll();
+        qemu_loop->RunAll();
+        EXPECT_EQ(fresh->GetDisplayColorBuffer(1), 366U);
+        EXPECT_EQ(fresh->GetDisplayColorBuffer(2), 380U);
+        EXPECT_TRUE(restored_reg.HalSocket()->storage.empty());
+        restored_reg.Close();
+        client_loop->RunAll();
+    }
+
+    // Order B (in-process loadvm with stale pre-load display 3, SyncRestoredDisplays runs before
+    // LoadFromSnapshot): stale display 3 is pruned and saved cb_handles win.
+    {
+        TestConnectorRegistry restored_reg;
+        auto fresh = std::make_shared<MultiDisplayDevice>(client_loop.get(), qemu_loop.get());
+        MultiDisplayDevice::RegisterDevice(fresh, &restored_reg, client_loop.get(),
+                                           qemu_loop.get());
+        (void)restored_reg.ConstructHalDevice<MultiDisplayDevice>();
+        fresh->SendAddDisplay(/*display_id=*/3, /*width=*/2, /*height=*/2, /*dpi=*/160, /*flag=*/0);
+        fresh->OnReceive(MakeBindPacket(3, 999));
+        client_loop->RunAll();
+        qemu_loop->RunAll();
+        restored_reg.HalSocket()->storage.clear();
+
+        fresh->SyncRestoredDisplays(restored_list);
+        EXPECT_EQ(fresh->GetDisplayColorBuffer(3), 0U);
+
+        ASSERT_TRUE(fresh->LoadFromSnapshot(snap_order_b));
+        fresh->OnRestore();
+        client_loop->RunAll();
+        qemu_loop->RunAll();
+        EXPECT_EQ(fresh->GetDisplayColorBuffer(1), 366U);
+        EXPECT_EQ(fresh->GetDisplayColorBuffer(2), 380U);
+        EXPECT_EQ(fresh->GetDisplayColorBuffer(3), 0U);
+        EXPECT_TRUE(restored_reg.HalSocket()->storage.empty());
+        restored_reg.Close();
+        client_loop->RunAll();
+    }
+
+    // Legacy v1 snapshot format (only version + pending_size) still loads cleanly.
+    archive::DequeArchive v1_snap;
+    v1_snap << uint32_t{1} << uint32_t{0};
+    EXPECT_TRUE(saved_device->LoadFromSnapshot(v1_snap));
+
+    registry.Close();
+    client_loop->RunAll();
 }
 
 }  // namespace

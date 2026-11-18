@@ -17,10 +17,19 @@
 
 #include <sys/types.h>
 
+#include <algorithm>
+#include <chrono>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/strings/ascii.h"
+#include "absl/strings/match.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 
 #include "android/status/status_macros.h"
@@ -42,6 +51,7 @@ using Call = IModemSimulatorClient::Call;
 using CellInfo = IModemSimulatorClient::CellInfo;
 
 namespace {
+
 unsigned ToPercentage(const IModemSimulatorClient::SignalStrength ss) {
     switch (ss) {
     case IModemSimulatorClient::SignalStrength::NONE_OR_UNKNOWN:
@@ -61,6 +71,14 @@ unsigned ToPercentage(const IModemSimulatorClient::SignalStrength ss) {
     }
 
     return 0;
+}
+
+unsigned RssiToPercentage(const int32_t rssi) {
+    if (rssi <= 0 || rssi == IModemSimulatorClient::kUnknownAsuRssi) {
+        return 0;
+    }
+    const int32_t clamped = std::min<int32_t>(rssi, IModemSimulatorClient::kMaxAsuRssi);
+    return static_cast<unsigned>((clamped * 100) / IModemSimulatorClient::kMaxAsuRssi);
 }
 
 unsigned ToInt(const IModemSimulatorClient::CellStandard cs) {
@@ -87,28 +105,25 @@ unsigned ToInt(const IModemSimulatorClient::CellStandard cs) {
     return 1U << 0;  // GSM
 }
 
-unsigned ToInt(const IModemSimulatorClient::CellStatus cs) {
+// Maps CellStatus to cuttlefish::NetworkService::RegistrationState (3GPP TS 27.007 +CREG/+CGREG):
+// 0 = UNREGISTERED, 1 = HOME, 2 = SEARCHING, 3 = DENIED, 4 = UNKNOWN, 5 = ROAMING.
+unsigned ToRegistrationStateInt(const IModemSimulatorClient::CellStatus cs) {
     switch (cs) {
-    case IModemSimulatorClient::CellStatus::UNKNOWN:
+    case IModemSimulatorClient::CellStatus::UNREGISTERED:
         return 0;
-
     case IModemSimulatorClient::CellStatus::HOME:
         return 1;
-
-    case IModemSimulatorClient::CellStatus::ROAMING:
-        return 2;
-
     case IModemSimulatorClient::CellStatus::SEARCHING:
-        return 3;
-
+        return 2;
     case IModemSimulatorClient::CellStatus::DENIED:
+        return 3;
+    case IModemSimulatorClient::CellStatus::UNKNOWN:
         return 4;
-
-    case IModemSimulatorClient::CellStatus::UNREGISTERED:
+    case IModemSimulatorClient::CellStatus::ROAMING:
         return 5;
     }
 
-    return 0;
+    return 4;
 }
 
 ModemSimulatorClient::ModemCallState ToModemCallState(const IModemSimulatorClient::CallState cs) {
@@ -153,6 +168,23 @@ IModemSimulatorClient::CallState ToCallState(const ModemSimulatorClient::ModemCa
     return IModemSimulatorClient::CallState::UNSPECIFIED;
 }
 
+CellInfo DefaultCellInfo() {
+    return CellInfo{
+        .identity =
+                {
+                    .operatorLong = "Android Virtual Operator",
+                    .operatorShort = "Android",
+                },
+        .standard = IModemSimulatorClient::CellStandard::LTE,
+        .voiceStatus = IModemSimulatorClient::CellStatus::HOME,
+        .dataStatus = IModemSimulatorClient::CellStatus::HOME,
+        .signalStrength = IModemSimulatorClient::SignalStrength::GOOD,
+        .rssi = std::nullopt,
+        .meterStatus = IModemSimulatorClient::MeterStatus::METERED,
+        .simStatus = IModemSimulatorClient::SimStatus::PRESENT,
+    };
+}
+
 std::string_view ExtractModemCommandName(const std::string_view req) {
     const size_t end = req.find_first_of(":=\r");
     return end == std::string_view::npos ? req : req.substr(0, end);
@@ -194,9 +226,9 @@ absl::StatusOr<SharedFD> ConnectToSimulator(const int serverPort) {
     return socket;
 }
 
-absl::Status SetSignalStrength(SharedFD& socket, const IModemSimulatorClient::SignalStrength ss) {
+absl::Status SetSignalStrengthPercent(SharedFD& socket, const unsigned percent) {
     using namespace std::literals::string_view_literals;
-    const std::string req = absl::StrCat("AT+REMOTESIGNAL: "sv, ToPercentage(ss), "\r"sv);
+    const std::string req = absl::StrCat("AT+REMOTESIGNAL: "sv, percent, "\r"sv);
     return SendModemRequest(socket, req);
 }
 
@@ -206,9 +238,10 @@ absl::Status SetCellStandard(SharedFD& socket, const IModemSimulatorClient::Cell
     return SendModemRequest(socket, req);
 }
 
-absl::Status SetVoiceStatus(SharedFD& socket, const IModemSimulatorClient::CellStatus cs) {
+absl::Status SetRegistrationStatus(SharedFD& socket, const IModemSimulatorClient::CellStatus cs) {
     using namespace std::literals::string_view_literals;
-    const std::string req = absl::StrCat("AT+REMOTEREG: "sv, ToInt(cs), "\r"sv);
+    const std::string req =
+            absl::StrCat("AT+REMOTEREG: "sv, ToRegistrationStateInt(cs), "\r"sv);
     return SendModemRequest(socket, req);
 }
 
@@ -259,7 +292,8 @@ ModemSimulatorClient::ModemCall::ModemCall(SharedFD modemConn) {
                     const int nfds = cuttlefish::Select(&readSet, nullptr, nullptr, nullptr);
                     if (nfds < 0) {
                         break;
-                    } else if (nfds == 0) {
+                    }
+                    if (nfds == 0) {
                         continue;
                     }
 
@@ -284,34 +318,63 @@ ModemSimulatorClient::ModemCall::~ModemCall() {
 
 bool ModemSimulatorClient::ModemCall::ProcessCallData(const cuttlefish::SharedFD& socket,
                                                       std::string& requestBuf) {
-    char buf[16];
+    char buf[64];
     const ssize_t nBytes = socket->Read(buf, sizeof(buf));
     if (nBytes <= 0) {
         return false;
     }
 
-    for (unsigned i = 0; i < unsigned(nBytes); ++i) {
+    for (size_t i = 0; i < static_cast<size_t>(nBytes); ++i) {
         const char c = buf[i];
-
-        if (c == '\r') {
-            return ProcessRequest(std::move(requestBuf));
-        } else if (requestBuf.size() > kMaxRequestSize) {
-            return false;
-        } else {
-            requestBuf.push_back(c);
+        if (c == '\n') {
+            continue;
         }
+        if (c == '\r') {
+            std::string line = std::move(requestBuf);
+            requestBuf.clear();
+            if (!ProcessRequest(std::move(line))) {
+                return false;
+            }
+            continue;
+        }
+        if (requestBuf.size() >= kMaxRequestSize) {
+            return false;
+        }
+        requestBuf.push_back(c);
     }
 
     return true;
 }
 
 bool ModemSimulatorClient::ModemCall::ProcessRequest(std::string request) {
-    using namespace std::literals::string_view_literals;
-    if ((request == "OK"sv) || (request == "KO"sv)) {
-        return false;
-    } else {
+    const std::string_view trimmed = absl::StripAsciiWhitespace(request);
+    if (trimmed.empty() || trimmed == "OK") {
         return true;
     }
+    if (trimmed == "KO") {
+        return false;
+    }
+
+    constexpr std::string_view kRemoteCallPrefix = "AT+REMOTECALL=";
+    if (absl::StartsWith(trimmed, kRemoteCallPrefix)) {
+        std::string_view rest = trimmed.substr(kRemoteCallPrefix.size());
+        const size_t comma = rest.find(',');
+        if (comma != std::string_view::npos) {
+            rest = rest.substr(0, comma);
+        }
+        int remote_state = -1;
+        if (absl::SimpleAtoi(rest, &remote_state) && remote_state >= 0 &&
+            remote_state <= static_cast<int>(ModemCallState::HANGUP)) {
+            const auto new_state = static_cast<ModemCallState>(remote_state);
+            if (new_state == ModemCallState::HANGUP) {
+                return false;
+            }
+            UpdateState(new_state);
+            return true;
+        }
+    }
+
+    return true;
 }
 
 void ModemSimulatorClient::ModemCall::UpdateState(const ModemCallState mcs) {
@@ -329,7 +392,18 @@ ModemSimulatorClient::ModemCallState ModemSimulatorClient::ModemCall::GetState()
     return state_;
 }
 
-ModemSimulatorClient::ModemSimulatorClient(int serverPort) : serverPort_(serverPort) {}
+ModemSimulatorClient::ModemSimulatorClient(int serverPort)
+        : cell_info_(DefaultCellInfo()), serverPort_(serverPort) {}
+
+void ModemSimulatorClient::PruneHungUpCallsLocked() {
+    for (auto it = calls_.begin(); it != calls_.end();) {
+        if (it->second->GetState() == ModemCallState::HANGUP) {
+            calls_.erase(it++);
+        } else {
+            ++it;
+        }
+    }
+}
 
 absl::StatusOr<CellInfo> ModemSimulatorClient::SetCellInfo(const CellInfo& ci) {
     ASSIGN_OR_RETURN(SharedFD socket, ConnectToSimulator(serverPort_));
@@ -339,26 +413,46 @@ absl::StatusOr<CellInfo> ModemSimulatorClient::SetCellInfo(const CellInfo& ci) {
     }
 
     if (ci.voiceStatus != CellStatus::UNKNOWN) {
-        RETURN_IF_ERROR(SetVoiceStatus(socket, ci.voiceStatus));
+        RETURN_IF_ERROR(SetRegistrationStatus(socket, ci.voiceStatus));
+    } else if (ci.dataStatus != CellStatus::UNKNOWN) {
+        RETURN_IF_ERROR(SetRegistrationStatus(socket, ci.dataStatus));
     }
 
-    RETURN_IF_ERROR(SetSignalStrength(socket, ci.signalStrength));
+    if (ci.signalStrength.has_value()) {
+        RETURN_IF_ERROR(SetSignalStrengthPercent(socket, ToPercentage(*ci.signalStrength)));
+    } else if (ci.rssi.has_value()) {
+        RETURN_IF_ERROR(SetSignalStrengthPercent(socket, RssiToPercentage(*ci.rssi)));
+    }
 
     FlushModemSocket(socket);
-    return ci;
+
+    const absl::MutexLock lock(mtx_);
+    cell_info_.MergeFrom(ci);
+    return cell_info_;
 }
 
 absl::StatusOr<CellInfo> ModemSimulatorClient::GetCellInfo() {
-    return absl::UnimplementedError(
-            "Failed to get cell info: GetCellInfo is not implemented by the modem simulator "
-            "client.");
+    const absl::MutexLock lock(mtx_);
+    return cell_info_;
 }
 
 absl::StatusOr<Call> ModemSimulatorClient::CreateCall(const Call& call) {
+    {
+        const absl::MutexLock lock(mtx_);
+        PruneHungUpCallsLocked();
+        if (calls_.contains(call.number)) {
+            return absl::AlreadyExistsError(absl::StrCat(
+                    "Failed to create incoming call for '", call.number,
+                    "': an active call with this caller is already in progress. Use updateCall to "
+                    "change its state or deleteCall to end it first."));
+        }
+    }
+
     ASSIGN_OR_RETURN(SharedFD activeCall,
                      SendCallRequest(serverPort_, ModemCallState::INCOMING, call.number));
 
     const absl::MutexLock lock(mtx_);
+    PruneHungUpCallsLocked();
     const auto [where, inserted] = calls_.try_emplace(call.number);
     if (!inserted) {
         return absl::AlreadyExistsError(absl::StrCat(
@@ -387,6 +481,7 @@ absl::StatusOr<Call> ModemSimulatorClient::UpdateCall(const Call& call) {
     FlushModemSocket(socket);
 
     const absl::MutexLock lock(mtx_);
+    PruneHungUpCallsLocked();
     const auto i = calls_.find(call.number);
     if (i == calls_.end()) {
         return absl::NotFoundError(absl::StrCat(
@@ -400,24 +495,32 @@ absl::StatusOr<Call> ModemSimulatorClient::UpdateCall(const Call& call) {
 }
 
 absl::Status ModemSimulatorClient::DeleteCall(const Call& call) {
+    {
+        const absl::MutexLock lock(mtx_);
+        PruneHungUpCallsLocked();
+        if (!calls_.contains(call.number)) {
+            return absl::NotFoundError(absl::StrCat(
+                    "Failed to delete call for '", call.number,
+                    "': no active call found for this caller. Use listCalls to inspect active "
+                    "calls."));
+        }
+    }
+
     ASSIGN_OR_RETURN(SharedFD socket,
                      SendCallRequest(serverPort_, ModemCallState::HANGUP, call.number));
     FlushModemSocket(socket);
 
     const absl::MutexLock lock(mtx_);
-    if (calls_.erase(call.number) == 0) {
-        return absl::NotFoundError(absl::StrCat(
-                "Failed to delete call for '", call.number,
-                "': no active call found for this caller. Use listCalls to inspect active "
-                "calls."));
-    }
+    calls_.erase(call.number);
+    PruneHungUpCallsLocked();
     return absl::OkStatus();
 }
 
 absl::StatusOr<std::vector<Call>> ModemSimulatorClient::ListCalls() {
     std::vector<Call> result;
 
-    absl::MutexLock lock(mtx_);
+    const absl::MutexLock lock(mtx_);
+    PruneHungUpCallsLocked();
     result.reserve(calls_.size());
 
     for (const auto& kv : calls_) {

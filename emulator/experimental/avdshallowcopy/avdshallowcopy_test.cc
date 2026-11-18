@@ -28,8 +28,8 @@
 #include "android/base/testing/test_temp_dir.h"
 #include "android/process/command.h"
 #include "goldfish/file/file.h"
-#include "goldfish/file/storage_capacity.h"
 #include "goldfish/fsimage/qcow2.h"
+#include "goldfish/storage/storage_capacity.h"
 
 namespace {
 
@@ -108,14 +108,9 @@ TEST(AvdShallowCopyTest, ShallowCopiesIniAndAvdDirectory) {
                         dst_avd / "snapshots" / "default_boot" / "snapshot.pb", true),
                 IsOkAndHolds("proto bytes"));
 
-    // Verify .img files replaced with "Placeholder: SOURCE_PATH"
-    EXPECT_THAT(android::base::file::read_whole_file(dst_avd / "userdata.img", true),
-                IsOkAndHolds(absl::StrCat("Placeholder: ", (src_avd / "userdata.img").string())));
-    EXPECT_THAT(android::base::file::read_whole_file(
-                        dst_avd / "snapshots" / "default_boot" / "ram.img", true),
-                IsOkAndHolds(absl::StrCat(
-                        "Placeholder: ",
-                        (src_avd / "snapshots" / "default_boot" / "ram.img").string())));
+    // Verify .img files are skipped rather than copied or replaced with placeholders
+    EXPECT_FALSE(android::base::file::exists(dst_avd / "userdata.img"));
+    EXPECT_FALSE(android::base::file::exists(dst_avd / "snapshots" / "default_boot" / "ram.img"));
 
     // Verify .qcow2 files point to the source .qcow2 file
     EXPECT_TRUE(goldfish::fsimage::IsValidQcow2Image(dst_avd / "userdata.img.qcow2"));

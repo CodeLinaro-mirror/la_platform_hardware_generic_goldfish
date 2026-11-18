@@ -16,6 +16,7 @@
 #include <string_view>
 
 #include "absl/base/thread_annotations.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/synchronization/mutex.h"
 
 #include "android/goldfish/vm_interface.h"
@@ -36,7 +37,21 @@
 #include "goldfish/snapshottable/snapshottable.h"
 #include "goldfish/system/virtual_clock.h"
 
+namespace goldfish::adb {
+class AdbShellRunner;
+}  // namespace goldfish::adb
+
 namespace goldfish::avd {
+
+/**
+ * @brief Builds the key-value map served over `pipe:qemud:boot-properties`.
+ *
+ * @param avd_props Static AVD configuration and API level.
+ * @param emulated_camera_prop Value for `qemu.sf.fake_camera` (e.g. `"back"`,
+ *     `"front"`, `"both"`, or `"none"`).
+ */
+absl::flat_hash_map<std::string, std::string> BuildBootPropertiesMap(
+        const AvdProperties& avd_props, std::string_view emulated_camera_prop);
 
 /**
  * @brief This struct represents the whole AVD state.
@@ -81,13 +96,22 @@ struct AvdUniverse : public snapshottable::Snapshottable {
     void SetActiveMultiDisplayDevice(
             std::shared_ptr<devices::multidisplay::MultiDisplayDevice> device)
             ABSL_LOCKS_EXCLUDED(device_mutex_);
-    std::shared_ptr<devices::multidisplay::MultiDisplayDevice> GetActiveMultiDisplayDevice()
+    std::shared_ptr<devices::multidisplay::MultiDisplayDevice> GetActiveMultiDisplayDevice() const
             ABSL_LOCKS_EXCLUDED(device_mutex_);
 
     void SetNetsimEndpoint(std::string_view endpoint) ABSL_LOCKS_EXCLUDED(device_mutex_);
     std::string GetNetsimEndpoint() const ABSL_LOCKS_EXCLUDED(device_mutex_);
 
     virtual display::IMultiDisplay& GetMultiDisplay() const = 0;
+
+    /**
+     * @brief The one worker that runs guest shell commands over ADB for this
+     * AVD (guest time sync, the MultiDisplayService start, display mode
+     * switches), so they apply in order.
+     * @return A pointer that stays valid for the lifetime of the universe, or
+     *     nullptr when the universe has no ADB worker (tests by default).
+     */
+    virtual adb::AdbShellRunner* GetAdbShell() { return nullptr; }
 
     /**
      * @brief Applies the input of every input session to the guest.

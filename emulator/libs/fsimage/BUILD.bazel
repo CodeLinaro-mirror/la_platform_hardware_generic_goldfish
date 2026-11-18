@@ -13,6 +13,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         "//emulator/libs/file",
+        "//emulator/libs/storage",
         "//third_party/ext4_utils",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/strings:str_format",
@@ -33,6 +34,7 @@ cc_library(
     deps = [
         "//emulator/libs/file",
         "//emulator/libs/status_macros",
+        "//emulator/libs/storage",
         "@abseil-cpp//absl/cleanup",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
@@ -71,6 +73,7 @@ cc_library(
     deps = [
         "//emulator/libs/file",
         "//emulator/libs/status_macros",
+        "//emulator/libs/storage",
         "@abseil-cpp//absl/cleanup",
         "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/status",
@@ -88,10 +91,50 @@ cc_test(
     ],
     deps = [
         ":exfat",
+        "//emulator/libs/storage",
         "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
         "@abseil-cpp//absl/status:status_matchers",
         "@abseil-cpp//absl/time",
+    ],
+)
+
+cc_library(
+    name = "shallow_copy",
+    srcs = [
+        "shallow_copy.cc",
+    ],
+    hdrs = [
+        "include/goldfish/fsimage/shallow_copy.h",
+    ],
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":qcow2",
+        "//emulator/libs/file",
+        "//emulator/libs/status_macros",
+        "@abseil-cpp//absl/functional:function_ref",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+cc_test(
+    name = "shallow_copy_test",
+    size = "small",
+    srcs = [
+        "shallow_copy_test.cc",
+    ],
+    deps = [
+        ":qcow2",
+        ":shallow_copy",
+        "//emulator/libs/file",
+        "//emulator/libs/storage",
+        "//emulator/libs/system:test-headers",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_matchers",
     ],
 )
 
@@ -101,6 +144,8 @@ clang_tidy_test(
         ":ext4",
         ":qcow2",
         ":exfat",
+        ":shallow_copy",
+        ":shallow_copy_test",
     ],
     tidy_config_file = "//:clang_tidy_config",
 )

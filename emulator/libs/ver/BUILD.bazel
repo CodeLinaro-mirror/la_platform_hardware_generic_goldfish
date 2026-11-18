@@ -90,12 +90,6 @@ cc_library(
         "include/ver/virtual_environment_renderer_types.h",
         "src/raw_image_sources/video_file/raw_video_file_source.h",
     ],
-    implementation_deps = [
-        "@ffmpeg//libavcodec:avcodec",
-        "@ffmpeg//libavformat:avformat",
-        "@ffmpeg//libavutil:avutil",
-        "@ffmpeg//libswscale:swscale",
-    ],
     includes = [
         "include",
         "src",
@@ -110,7 +104,21 @@ cc_library(
         "@aemu//base:aemu-base-headers",
         "@gfxstream//third_party/glm",
     ],
+    implementation_deps = [
+        "@ffmpeg//libavcodec:avcodec",
+        "@ffmpeg//libavformat:avformat",
+        "@ffmpeg//libavutil:avutil",
+        "@ffmpeg//libswscale:swscale",
+    ],
 )
+
+# Windows release builds link with /GUARD:CF (enabling CF_LONGJUMP_TABLE_PRESENT in PE
+# LoadConfig). Compiling setjmp call sites with /guard:cf emits .gljmp$y entries so
+# longjmp from libjpeg/libpng error handlers is registered as a valid Control Flow Guard target.
+_WINDOWS_CFG_COPTS = select({
+    "@platforms//os:windows": ["/guard:cf"],
+    "//conditions:default": [],
+})
 
 cc_library(
     name = "ver",
@@ -170,15 +178,12 @@ cc_library(
             "/DHEADER_CURL_SHARE_H",
         ],
         "//conditions:default": [],
-    }),
+    }) + _WINDOWS_CFG_COPTS,
     defines = [
         "GLM_ENABLE_EXPERIMENTAL",
         "GLM_FORCE_CXX14",
         "GLM_FORCE_RADIANS",
         "VER_STATIC_DEFINE",
-    ],
-    implementation_deps = [
-        "@curl",
     ],
     includes = [
         "include",
@@ -222,6 +227,9 @@ cc_library(
         "@platforms//os:windows": ["//emulator/libs/windows:scoped_com_initializer"],
         "//conditions:default": [],
     }),
+    implementation_deps = [
+        "@curl",
+    ],
     alwayslink = True,
 )
 
@@ -303,7 +311,7 @@ cc_test(
     copts = [
         "-DGLM_ENABLE_EXPERIMENTAL",
         "-DGLM_FORCE_RADIANS",
-    ],
+    ] + _WINDOWS_CFG_COPTS,
     data = [
         ":test_resources",
         ":test_testdata",
@@ -320,11 +328,6 @@ cc_test(
         "//conditions:default": {
             "LD_LIBRARY_PATH": "emulator/libs/ver/lib64/vulkan",
         },
-    }),
-    # TODO(b/568399159): Intentionally skipped on Windows.
-    target_compatible_with = select({
-        "@platforms//os:windows": ["@platforms//:incompatible"],
-        "//conditions:default": [],
     }),
     deps = [
         ":ver",

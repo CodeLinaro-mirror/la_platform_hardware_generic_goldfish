@@ -22,7 +22,7 @@
 #include "absl/status/statusor.h"
 #include "absl/time/time.h"
 
-#include "goldfish/file/storage_capacity.h"
+#include "goldfish/storage/storage_capacity.h"
 
 /*
  * We have our own code to manipulate qcow2 files because bdrv_img_create (libblock)

@@ -81,6 +81,7 @@ void UniverseBuildComplete() {
     u->test_tools_connector_registry.Listen(5002);
     // `avdend` is realized after the display devices, so console 0 exists.
     u->InstallKeyboard();
+    u->CreateConfiguredSecondaryDisplays();
 }
 
 namespace {
@@ -184,6 +185,10 @@ void avd_info_set_adb_port(Object* obj, Visitor* v, const char* name, void* opaq
     }
 
     toMutableAvdProperties(obj).adb_port = value;
+}
+
+void avd_info_set_monitor_adb(Object* obj, bool value, Error** errp) {
+    toMutableAvdProperties(obj).monitor_adb = value;
 }
 
 void avd_info_set_avd_display_name(Object* obj, const char* value, Error** errp) {
@@ -420,6 +425,7 @@ void avd_info_class_init(ObjectClass* oc, const void* data) {
                               nullptr, nullptr);
     object_class_property_add(oc, "adb_port", "int", nullptr, avd_info_set_adb_port, nullptr,
                               nullptr);
+    object_class_property_add_bool(oc, "monitor_adb", nullptr, avd_info_set_monitor_adb);
 
     object_class_property_add_str(oc, "avd_display_name", nullptr, avd_info_set_avd_display_name);
     object_class_property_add_str(oc, "avd_id", nullptr, avd_info_set_avd_id);

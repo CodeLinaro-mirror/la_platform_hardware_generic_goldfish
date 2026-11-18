@@ -381,5 +381,131 @@ TEST_F(ConsoleServerTest, VerifyClientResponse) {
     WaitForSessionCount(0);
 }
 
+TEST_F(ConsoleServerTest, RejectsConnectionsExceedingMaxActiveSessions) {
+    EXPECT_EQ(ConsoleServer::kDefaultMaxActiveSessions, 16u);
+
+    constexpr size_t kMaxSessions = 2;
+    std::shared_ptr<ConsoleServer> bounded_server;
+    std::shared_ptr<AsyncSocket> client1;
+    std::shared_ptr<AsyncSocket> client2;
+    std::shared_ptr<AsyncSocket> overflow_client;
+    std::shared_ptr<AsyncSocket> replacement_client;
+
+    auto welcome1_promise = std::make_shared<std::promise<void>>();
+    auto welcome2_promise = std::make_shared<std::promise<void>>();
+    auto welcome1_future = welcome1_promise->get_future();
+    auto welcome2_future = welcome2_promise->get_future();
+
+    loop_->PostAndWait([&]() {
+             auto handler = std::make_shared<MockLineCommandHandler>();
+             Endpoint endpoint = ConsoleServerPeer::MakeLoopbackEndpoint();
+             bounded_server = std::make_shared<ConsoleServer>(*factory_, loop_.get(), endpoint,
+                                                              handler, kMaxSessions);
+             ASSERT_TRUE(bounded_server->Start().ok());
+
+             auto connect_expecting_welcome = [&](std::shared_ptr<AsyncSocket>& out_client,
+                                                  std::shared_ptr<std::promise<void>> promise) {
+                 out_client = factory_->CreateSocket(
+                         loop_.get(), ConsoleServerPeer::GetEndpoint(*bounded_server));
+                 ASSERT_NE(out_client, nullptr);
+                 auto notified = std::make_shared<bool>(false);
+                 out_client->SetOnConnectedCallback([promise, notified](AsyncSocket& sock,
+                                                                        absl::Status status) {
+                     EXPECT_TRUE(status.ok()) << status;
+                     sock.SetOnReadCallbackNoFlowControl(
+                             [promise, notified](std::string_view data, absl::Status) {
+                                 if (!*notified && data.find("Welcome") != std::string::npos) {
+                                     *notified = true;
+                                     promise->set_value();
+                                 }
+                             });
+                 });
+                 EXPECT_TRUE(out_client->Connect().ok());
+             };
+
+             connect_expecting_welcome(client1, welcome1_promise);
+             connect_expecting_welcome(client2, welcome2_promise);
+         }).IgnoreError();
+
+    EXPECT_EQ(welcome1_future.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    EXPECT_EQ(welcome2_future.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    ASSERT_TRUE(ConsoleServerPeer::WaitForSessionCount(*bounded_server, kMaxSessions,
+                                                       absl::Seconds(5)));
+
+    auto overflow_closed_promise = std::make_shared<std::promise<void>>();
+    auto overflow_closed_future = overflow_closed_promise->get_future();
+
+    loop_->PostAndWait([&]() {
+             overflow_client = factory_->CreateSocket(
+                     loop_.get(), ConsoleServerPeer::GetEndpoint(*bounded_server));
+             ASSERT_NE(overflow_client, nullptr);
+             auto notified = std::make_shared<bool>(false);
+             overflow_client->SetOnCloseCallback([overflow_closed_promise, notified]() {
+                 if (!*notified) {
+                     *notified = true;
+                     overflow_closed_promise->set_value();
+                 }
+             });
+             overflow_client->SetOnConnectedCallback([](AsyncSocket& sock, absl::Status status) {
+                 if (!status.ok()) return;
+                 sock.SetOnReadCallbackNoFlowControl([](std::string_view, absl::Status) {});
+             });
+             EXPECT_TRUE(overflow_client->Connect().ok());
+         }).IgnoreError();
+
+    EXPECT_EQ(overflow_closed_future.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    EXPECT_EQ(ConsoleServerPeer::GetActiveSessionsCount(*bounded_server), kMaxSessions);
+
+    // Closing one active session frees capacity for a new session.
+    loop_->PostAndWait([&]() { client1->Close(); }).IgnoreError();
+    ASSERT_TRUE(ConsoleServerPeer::WaitForSessionCount(*bounded_server, kMaxSessions - 1,
+                                                       absl::Seconds(5)));
+
+    auto replacement_welcome_promise = std::make_shared<std::promise<void>>();
+    auto replacement_welcome_future = replacement_welcome_promise->get_future();
+
+    loop_->PostAndWait([&]() {
+             replacement_client = factory_->CreateSocket(
+                     loop_.get(), ConsoleServerPeer::GetEndpoint(*bounded_server));
+             ASSERT_NE(replacement_client, nullptr);
+             auto notified = std::make_shared<bool>(false);
+             replacement_client->SetOnConnectedCallback([replacement_welcome_promise, notified](
+                                                                AsyncSocket& sock,
+                                                                absl::Status status) {
+                 EXPECT_TRUE(status.ok()) << status;
+                 sock.SetOnReadCallbackNoFlowControl([replacement_welcome_promise, notified](
+                                                             std::string_view data, absl::Status) {
+                     if (!*notified && data.find("Welcome") != std::string::npos) {
+                         *notified = true;
+                         replacement_welcome_promise->set_value();
+                     }
+                 });
+             });
+             EXPECT_TRUE(replacement_client->Connect().ok());
+         }).IgnoreError();
+
+    EXPECT_EQ(replacement_welcome_future.wait_for(std::chrono::seconds(3)),
+              std::future_status::ready);
+    ASSERT_TRUE(ConsoleServerPeer::WaitForSessionCount(*bounded_server, kMaxSessions,
+                                                       absl::Seconds(5)));
+
+    loop_->PostAndWait([&]() {
+             if (client1) client1->Close();
+             if (client2) client2->Close();
+             if (overflow_client) overflow_client->Close();
+             if (replacement_client) replacement_client->Close();
+         }).IgnoreError();
+
+    EXPECT_TRUE(bounded_server->Stop(absl::Seconds(5)).ok());
+    bounded_server.reset();
+
+    loop_->PostAndWait([&]() {
+             client1.reset();
+             client2.reset();
+             overflow_client.reset();
+             replacement_client.reset();
+         }).IgnoreError();
+}
+
 }  // namespace
 }  // namespace goldfish::telnet

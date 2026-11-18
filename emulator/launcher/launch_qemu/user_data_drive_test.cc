@@ -24,9 +24,14 @@
 
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/strings/str_cat.h"
 
+#include "android/base/testing/test_system.h"
 #include "android/base/testing/test_temp_dir.h"
 #include "android/goldfish/hardware_config.h"
+#include "android/status/status_matcher_macros.h"
+#include "goldfish/adb/adbkey.h"
+#include "goldfish/adb/testing/adbkey_test_support.h"
 #include "goldfish/file/file.h"
 #include "mock_avd.h"
 
@@ -36,6 +41,9 @@ namespace {
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::android::base::TestTempDir;
+using ::goldfish::adb::testing::CreateStubAdbExecutable;
+using ::goldfish::adb::testing::GenerateTestAdbPrivateKey;
+using ::goldfish::adb::testing::ScopedFakeAdbKeygen;
 using ::testing::HasSubstr;
 using ::testing::Return;
 using ::testing::ReturnRef;
@@ -62,22 +70,128 @@ class UserDataDriveTest : public ::testing::Test {
 
 TEST_F(UserDataDriveTest, InitDataNotADirectoryReturnsInvalidArgument) {
     const fs::path non_existent = tmp_dir_.MakeSubPath("does_not_exist");
-    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, non_existent),
+    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, non_existent, {}),
                 StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr(non_existent.string())));
 
     ASSERT_TRUE(tmp_dir_.MakeSubFile("some_file"));
     const fs::path regular_file = tmp_dir_.MakeSubPath("some_file");
-    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, regular_file),
+    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, regular_file, {}),
                 StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr(regular_file.string())));
 }
 
 TEST_F(UserDataDriveTest, EmptyDataDiskMarkerReturnsNullopt) {
     ASSERT_TRUE(tmp_dir_.MakeSubFile("init_data/empty_data_disk"));
-    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_), IsOkAndHolds(std::nullopt));
+    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_, {}), IsOkAndHolds(std::nullopt));
 }
 
-TEST_F(UserDataDriveTest, NoHingeAndNoMarkerReturnsNullopt) {
-    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_), IsOkAndHolds(std::nullopt));
+TEST_F(UserDataDriveTest, Api30WithEmptyDataDiskMarkerStillWritesAdbKey) {
+    ASSERT_TRUE(tmp_dir_.MakeSubFile("init_data/empty_data_disk"));
+    const fs::path android_user_dir = tmp_dir_.MakeSubPath(".android");
+    ASSERT_OK(base::file::mkdir_recursive(android_user_dir, 0750));
+    const fs::path privkey_path = android_user_dir / "adbkey";
+    ASSERT_TRUE(GenerateTestAdbPrivateKey(privkey_path));
+
+    std::string expected_pubkey;
+    ASSERT_TRUE(::goldfish::adb::PubkeyFromPrivkey(privkey_path, &expected_pubkey));
+
+    EXPECT_CALL(mock_avd_, ApiLevel()).WillRepeatedly(Return(30));
+
+    UserPaths user_paths;
+    user_paths.user_directory = android_user_dir;
+
+    const fs::path scratch_dir = user_dir_ / "data";
+    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_, user_paths),
+                IsOkAndHolds(std::optional<fs::path>(scratch_dir)));
+    EXPECT_FALSE(base::file::exists(scratch_dir / "empty_data_disk"));
+    EXPECT_THAT(base::file::read_whole_file(scratch_dir / "misc" / "adb" / "adb_keys",
+                                            /*binary=*/false),
+                IsOkAndHolds(absl::StrCat(expected_pubkey, "\n")));
+}
+
+TEST_F(UserDataDriveTest, NoMarkerCopiesInitDataAndWritesAdbKey) {
+    base::TestSystem sys("");
+    const fs::path unicode_root = tmp_dir_.MakeSubPath("测试_🚀_é");
+    const fs::path avd_content_dir = unicode_root / "avd_content";
+    const fs::path init_data = unicode_root / "system_data";
+    const fs::path android_user_dir = unicode_root / ".android";
+
+    ASSERT_OK(base::file::mkdir_recursive(avd_content_dir / "data", 0755));
+    ASSERT_OK(base::file::touch(avd_content_dir / "data" / "stale.txt"));
+    ASSERT_OK(base::file::mkdir_recursive(init_data / "app" / "ApiDemos", 0755));
+    {
+        std::ofstream ofs(init_data / "app" / "ApiDemos" / "ApiDemos.apk");
+        ofs << "fake-apk-payload";
+    }
+    ASSERT_OK(base::file::mkdir_recursive(android_user_dir, 0750));
+    const fs::path privkey_path = android_user_dir / "adbkey";
+    ASSERT_TRUE(GenerateTestAdbPrivateKey(privkey_path));
+
+    std::string expected_pubkey;
+    ASSERT_TRUE(::goldfish::adb::PubkeyFromPrivkey(privkey_path, &expected_pubkey));
+
+    EXPECT_CALL(mock_avd_, GetContentPath()).WillRepeatedly(Return(avd_content_dir));
+    EXPECT_CALL(mock_avd_, ApiLevel()).WillRepeatedly(Return(30));
+
+    UserPaths user_paths;
+    user_paths.user_directory = android_user_dir;
+
+    const fs::path scratch_dir = avd_content_dir / "data";
+    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data, user_paths),
+                IsOkAndHolds(std::optional<fs::path>(scratch_dir)));
+
+    EXPECT_FALSE(base::file::exists(scratch_dir / "stale.txt"));
+    EXPECT_THAT(base::file::read_whole_file(scratch_dir / "app" / "ApiDemos" / "ApiDemos.apk",
+                                            /*binary=*/false),
+                IsOkAndHolds("fake-apk-payload"));
+
+    const fs::path guest_adb_dir = scratch_dir / "misc" / "adb";
+    const fs::path guest_adb_keys = guest_adb_dir / "adb_keys";
+    EXPECT_TRUE(base::file::is_dir(guest_adb_dir));
+    EXPECT_THAT(base::file::read_whole_file(guest_adb_keys, /*binary=*/false),
+                IsOkAndHolds(absl::StrCat(expected_pubkey, "\n")));
+#ifndef _WIN32
+    EXPECT_THAT(base::file::mode(guest_adb_dir), IsOkAndHolds(0750U));
+    EXPECT_THAT(base::file::mode(guest_adb_keys), IsOkAndHolds(0640U));
+#endif
+}
+
+TEST_F(UserDataDriveTest, NoMarkerGeneratesMissingAdbKeyAndWritesAdbKeys) {
+    base::TestSystem sys("");
+    const fs::path home_dir = tmp_dir_.MakeSubPath("home");
+    const fs::path android_user_dir = home_dir / ".android";
+    const fs::path sdk_dir = tmp_dir_.MakeSubPath("sdk");
+    sys.SetHomeDirectory(home_dir);
+    CreateStubAdbExecutable(sdk_dir / "platform-tools");
+
+    ScopedFakeAdbKeygen fake_keygen;
+
+    UserPaths user_paths;
+    user_paths.user_directory = android_user_dir;
+    user_paths.sdk_directory = sdk_dir;
+
+    EXPECT_CALL(mock_avd_, ApiLevel()).WillRepeatedly(Return(29));
+    const fs::path scratch_dir = user_dir_ / "data";
+    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_, user_paths),
+                IsOkAndHolds(std::optional<fs::path>(scratch_dir)));
+
+    EXPECT_EQ(fake_keygen.invocations(), 1);
+    std::string expected_pubkey;
+    ASSERT_TRUE(::goldfish::adb::PubkeyFromPrivkey(android_user_dir / "adbkey", &expected_pubkey));
+    EXPECT_THAT(base::file::read_whole_file(scratch_dir / "misc" / "adb" / "adb_keys",
+                                            /*binary=*/false),
+                IsOkAndHolds(absl::StrCat(expected_pubkey, "\n")));
+}
+
+TEST_F(UserDataDriveTest, NoMarkerWithoutUserDirStillCopiesInitData) {
+    ASSERT_TRUE(tmp_dir_.MakeSubDir("init_data/local/tmp"));
+    ASSERT_TRUE(tmp_dir_.MakeSubFile("init_data/local/tmp/marker.txt"));
+
+    EXPECT_CALL(mock_avd_, ApiLevel()).WillRepeatedly(Return(28));
+    const fs::path scratch_dir = user_dir_ / "data";
+    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_, {}),
+                IsOkAndHolds(std::optional<fs::path>(scratch_dir)));
+    EXPECT_TRUE(base::file::exists(scratch_dir / "local" / "tmp" / "marker.txt"));
+    EXPECT_FALSE(base::file::exists(scratch_dir / "misc" / "adb" / "adb_keys"));
 }
 
 TEST_F(UserDataDriveTest, HingeSensorMissingFoldDirReturnsInvalidArgument) {
@@ -85,7 +199,7 @@ TEST_F(UserDataDriveTest, HingeSensorMissingFoldDirReturnsInvalidArgument) {
     const fs::path fold_src_dir = init_data_dir_ / "misc" / "pixel_9_pro_fold";
     const fs::path fallback_src_dir = init_data_dir_ / "misc" / "pixel_fold";
 
-    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_),
+    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_, {}),
                 StatusIs(absl::StatusCode::kInvalidArgument,
                          testing::AllOf(HasSubstr(fold_src_dir.string()),
                                         HasSubstr(fallback_src_dir.string()))));
@@ -95,7 +209,7 @@ TEST_F(UserDataDriveTest, HingeSensorMissingFoldDirReturnsInvalidArgument) {
     ASSERT_TRUE(tmp_dir_.MakeSubFile("user/data/existing.txt"));
     ASSERT_TRUE(tmp_dir_.MakeSubDir("init_data/misc"));
     ASSERT_TRUE(tmp_dir_.MakeSubFile("init_data/misc/pixel_9_pro_fold"));
-    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_),
+    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_, {}),
                 StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr(fold_src_dir.string())));
     EXPECT_TRUE(base::file::exists(user_dir_ / "data" / "existing.txt"));
     EXPECT_FALSE(base::file::exists(user_dir_ / "data" / "system"));
@@ -116,7 +230,7 @@ TEST_F(UserDataDriveTest, HingeSensorCopiesFoldDataAndWipesStaleScratchDir) {
         ofs << "<display-settings/>";
     }
 
-    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_),
+    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_, {}),
                 IsOkAndHolds(std::optional<fs::path>(scratch_dir)));
 
     EXPECT_FALSE(base::file::exists(stale_file));
@@ -140,14 +254,14 @@ TEST_F(UserDataDriveTest, Api34HingeSensorFallsBackToPixelFoldDirAndApi33SkipsFo
 
     EXPECT_CALL(mock_avd_, ApiLevel()).WillRepeatedly(Return(34));
     const fs::path scratch_dir = tmp_dir_.MakeSubPath("user/data");
-    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_),
+    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_, {}),
                 IsOkAndHolds(std::optional<fs::path>(scratch_dir)));
     EXPECT_TRUE(base::file::exists(scratch_dir / "system" / "display_settings.xml"));
 
     // API <= 33 does not use pixel_fold dual-display userdata initialization.
     EXPECT_CALL(mock_avd_, ApiLevel()).WillRepeatedly(Return(33));
     ASSERT_TRUE(tmp_dir_.MakeSubFile("init_data/empty_data_disk"));
-    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_), IsOkAndHolds(std::nullopt));
+    EXPECT_THAT(prepareUserdataSrcDir(mock_avd_, init_data_dir_, {}), IsOkAndHolds(std::nullopt));
 }
 
 }  // namespace

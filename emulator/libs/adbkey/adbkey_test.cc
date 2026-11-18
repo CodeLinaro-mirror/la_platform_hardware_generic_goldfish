@@ -79,8 +79,10 @@ TEST_F(AdbKeyTest, KeyDoesNotExist) {
 
 TEST_F(AdbKeyTest, EmptyUserDirReturnsEmpty) {
     EXPECT_EQ(fs::path{}, GetPrivateAdbKeyPath(fs::path{}));
-    auto res = EnsurePrivateAdbKey(fs::path{});
-    EXPECT_THAT(res, absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+    auto res = EnsurePrivateAdbKey(fs::path{}, {});
+    EXPECT_THAT(res,
+                absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                       ::testing::HasSubstr("android_user_dir must not be empty")));
 }
 
 TEST_F(AdbKeyTest, EmptyHomeDirDoesNotFallbackToTempDir) {
@@ -166,7 +168,7 @@ TEST_F(AdbKeyTest, EnsurePrivateAdbKeyReturnsExistingWithoutRunningAdb) {
 
     ScopedFakeAdbKeygen fake_keygen;
     ASSERT_OK_AND_ASSIGN(const AdbKeyResult res,
-                         EnsurePrivateAdbKey(test_dir_->Path() / ".android"));
+                         EnsurePrivateAdbKey(test_dir_->Path() / ".android", {}));
     EXPECT_FALSE(res.newly_created);
     EXPECT_EQ(res.private_key_path, key_file);
     EXPECT_EQ(fake_keygen.invocations(), 0);
@@ -192,7 +194,7 @@ TEST_F(AdbKeyTest, EnsurePrivateAdbKeyGeneratesViaSdkPlatformTools) {
     EXPECT_TRUE(android::base::file::is_file(user_dir / "adbkey"));
     EXPECT_TRUE(android::base::file::is_file(user_dir / "adbkey.pub"));
     for (const fs::path& entry : android::base::file::scan_dir(user_dir)) {
-        EXPECT_FALSE(absl::StrContains(entry.string(), ".tmp.")) << entry;
+        EXPECT_FALSE(absl::StrContains(entry.filename().string(), ".tmp.")) << entry;
     }
 
     std::string derived_pub;
@@ -214,7 +216,7 @@ TEST_F(AdbKeyTest, EnsurePrivateAdbKeyFindsAdbOnPathAndSupportsNonAsciiDirectory
     const fs::path non_ascii_user_dir = test_dir_->Path() / "测试_🚀_é" / ".android";
 
     ScopedFakeAdbKeygen fake_keygen;
-    ASSERT_OK_AND_ASSIGN(const AdbKeyResult res, EnsurePrivateAdbKey(non_ascii_user_dir));
+    ASSERT_OK_AND_ASSIGN(const AdbKeyResult res, EnsurePrivateAdbKey(non_ascii_user_dir, {}));
     EXPECT_TRUE(res.newly_created);
     EXPECT_EQ(res.private_key_path, non_ascii_user_dir / "adbkey");
     EXPECT_TRUE(android::base::file::is_file(adb_exe));
@@ -228,7 +230,7 @@ TEST_F(AdbKeyTest, EnsurePrivateAdbKeyFindsAdbOnPathAndSupportsNonAsciiDirectory
 TEST_F(AdbKeyTest, EnsurePrivateAdbKeyFailsWhenAdbNotFound) {
     test_system_.EnvSet("PATH", "");
 
-    const auto no_sdk_res = EnsurePrivateAdbKey(test_dir_->Path() / ".android");
+    const auto no_sdk_res = EnsurePrivateAdbKey(test_dir_->Path() / ".android", {});
     EXPECT_THAT(
             no_sdk_res,
             absl_testing::StatusIs(
@@ -264,7 +266,7 @@ TEST_F(AdbKeyTest, EnsurePrivateAdbKeyReplacesOrphanedStalePublicKey) {
     std::string expected_pub;
     ASSERT_TRUE(PubkeyFromPrivkey(res.private_key_path, &expected_pub));
     ASSERT_OK_AND_ASSIGN(const std::string actual_pub,
-                         android::base::file::read_whole_file(pubkey_path));
+                         android::base::file::read_whole_file(pubkey_path, /*binary=*/false));
     EXPECT_NE(actual_pub, "stale-orphaned-public-key");
     EXPECT_THAT(actual_pub, ::testing::StartsWith(expected_pub));
 }
@@ -340,7 +342,7 @@ TEST_F(AdbKeyTest, EnsurePrivateAdbKeyFailsWhenAdbKeygenExitsNonZero) {
     EXPECT_THAT(res, absl_testing::StatusIs(absl::StatusCode::kInternal));
     EXPECT_FALSE(android::base::file::exists(user_dir / "adbkey"));
     for (const fs::path& entry : android::base::file::scan_dir(user_dir)) {
-        EXPECT_FALSE(absl::StrContains(entry.string(), ".tmp.")) << entry;
+        EXPECT_FALSE(absl::StrContains(entry.filename().string(), ".tmp.")) << entry;
     }
 }
 
@@ -396,6 +398,47 @@ TEST_F(AdbKeyTest, ConcurrentEnsurePrivateAdbKeyGeneratesOnce) {
 
     EXPECT_EQ(fake_keygen.invocations(), 1);
     EXPECT_EQ(newly_created_count, 1);
+}
+
+TEST_F(AdbKeyTest, ResolveHostAdbPublicKeyDerivesPublicKeyAndValidatesInput) {
+    EXPECT_THAT(ResolveHostAdbPublicKey(fs::path{}, {}, false),
+                absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                       ::testing::HasSubstr("android_user_dir must not be empty")));
+
+    const fs::path sdk_dir = test_dir_->Path() / "sdk";
+    CreateStubAdbExecutable(sdk_dir / "platform-tools");
+    const fs::path user_dir = test_dir_->Path() / ".android";
+
+    ScopedFakeAdbKeygen fake_keygen;
+    ASSERT_OK_AND_ASSIGN(
+            const std::string resolved_pubkey,
+            ResolveHostAdbPublicKey(user_dir, sdk_dir, /*is_shared_user_directory=*/false));
+    EXPECT_EQ(fake_keygen.invocations(), 1);
+
+    std::string expected_pubkey;
+    ASSERT_TRUE(PubkeyFromPrivkey(user_dir / "adbkey", &expected_pubkey));
+    EXPECT_EQ(resolved_pubkey, expected_pubkey);
+
+    {
+        std::ofstream(user_dir / "adbkey", std::ios::binary | std::ios::trunc);
+    }
+    EXPECT_THAT(ResolveHostAdbPublicKey(user_dir, sdk_dir, /*is_shared_user_directory=*/false),
+                absl_testing::StatusIs(
+                        absl::StatusCode::kDataLoss,
+                        ::testing::AllOf(::testing::HasSubstr("RSA private key file is empty"),
+                                         ::testing::HasSubstr((user_dir / "adbkey").string()),
+                                         ::testing::HasSubstr("remove the empty key file"))));
+
+    {
+        std::ofstream(user_dir / "adbkey", std::ios::binary | std::ios::trunc) << "not-a-valid-pem";
+    }
+    EXPECT_THAT(ResolveHostAdbPublicKey(user_dir, sdk_dir, /*is_shared_user_directory=*/false),
+                absl_testing::StatusIs(
+                        absl::StatusCode::kDataLoss,
+                        ::testing::AllOf(
+                                ::testing::HasSubstr("failed to parse PEM RSA private key from"),
+                                ::testing::HasSubstr((user_dir / "adbkey").string()),
+                                ::testing::HasSubstr("remove the corrupted key file"))));
 }
 
 // Test digest to verify.

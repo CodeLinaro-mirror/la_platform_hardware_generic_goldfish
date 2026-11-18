@@ -250,6 +250,22 @@ TEST(FeatureFlagsTest, OverridePrecedenceOrder) {
     EXPECT_THAT(flags.GetEnabled(), ElementsAre(S::MINIGBM, S::FORCE_LAVAPIPE));
 }
 
+TEST(FeatureFlagsTest, AllowSnapshotMigrationCliOverrideIsHonored) {
+    base::TestSystem sys("bin", "myhome");
+    const fs::path dir = sys.GetTempRoot()->Path();
+    const fs::path host_ini = dir / "host.ini";
+    WriteTextFile(host_ini, "AllowSnapshotMigration = off\n");
+
+    const std::vector<std::string> cli_flags = {"AllowSnapshotMigration"};
+    ASSERT_OK_AND_ASSIGN(const FeatureFlags flags, FeatureFlags::Create({
+                                                       .host_ini_path = host_ini,
+                                                       .cli_feature_flags = cli_flags,
+                                                   }));
+
+    EXPECT_TRUE(flags.IsEnabled(S::ALLOW_SNAPSHOT_MIGRATION));
+    EXPECT_TRUE(flags.IsOverridden(S::ALLOW_SNAPSHOT_MIGRATION));
+}
+
 TEST(FeatureFlagsTest, UserIniDefaultResetsToBaseline) {
     base::TestSystem sys("bin", "myhome");
     const fs::path dir = sys.GetTempRoot()->Path();
@@ -730,8 +746,9 @@ TEST(FeatureFlagsTest, AllEmulatorFeaturesProtoValuesMapToStudioStatsEnum) {
     // references the dummy mapping-robustness test entries.
     const fs::path bundled_proto_path = android::base::Bazel::RunfilesPath(
             "goldfish+/emulator/launcher/data/emu-original-feature-flags.protobuf");
-    ASSERT_OK_AND_ASSIGN(const std::string bundled_text,
-                         android::base::file::read_whole_file(bundled_proto_path));
+    ASSERT_OK_AND_ASSIGN(
+            const std::string bundled_text,
+            android::base::file::read_whole_file(bundled_proto_path, /*binary=*/false));
     emulator_features::EmulatorFeaturePatterns bundled_patterns;
     ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(bundled_text, &bundled_patterns));
     ASSERT_GT(bundled_patterns.pattern_size(), 0);

@@ -37,6 +37,8 @@
 #include "goldfish/file/file.h"
 #include "goldfish/metrics/metrics_reporter.h"
 #include "goldfish/metrics/testing/fake_metrics_writer.h"
+#include "hypervisor_service.grpc.pb.h"
+#include "hypervisor_service_mock.grpc.pb.h"
 #include "snapshot_service.grpc.pb.h"
 #include "snapshot_service_mock.grpc.pb.h"
 #include "telnet_auth.h"
@@ -66,9 +68,10 @@ struct MockConsoleContext : public LegacyConsoleBridge::ConsoleContext {
         return ConsoleContext::SnapshotStub();
     }
 
+    using ConsoleContext::NewContext;
+
     absl::StatusOr<std::unique_ptr<grpc::ClientContext>> NewContext(
-            std::chrono::time_point<std::chrono::system_clock> deadline =
-                    std::chrono::system_clock::now() + std::chrono::milliseconds(500)) override {
+            std::chrono::time_point<std::chrono::system_clock> deadline) override {
         ++new_context_count;
         auto ctx = std::make_unique<grpc::ClientContext>();
         ctx->set_deadline(deadline);
@@ -119,7 +122,7 @@ class LegacyConsoleBridgeTest : public ::testing::Test {
     }
 
     std::unique_ptr<MockConsoleContext> CreateContext(int port = 5554) {
-        return std::make_unique<MockConsoleContext>(port);
+        return std::make_unique<MockConsoleContext>(port, ConsoleContext::ClientProvider{});
     }
 
     void WriteToken(const std::string& token) {
@@ -137,7 +140,7 @@ class LegacyConsoleBridgeTest : public ::testing::Test {
 };
 
 TEST_F(LegacyConsoleBridgeTest, AuthSucceedsWithValidToken) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554);
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
     EXPECT_FALSE(ctx.authenticated);
 
     auto result = (*bridge_)("auth valid_token_123", ctx);
@@ -148,7 +151,7 @@ TEST_F(LegacyConsoleBridgeTest, AuthSucceedsWithValidToken) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, AuthFailsWithInvalidToken) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554);
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
     EXPECT_FALSE(ctx.authenticated);
 
     auto result = (*bridge_)("auth wrong_token", ctx);
@@ -161,7 +164,7 @@ TEST_F(LegacyConsoleBridgeTest, AuthFailsWithInvalidToken) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, HelpReturnsDifferentListAfterAuth) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554);
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
 
     auto result_before = (*bridge_)("help", ctx);
     ASSERT_TRUE(result_before.ok());
@@ -176,7 +179,7 @@ TEST_F(LegacyConsoleBridgeTest, HelpReturnsDifferentListAfterAuth) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, PingFailsWhenNoEmulatorFound) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554);
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
     ctx.authenticated = true;  // Safe to call commands
 
     auto result = (*bridge_)("ping", ctx);
@@ -199,7 +202,7 @@ TEST_F(LegacyConsoleBridgeTest, PingSucceedsAndReturnsAlive) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, GeoFixFailsWhenNoEmulatorFound) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554);
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
     ctx.authenticated = true;  // Safe to call commands
 
     auto result = (*bridge_)("geo fix 12.3 45.6", ctx);
@@ -209,7 +212,7 @@ TEST_F(LegacyConsoleBridgeTest, GeoFixFailsWhenNoEmulatorFound) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, GeoFixFailsWithInvalidCoordinates) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554);
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
     ctx.authenticated = true;  // Safe to call commands
 
     auto result = (*bridge_)("geo fix 200.0 45.6", ctx);  // Invalid longitude
@@ -316,7 +319,7 @@ TEST_F(LegacyConsoleBridgeTest, FingerRemoveSendsGrpcRequest) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, HeartbeatFailsWhenNotAuthenticated) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554);
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
     EXPECT_FALSE(ctx.authenticated);
 
     auto result = (*bridge_)("avd heartbeat", ctx);
@@ -327,7 +330,7 @@ TEST_F(LegacyConsoleBridgeTest, HeartbeatFailsWhenNotAuthenticated) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, HeartbeatFailsWhenNoEmulatorFound) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554);
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
     ctx.authenticated = true;
 
     auto result = (*bridge_)("avd heartbeat", ctx);
@@ -356,7 +359,7 @@ TEST_F(LegacyConsoleBridgeTest, HeartbeatSucceedsAndReturnsStatus) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, NameFailsWhenNoEmulatorFound) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554);
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
     ctx.authenticated = true;
 
     auto result = (*bridge_)("avd name", ctx);
@@ -567,6 +570,49 @@ TEST_F(LegacyConsoleBridgeTest, CrashOnExitSucceedsAndTriggersCrash) {
     EXPECT_TRUE(ctx->crash_triggered);
 }
 
+TEST_F(LegacyConsoleBridgeTest, SendCrashRequestUsesHypervisorStopVmCrash) {
+    android::emulation::v2::MockHypervisorServiceStub mock_hypervisor;
+    android::emulation::control::MockEmulatorControllerStub mock_controller;
+    grpc::ClientContext hypervisor_context;
+    grpc::ClientContext controller_context;
+
+    EXPECT_CALL(mock_hypervisor, StopVm(&hypervisor_context, _, _))
+            .WillOnce([](grpc::ClientContext*, const android::emulation::v2::StopVmRequest& request,
+                         android::emulation::v2::VmState*) {
+                EXPECT_EQ(request.mode(), android::emulation::v2::StopVmRequest::CRASH);
+                EXPECT_EQ(request.reason(), "Crash requested via telnet console");
+                return grpc::Status(grpc::StatusCode::UNAVAILABLE, "Transport closed on crash");
+            });
+    EXPECT_CALL(mock_controller, setVmState(_, _, _)).Times(0);
+
+    ConsoleContext::SendCrashRequest(&mock_hypervisor, &hypervisor_context, &mock_controller,
+                                     &controller_context);
+}
+
+TEST_F(LegacyConsoleBridgeTest, SendCrashRequestFallsBackToSetVmStateInternalError) {
+    android::emulation::v2::MockHypervisorServiceStub mock_hypervisor;
+    android::emulation::control::MockEmulatorControllerStub mock_controller;
+    grpc::ClientContext hypervisor_context;
+    grpc::ClientContext controller_context;
+
+    EXPECT_CALL(mock_hypervisor, StopVm(&hypervisor_context, _, _))
+            .WillOnce([](grpc::ClientContext*, const android::emulation::v2::StopVmRequest& request,
+                         android::emulation::v2::VmState*) {
+                EXPECT_EQ(request.mode(), android::emulation::v2::StopVmRequest::CRASH);
+                return grpc::Status(grpc::StatusCode::PERMISSION_DENIED, "Denied");
+            });
+    EXPECT_CALL(mock_controller, setVmState(&controller_context, _, _))
+            .WillOnce([](grpc::ClientContext*,
+                         const android::emulation::control::VmRunState& request,
+                         google::protobuf::Empty*) {
+                EXPECT_EQ(request.state(), android::emulation::control::VmRunState::INTERNAL_ERROR);
+                return grpc::Status::OK;
+            });
+
+    ConsoleContext::SendCrashRequest(&mock_hypervisor, &hypervisor_context, &mock_controller,
+                                     &controller_context);
+}
+
 TEST_F(LegacyConsoleBridgeTest, DebugReturnsWarningForTags) {
     auto ctx = CreateContext();
     ctx->authenticated = true;
@@ -666,7 +712,7 @@ TEST_F(LegacyConsoleBridgeTest, WelcomeMessageDoesNotRequireAuthWhenDisabled) {
     auto ctx = bridge_->CreateContext();
     auto welcome = bridge_->WelcomeMessage(*ctx);
 
-    EXPECT_EQ(welcome, "Android Console: type 'help' for a list of commands\r\n");
+    EXPECT_EQ(welcome, "Android Console: type 'help' for a list of commands\r\nOK");
 }
 
 TEST_F(LegacyConsoleBridgeTest, RotateAdvancesClockwise) {
@@ -2105,6 +2151,84 @@ TEST_F(LegacyConsoleBridgeTest, ReportsTelnetCommandMetrics) {
     EXPECT_EQ(reported["event types"], 1);
     EXPECT_FALSE(reported.contains("avd"));
     EXPECT_FALSE(reported.contains("unknown_cmd"));
+}
+
+TEST_F(LegacyConsoleBridgeTest, CreateContextSharesSingleGrpcClientAcrossSessions) {
+    int factory_calls = 0;
+    auto expected_client_status = android::emulation::control::EmulatorGrpcClientBuilder()
+                                          .WithTargetOrDiscovery("localhost:8554", "", {})
+                                          .BuildBlocking();
+    ASSERT_TRUE(expected_client_status.ok()) << expected_client_status.status();
+    std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient> expected_client =
+            *std::move(expected_client_status);
+
+    LegacyConsoleBridge bridge(
+            5554, token_path_, metrics_reporter_,
+            [&]() -> absl::StatusOr<std::shared_ptr<
+                          android::emulation::control::BlockingEmulatorGrpcClient>> {
+                ++factory_calls;
+                return expected_client;
+            });
+
+    auto session1 = bridge.CreateContext();
+    auto session2 = bridge.CreateContext();
+    // Creating session contexts does not eagerly initialize the gRPC client.
+    EXPECT_EQ(factory_calls, 0);
+
+    auto* ctx1 = static_cast<ConsoleContext*>(session1.get());
+    auto* ctx2 = static_cast<ConsoleContext*>(session2.get());
+
+    auto client1 = ctx1->Client();
+    ASSERT_TRUE(client1.ok()) << client1.status();
+    EXPECT_EQ(factory_calls, 1);
+    EXPECT_EQ(*client1, expected_client);
+
+    // Tearing down the first session keeps the shared client alive for subsequent sessions.
+    session1.reset();
+
+    auto client2 = ctx2->Client();
+    ASSERT_TRUE(client2.ok()) << client2.status();
+    EXPECT_EQ(factory_calls, 1);
+    EXPECT_EQ(*client2, expected_client);
+}
+
+TEST_F(LegacyConsoleBridgeTest, CreateContextRetriesGrpcClientAfterInitialFailure) {
+    int factory_calls = 0;
+    auto expected_client_status = android::emulation::control::EmulatorGrpcClientBuilder()
+                                          .WithTargetOrDiscovery("localhost:8554", "", {})
+                                          .BuildBlocking();
+    ASSERT_TRUE(expected_client_status.ok()) << expected_client_status.status();
+    std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient> expected_client =
+            *std::move(expected_client_status);
+
+    LegacyConsoleBridge bridge(
+            5554, token_path_, metrics_reporter_,
+            [&]() -> absl::StatusOr<std::shared_ptr<
+                          android::emulation::control::BlockingEmulatorGrpcClient>> {
+                ++factory_calls;
+                if (factory_calls == 1) {
+                    return absl::UnavailableError("gRPC server not ready yet");
+                }
+                return expected_client;
+            });
+
+    auto session1 = bridge.CreateContext();
+    auto* ctx1 = static_cast<ConsoleContext*>(session1.get());
+
+    auto first_attempt = ctx1->Client();
+    EXPECT_FALSE(first_attempt.ok());
+    EXPECT_EQ(first_attempt.status().code(), absl::StatusCode::kUnavailable);
+    EXPECT_EQ(factory_calls, 1);
+
+    auto second_attempt = ctx1->Client();
+    ASSERT_TRUE(second_attempt.ok()) << second_attempt.status();
+    EXPECT_EQ(factory_calls, 2);
+    EXPECT_EQ(*second_attempt, expected_client);
+
+    auto third_attempt = ctx1->Client();
+    ASSERT_TRUE(third_attempt.ok()) << third_attempt.status();
+    EXPECT_EQ(factory_calls, 2);
+    EXPECT_EQ(*third_attempt, expected_client);
 }
 
 }  // namespace

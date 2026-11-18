@@ -6,8 +6,8 @@ cc_binary_with_manifest(
     srcs = ["mksdcard.cc"],
     visibility = ["//visibility:public"],
     deps = [
-        "//emulator/libs/file",
         "//emulator/libs/fsimage:exfat",
+        "//emulator/libs/storage",
         "@abseil-cpp//absl/flags:flag",
         "@abseil-cpp//absl/flags:parse",
         "@abseil-cpp//absl/flags:usage",

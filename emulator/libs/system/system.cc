@@ -38,7 +38,7 @@
 #include "absl/strings/strip.h"
 
 #include "android/process/command.h"
-#include "goldfish/file/storage_capacity.h"
+#include "goldfish/storage/storage_capacity.h"
 
 #ifdef _WIN32
 

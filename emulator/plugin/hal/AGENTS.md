@@ -12,8 +12,8 @@ The guest's pipe name selects the registry call: `pipe:qemud:<name>[:args]` → 
 
 | HAL style | Exemplar (header / implementation) | What to copy |
 | :--- | :--- | :--- |
-| Binary, 4-byte length prefix | [vehicle_device.h](vehicle/include/goldfish/devices/vehicle/vehicle_device.h) / [vehicle_device.cc](vehicle/vehicle_device.cc); [clipboard_device.h](clipboard/include/goldfish/devices/clipboard/clipboard_device.h) / [clipboard_device.cc](clipboard/clipboard_device.cc) | `RegisterHalDevice`. The byte order follows the guest driver: network order in vehicle (`ntohl` / `htonl`), little-endian in clipboard (`absl::little_endian`). Vehicle sends header and payload in one `Send()`; don't copy clipboard's two `Send()` calls. |
-| QEMUD text commands | [boot_properties_device.h](bootproperties/include/goldfish/devices/boot/boot_properties_device.h) (`devices/boot/`, not `devices/bootproperties/`) / [boot_properties_device.cc](bootproperties/boot_properties_device.cc); [fingerprint_device.h](fingerprint/include/goldfish/devices/fingerprint/fingerprint_device.h) / [fingerprint_device.cc](fingerprint/fingerprint_device.cc) | `RegisterHalQemuDevice` + `qemud::Parser` / `qemud::EncodeQemudPacket`. |
+| Binary, 4-byte length prefix | [clipboard_device.h](clipboard/include/goldfish/devices/clipboard/clipboard_device.h) / [clipboard_device.cc](clipboard/clipboard_device.cc) | `RegisterHalDevice`. The byte order follows the guest driver (little-endian in clipboard via `absl::little_endian`). Send header and payload in one `Send()` call; don't copy clipboard's two `Send()` calls. |
+| QEMUD text / protobuf commands | [boot_properties_device.h](bootproperties/include/goldfish/devices/boot/boot_properties_device.h) (`devices/boot/`, not `devices/bootproperties/`) / [boot_properties_device.cc](bootproperties/boot_properties_device.cc); [fingerprint_device.h](fingerprint/include/goldfish/devices/fingerprint/fingerprint_device.h) / [fingerprint_device.cc](fingerprint/fingerprint_device.cc); [vehicle_device.h](vehicle/include/goldfish/devices/vehicle/vehicle_device.h) / [vehicle_device.cc](vehicle/vehicle_device.cc) | `RegisterHalQemuDevice` + `qemud::Parser` / `qemud::EncodeQemudPacket`. |
 | QEMU reset / shutdown hooks | [guest_status_device.h](guest-status/include/goldfish/devices/guest_status/guest_status_device.h) (`devices/guest_status/`, not `devices/guest-status/`) / [guest_status_device.cc](guest-status/guest_status_device.cc) | `EmulatorResetCallbacks`; posts `do_unregister` and shutdown requests to the QEMU loop. Uses `RegisterHalDevice` with little-endian framing. |
 | Periodic timer | [gps_device.h](gps/include/goldfish/devices/gps/gps_device.h) / [gps_device.cc](gps/gps_device.cc); [sensor_device.h](sensors/include/goldfish/devices/sensor/sensor_device.h) (`devices/sensor/`, not `devices/sensors/`) / [sensor_device.cc](sensors/sensor_device.cc) | GPS: `ScheduleRepeating` + `weak_from_this()`, registered with `qemu_loop` as both loops, so all its callbacks run on `qemu_loop`. Sensors: `CreateTimer` + `Timer::Schedule` on `client_loop`, kept alive by `self_ = shared_from_this()` until `OnClose()` posts `self_.reset()`. |
 | Host socket proxy | [unix_pipe.h](unix_pipe/include/goldfish/devices/unix_pipe/unix_pipe.h) / [unix_pipe.cc](unix_pipe/unix_pipe.cc) | `RegisterHalDevice` + `LibuvAsyncSocketFactory`; the pipe `args` is the host socket path. |
@@ -63,7 +63,7 @@ You should not need to open these headers unless you are debugging an existing H
 ### A. Binary HAL with a 4-byte length prefix (`RegisterHalDevice`)
 ```cpp
 // channel_ is MyChannel& (see §5.1); receive_data_ is std::vector<char>.
-// Use the guest driver's byte order (vehicle uses ntohl/htonl).
+// Use the guest driver's byte order (e.g. little-endian in clipboard).
 void OnReceive(std::string_view data) override {
     receive_data_.insert(receive_data_.end(), data.begin(), data.end());
     while (receive_data_.size() >= sizeof(uint32_t)) {

@@ -25,6 +25,9 @@
 #include "absl/status/status_matchers.h"
 
 #include "emulator/plugin/grpc/input/input_dispatcher_interface.h"
+#include "goldfish/avd/avd_properties.h"
+#include "goldfish/avd/avd_universe.h"
+#include "goldfish/avd/multidisplay_config.h"
 #include "input_service.pb.h"
 
 namespace goldfish::avd {
@@ -116,6 +119,114 @@ TEST(FakeAvdUniverseLifetimeTest, DispatcherHeldPastTheUniverseIsShutDown) {
     dispatcher->CloseSession(session);
 
     EXPECT_THAT(result, testing::Optional(StatusIs(absl::StatusCode::kUnavailable)));
+}
+
+TEST(MultiDisplayConfigTest, GuestStartCommandRunsOnStandardApi30To36Avds) {
+    AvdProperties props;
+    props.avd_type = ::android::goldfish::DeviceType::kPhone;
+    props.avd_api = 36;
+    EXPECT_THAT(GuestMultiDisplayStartCommand(props),
+                testing::Optional(std::string(
+                        "am broadcast --user 0 -a com.android.emulator.multidisplay.START "
+                        "-n com.android.emulator.multidisplay/.MultiDisplayServiceReceiver")));
+
+    props.avd_api = 30;
+    EXPECT_TRUE(GuestMultiDisplayStartCommand(props).has_value());
+
+    props.avd_api = 29;
+    EXPECT_EQ(GuestMultiDisplayStartCommand(props), std::nullopt);
+
+    props.avd_api = 37;
+    EXPECT_EQ(GuestMultiDisplayStartCommand(props), std::nullopt);
+}
+
+TEST(MultiDisplayConfigTest, GuestStartCommandRespectsDeviceTypeAndAutoApiLevel) {
+    AvdProperties props;
+    props.avd_api = 36;
+
+    props.avd_type = ::android::goldfish::DeviceType::kTv;
+    EXPECT_EQ(GuestMultiDisplayStartCommand(props), std::nullopt);
+
+    props.avd_type = ::android::goldfish::DeviceType::kWear;
+    EXPECT_EQ(GuestMultiDisplayStartCommand(props), std::nullopt);
+
+    props.avd_type = ::android::goldfish::DeviceType::kAndroidAuto;
+    props.avd_api = 33;
+    EXPECT_THAT(GuestMultiDisplayStartCommand(props),
+                testing::Optional(std::string(
+                        "am broadcast -a com.android.emulator.multidisplay.START "
+                        "-n com.android.emulator.multidisplay/.MultiDisplayServiceReceiver")));
+
+    props.avd_api = 34;
+    EXPECT_THAT(GuestMultiDisplayStartCommand(props),
+                testing::Optional(std::string(
+                        "am broadcast --user 0 -a com.android.emulator.multidisplay.START "
+                        "-n com.android.emulator.multidisplay/.MultiDisplayServiceReceiver")));
+}
+
+TEST(MultiDisplayConfigTest, ConfiguredSecondaryDisplaysCollectsValidHwDisplayEntries) {
+    AvdProperties props;
+    props.avd_type = ::android::goldfish::DeviceType::kPhone;
+    props.hw_config.hw_lcd_density = 420;
+    props.hw_config.hw_display1_width = 720;
+    props.hw_config.hw_display1_height = 1280;
+    props.hw_config.hw_display1_density = 320;
+    props.hw_config.hw_display1_flag = 0;
+    props.hw_config.hw_display3_width = 800;
+    props.hw_config.hw_display3_height = 600;
+    props.hw_config.hw_display3_density = 0;  // Falls back to hw_lcd_density.
+    props.hw_config.hw_display3_flag = 16;
+
+    EXPECT_THAT(ConfiguredSecondaryDisplays(props),
+                testing::ElementsAre(
+                        ConfiguredSecondaryDisplay{
+                            .id = 1, .width = 720, .height = 1280, .dpi = 320, .flags = 0},
+                        ConfiguredSecondaryDisplay{
+                            .id = 3, .width = 800, .height = 600, .dpi = 420, .flags = 16}));
+
+    // Hinge foldables, TV, and Wear ignore hw_display1..3 secondary virtual displays.
+    props.hw_config.hw_sensor_hinge = true;
+    EXPECT_TRUE(ConfiguredSecondaryDisplays(props).empty());
+
+    props.hw_config.hw_sensor_hinge = false;
+    props.avd_type = ::android::goldfish::DeviceType::kTv;
+    EXPECT_TRUE(ConfiguredSecondaryDisplays(props).empty());
+
+    props.avd_type = ::android::goldfish::DeviceType::kPhone;
+    props.avd_api = 29;
+    EXPECT_TRUE(ConfiguredSecondaryDisplays(props).empty());
+}
+
+TEST(BuildBootPropertiesMapTest, LegacyApi26IncludesHeapSizeAndGles31) {
+    AvdProperties props;
+    props.serial_number = 5554;
+    props.avd_api = 26;
+    props.timezone = "America/Los_Angeles";
+    props.hw_config.hw_lcd_density = 420;
+    props.hw_config.vm_heapSize = 256;
+
+    const auto map = BuildBootPropertiesMap(props, "back");
+    EXPECT_THAT(map, testing::UnorderedElementsAre(
+                             testing::Pair("qemu.sf.fake_camera", "back"),
+                             testing::Pair("qemu.sf.lcd_density", "420"),
+                             testing::Pair("net.wifi_mac_prefix", "5554"),
+                             testing::Pair("ro.opengles.version", "196609"),
+                             testing::Pair("dalvik.vm.heapsize", "256m"),
+                             testing::Pair("qemu.timezone", "America/Los_Angeles")));
+}
+
+TEST(BuildBootPropertiesMapTest, Api37UsesGles32AndOmitsUnsetHeapAndTimezone) {
+    AvdProperties props;
+    props.serial_number = 5556;
+    props.avd_api = 37;
+    props.hw_config.hw_lcd_density = 320;
+    props.hw_config.vm_heapSize = 0;
+
+    const auto map = BuildBootPropertiesMap(props, "none");
+    EXPECT_THAT(map, testing::UnorderedElementsAre(testing::Pair("qemu.sf.fake_camera", "none"),
+                                                   testing::Pair("qemu.sf.lcd_density", "320"),
+                                                   testing::Pair("net.wifi_mac_prefix", "5556"),
+                                                   testing::Pair("ro.opengles.version", "196610")));
 }
 
 }  // namespace

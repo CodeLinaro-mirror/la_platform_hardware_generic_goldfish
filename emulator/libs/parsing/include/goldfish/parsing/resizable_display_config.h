@@ -33,4 +33,12 @@ struct ResizableDisplayConfig {
 
 std::optional<std::vector<ResizableDisplayConfig>> ParseResizableDisplayConfig(std::string_view);
 
+// `hw.resizable.configs` id of the DESKTOP mode (DisplayModeValue::DESKTOP).
+inline constexpr uint32_t kResizableDesktopModeId = 3;
+
+// Returns `configs` without the DESKTOP mode entry, for system images that
+// only know the PHONE, FOLDABLE and TABLET modes.
+std::vector<ResizableDisplayConfig> WithoutResizableDesktopMode(
+        std::vector<ResizableDisplayConfig> configs);
+
 }  // namespace goldfish::parsing

@@ -113,6 +113,7 @@ TEST_F(GoldfishGpuTest, StartConfiguresRenderLibAndFeatures) {
     EXPECT_TRUE(last_lib_->features.VulkanAstcEmulation.enabled());
     EXPECT_TRUE(last_lib_->features.VulkanEtc2Emulation.enabled());
     EXPECT_TRUE(last_lib_->features.HostComposition.enabled());
+    EXPECT_TRUE(last_lib_->features.HwcMultiConfigs.enabled());
     EXPECT_FALSE(last_lib_->features.GlAsyncSwap.enabled());
     EXPECT_TRUE(last_lib_->features.Vulkan.enabled());
     // "VulkanSnapshots:enabled" and "GuestVulkanOnly:enabled" from
@@ -1025,6 +1026,140 @@ TEST_F(GoldfishGpuTest, VerifySteadyStateAndSnapshotPhasesInEnforceMode) {
     GetGoldfishGpu().CloseOpenglesPipe(pipe_id);
     GetGoldfishGpu().CloseAsg(blob);
     ASSERT_OK(GetGoldfishGpu().VerifySteadyState());
+}
+
+TEST_F(GoldfishGpuTest, DisplayConfigsCachedBeforeStartAndReappliedOnPostLoad) {
+    EXPECT_EQ(GetGoldfishGpu().GetDisplayActiveConfig(), -1);
+    GetGoldfishGpu().SetDisplayConfigs(0, 1080, 2400, 420, 420);
+    GetGoldfishGpu().SetDisplayConfigs(1, 2208, 1840, 420, 420);
+    GetGoldfishGpu().SetDisplayActiveConfig(1);
+    EXPECT_EQ(GetGoldfishGpu().GetDisplayActiveConfig(), 1);
+
+    int w = 0, h = 0, dpi_x = 0, dpi_y = 0;
+    EXPECT_TRUE(GetGoldfishGpu().GetDisplayConfig(1, &w, &h, &dpi_x, &dpi_y));
+    EXPECT_EQ(w, 2208);
+    EXPECT_EQ(h, 1840);
+    EXPECT_EQ(dpi_x, 420);
+    EXPECT_EQ(dpi_y, 420);
+    EXPECT_FALSE(GetGoldfishGpu().GetDisplayConfig(99, &w, &h, &dpi_x, &dpi_y));
+
+    GoldfishGpuConfig cfg;
+    cfg.width = 1080;
+    cfg.height = 2400;
+    cfg.guest_api_level = 36;
+    cfg.snapshot_directory = snap_dir_.path.string();
+    ASSERT_OK(GetGoldfishGpu().Start(cfg));
+
+    ASSERT_EQ(renderer_->display_configs.size(), 2U);
+    EXPECT_EQ(renderer_->display_configs[0].width, 1080);
+    EXPECT_EQ(renderer_->display_configs[0].height, 2400);
+    EXPECT_EQ(renderer_->display_configs[1].width, 2208);
+    EXPECT_EQ(renderer_->display_configs[1].height, 1840);
+    EXPECT_EQ(renderer_->active_display_config, 1);
+
+    // Updating after Start() forwards immediately to renderer.
+    GetGoldfishGpu().SetDisplayConfigs(2, 1800, 2560, 320, 320);
+    GetGoldfishGpu().SetDisplayActiveConfig(2);
+    EXPECT_EQ(renderer_->display_configs[2].width, 1800);
+    EXPECT_EQ(renderer_->display_configs[2].height, 2560);
+    EXPECT_EQ(renderer_->active_display_config, 2);
+
+    // Snapshot save and load re-applies cached display configs on PostLoad.
+    ASSERT_OK(GetGoldfishGpu().Quiesce("snap_display_cfg"));
+    ASSERT_OK(GetGoldfishGpu().PreSave("snap_display_cfg"));
+    ASSERT_OK_AND_ASSIGN(const std::vector<uint8_t> meta, GetGoldfishGpu().Save("snap_display_cfg"));
+    ASSERT_OK(GetGoldfishGpu().PostSave("snap_display_cfg"));
+
+    renderer_->display_configs.clear();
+    renderer_->active_display_config = -1;
+
+    ASSERT_OK(GetGoldfishGpu().PreLoad("snap_display_cfg"));
+    ASSERT_OK(GetGoldfishGpu().Load("snap_display_cfg", meta.data(), meta.size()));
+    ASSERT_OK(GetGoldfishGpu().PostLoad("snap_display_cfg"));
+
+    ASSERT_EQ(renderer_->display_configs.size(), 3U);
+    EXPECT_EQ(renderer_->display_configs[2].width, 1800);
+    EXPECT_EQ(renderer_->active_display_config, 2);
+    EXPECT_EQ(GetGoldfishGpu().GetDisplayActiveConfig(), 2);
+
+    // Stop() forgets the configs: the next AVD starts from scratch.
+    GetGoldfishGpu().Stop();
+    EXPECT_EQ(GetGoldfishGpu().GetDisplayActiveConfig(), -1);
+    EXPECT_FALSE(GetGoldfishGpu().GetDisplayConfig(0, &w, &h, &dpi_x, &dpi_y));
+}
+
+TEST_F(GoldfishGpuTest, ReadColorBufferValidatesStateAndReadsLivePixels) {
+    std::vector<uint8_t> out(2ULL * 2ULL * 4ULL, 0);
+
+    // Before Start(): FAILED_PRECONDITION (e.g. API 37+ virtio-gpu guests).
+    EXPECT_THAT(GetGoldfishGpu().ReadColorBuffer(42, 2, 2, out.data(), out.size()),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+
+    GoldfishGpuConfig cfg;
+    cfg.width = 4;
+    cfg.height = 4;
+    cfg.guest_api_level = 36;
+    cfg.snapshot_directory = snap_dir_.path.string();
+    ASSERT_OK(GetGoldfishGpu().Start(cfg));
+
+    // Invalid arguments are rejected without invoking the renderer.
+    EXPECT_THAT(GetGoldfishGpu().ReadColorBuffer(0, 2, 2, out.data(), out.size()),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(GetGoldfishGpu().ReadColorBuffer(42, 0, 2, out.data(), out.size()),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(GetGoldfishGpu().ReadColorBuffer(42, 2, 0, out.data(), out.size()),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(GetGoldfishGpu().ReadColorBuffer(42, 2, 2, nullptr, out.size()),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(GetGoldfishGpu().ReadColorBuffer(42, 2, 2, out.data(), out.size() - 1),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+
+    // Live readback on an active ColorBuffer, including subsequent frame updates
+    // on the exact same handle (API <= 36 VirtualDisplay behavior).
+    const std::vector<uint8_t> frame1 = {
+        10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 11, 22, 33, 255,
+    };
+    renderer_->SetColorBufferForTest(42, frame1);
+    ASSERT_OK(GetGoldfishGpu().ReadColorBuffer(42, 2, 2, out.data(), out.size()));
+    EXPECT_EQ(out, frame1);
+    {
+        absl::MutexLock lock(&renderer_->color_buffer_mu);
+        EXPECT_EQ(renderer_->last_read_cb_handle, 42U);
+        EXPECT_EQ(renderer_->last_read_cb_x, 0);
+        EXPECT_EQ(renderer_->last_read_cb_y, 0);
+        EXPECT_EQ(renderer_->last_read_cb_width, 2);
+        EXPECT_EQ(renderer_->last_read_cb_height, 2);
+        EXPECT_EQ(renderer_->last_read_cb_format, 0x1908U);  // GL_RGBA
+        EXPECT_EQ(renderer_->last_read_cb_type, 0x1401U);    // GL_UNSIGNED_BYTE
+        EXPECT_EQ(renderer_->read_color_buffer_calls, 1);
+    }
+
+    const std::vector<uint8_t> frame2(2ULL * 2ULL * 4ULL, 0x7E);
+    renderer_->SetColorBufferForTest(42, frame2);
+    ASSERT_OK(GetGoldfishGpu().ReadColorBuffer(42, 2, 2, out.data(), out.size()));
+    EXPECT_EQ(out, frame2);
+
+    // While quiesced or restoring a snapshot, ReadColorBuffer returns UNAVAILABLE
+    // without touching the renderer, then resumes after PostSave / PostLoad.
+    ASSERT_OK(GetGoldfishGpu().Quiesce("snap_cb"));
+    EXPECT_THAT(GetGoldfishGpu().ReadColorBuffer(42, 2, 2, out.data(), out.size()),
+                StatusIs(absl::StatusCode::kUnavailable));
+    ASSERT_OK(GetGoldfishGpu().PreSave("snap_cb"));
+    ASSERT_OK_AND_ASSIGN(const std::vector<uint8_t> meta, GetGoldfishGpu().Save("snap_cb"));
+    ASSERT_OK(GetGoldfishGpu().PostSave("snap_cb"));
+    ASSERT_OK(GetGoldfishGpu().ReadColorBuffer(42, 2, 2, out.data(), out.size()));
+
+    ASSERT_OK(GetGoldfishGpu().PreLoad("snap_cb"));
+    EXPECT_THAT(GetGoldfishGpu().ReadColorBuffer(42, 2, 2, out.data(), out.size()),
+                StatusIs(absl::StatusCode::kUnavailable));
+    ASSERT_OK(GetGoldfishGpu().Load("snap_cb", meta.data(), meta.size()));
+    ASSERT_OK(GetGoldfishGpu().PostLoad("snap_cb"));
+    ASSERT_OK(GetGoldfishGpu().ReadColorBuffer(42, 2, 2, out.data(), out.size()));
+
+    // Missing virtio-gpu ops returns FAILED_PRECONDITION.
+    renderer_->virtio_gpu_ops_enabled = false;
+    EXPECT_THAT(GetGoldfishGpu().ReadColorBuffer(42, 2, 2, out.data(), out.size()),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
 }
 
 }  // namespace

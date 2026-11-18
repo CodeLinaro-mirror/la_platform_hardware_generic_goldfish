@@ -21,6 +21,7 @@
 #include "android/emulation/control/keyboard/qemu_keyboard_sink.h"
 #include "emulator/plugin/grpc/input/input_dispatcher.h"
 #include "emulator/plugin/grpc/input/multi_display_touch_devices.h"
+#include "goldfish/adb/adb_shell_runner.h"
 #include "goldfish/async/event_loop.h"
 #include "goldfish/avd/avd_universe.h"
 #include "goldfish/devices/battery/battery.h"
@@ -35,6 +36,7 @@
 #include "goldfish/devices/sensor/sensor_device.h"
 #include "goldfish/devices/unix_pipe/unix_pipe.h"
 #include "goldfish/display/abstract_multi_display.h"
+#include "goldfish/legacy/adb_qemud_service.h"
 #include "goldfish/metrics/metrics_reporter.h"
 #include "goldfish/metrics/perf_stat_reporter.h"
 #include "goldfish/metrics/snapshot_metrics.h"
@@ -65,6 +67,7 @@ struct AvdExtendedUniverse : public AvdUniverse {
     android::goldfish::VmOperations& GetVmOperations() override;
     display::IMultiDisplay& GetMultiDisplay() const override;
     std::shared_ptr<::goldfish::grpc::v2::IInputDispatcher> GetInputDispatcher() override;
+    adb::AdbShellRunner* GetAdbShell() override { return adb_shell_.get(); }
 
     /**
      * @brief Gives the input dispatcher the guest keyboard.
@@ -73,6 +76,14 @@ struct AvdExtendedUniverse : public AvdUniverse {
      * creates the display devices, and their consoles, after this universe.
      */
     void InstallKeyboard();
+
+    /**
+     * @brief Creates any secondary displays (1..3) configured via
+     *        `hw.display1..3.*` in `config.ini` or `-multidisplay`.
+     *
+     * Call once QEMU has created all `virtio-input-android` devices.
+     */
+    void CreateConfiguredSecondaryDisplays();
 
     void OnPreSave() override;
     absl::Status OnSave(archive::IWriter&) const override;
@@ -114,10 +125,19 @@ struct AvdExtendedUniverse : public AvdUniverse {
 
     void SyncGuestTimeToHost();
 
+    // API <= 36 system images only start the guest's MultiDisplayService (which
+    // applies display mode switches and virtual displays) on the
+    // com.android.emulator.multidisplay.START broadcast; API 37+ also starts it
+    // on BOOT_COMPLETED. Sends that broadcast over ADB when the guest reports
+    // boot complete (also re-fired after a snapshot load).
+    void StartGuestMultiDisplayService();
+
     template <typename State>
     static void OnVmStateChanged(void* opaque, bool running, State state);
 
     metrics::QuickbootMetricsState quickboot_metrics_;
+    avd_universe::grpc::GrpcNotificationEventSource::ScopedCallbackHandle
+            boot_completed_subscription_;
 
     // Declared after the QEMU loop and the multi-display they use, and in
     // this order, so the dispatcher is released first. The universe is
@@ -128,8 +148,12 @@ struct AvdExtendedUniverse : public AvdUniverse {
     std::unique_ptr<::android::emulation::control::keyboard::QemuKeyboardSink> keyboard_sink_;
     std::shared_ptr<::goldfish::grpc::v2::InputDispatcher> input_dispatcher_;
     DisplayEventSubscription input_display_subscription_;
+    std::shared_ptr<legacy::AdbQemudService> adb_qemud_service_;
     VMChangeStateEntry* vm_state_entry_ = nullptr;
     bool snapshot_loaded_ = false;
+    // Created with the universe (before any boot-complete or snapshot-load
+    // event can use it) and destroyed last, after everything that queues work.
+    const std::unique_ptr<adb::AdbShellRunner> adb_shell_;
 };
 
 }  // namespace goldfish::avd

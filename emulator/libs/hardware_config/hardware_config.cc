@@ -17,7 +17,7 @@
 #include <filesystem>
 
 #include "android/goldfish/ini_file.h"
-#include "goldfish/file/storage_capacity.h"
+#include "goldfish/storage/storage_capacity.h"
 
 namespace android::goldfish {
 

@@ -106,4 +106,18 @@ TEST(ParseResizableDisplayConfig, negative) {
     EXPECT_THAT(ParseResizableDisplayConfig("foo-42-640-480-bad"sv), Eq(std::nullopt));
 }
 
+TEST(WithoutResizableDesktopMode, drops_only_the_desktop_entry) {
+    const ResizableDisplayConfig phone{"phone", 0, 1080, 2400, 420};
+    const ResizableDisplayConfig foldable{"foldable", 1, 2208, 1840, 420};
+    const ResizableDisplayConfig tablet{"tablet", 2, 1920, 1200, 240};
+    const ResizableDisplayConfig desktop{"desktop", kResizableDesktopModeId, 1920, 1080, 160};
+
+    EXPECT_THAT(WithoutResizableDesktopMode({phone, foldable, tablet, desktop}),
+                ElementsAre(phone, foldable, tablet));
+    EXPECT_THAT(WithoutResizableDesktopMode({desktop, phone}), ElementsAre(phone));
+    EXPECT_THAT(WithoutResizableDesktopMode({phone, foldable, tablet}),
+                ElementsAre(phone, foldable, tablet));
+    EXPECT_THAT(WithoutResizableDesktopMode({}), ElementsAre());
+}
+
 }  // namespace goldfish::parsing

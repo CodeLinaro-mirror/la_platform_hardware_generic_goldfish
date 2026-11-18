@@ -16,6 +16,9 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "absl/time/civil_time.h"
+#include "absl/time/time.h"
+
 #include "goldfish/parsing/hexbin.h"
 
 namespace goldfish::gsm {
@@ -191,6 +194,102 @@ TEST(CalculateGsm7NumPdus, basic) {
 
     // '~' occupies two septets: 'ab', '~c', 'd'
     EXPECT_EQ(CalculateGsm7NumPdus("ab~cd"sv, 3), 3);
+}
+
+TEST(SmsDeliverPdusFromUtf8, SingleGsm7Pdu) {
+    const absl::Time ts =
+            absl::FromCivil(absl::CivilSecond(2026, 11, 10, 12, 34, 56), absl::UTCTimeZone());
+    const absl::StatusOr<std::vector<SmsPdu>> pdus =
+            SmsDeliverPdusFromUtf8("(123) 555-0987"sv, "This is a short text message"sv, ts);
+
+    ASSERT_TRUE(pdus.ok()) << pdus.status();
+    ASSERT_EQ(pdus->size(), 1U);
+    // 00 (default SCA) + 24 (SMS-DELIVER, MMS=1, SRI=1) + 0a812153559078 (OA) + 00 (PID) + 00 (DCS)
+    // + 62110121436500 (SCTS 2026-11-10 12:34:56 UTC) + 1c + GSM7 septets.
+    EXPECT_EQ(parsing::BinToHex((*pdus)[0].data),
+              "00240a8121535590780000621101214365001c54747a0e4acf4161d01cfd96d341f4329e0e6a97e7f3f0"
+              "b90c"sv);
+}
+
+TEST(SmsDeliverPdusFromUtf8, AlphanumericSenderAndUnicodeSurrogatePairs) {
+    const absl::Time ts =
+            absl::FromCivil(absl::CivilSecond(2026, 11, 10, 12, 34, 56), absl::UTCTimeZone());
+    const absl::StatusOr<std::vector<SmsPdu>> pdus =
+            SmsDeliverPdusFromUtf8("Google_1!"sv, "测试_🚀_é"sv, ts);
+
+    ASSERT_TRUE(pdus.ok()) << pdus.status();
+    ASSERT_EQ(pdus->size(), 1U);
+    const std::string hex = parsing::BinToHex((*pdus)[0].data);
+    // DCS = 08 (UTF-16BE), SCTS = 62110121436500, UDL = 0e (7 UTF-16 units = 14 bytes):
+    // 测 (6d4b), 试 (8bd5), _ (005f), 🚀 (d83d de80), _ (005f), é (00e9)
+    EXPECT_THAT(hex, ::testing::StartsWith("002410d1"));
+    EXPECT_THAT(hex, ::testing::EndsWith("0008621101214365000e6d4b8bd5005fd83dde80005f00e9"));
+}
+
+TEST(SmsDeliverPdusFromUtf8, MultipartUtf16NeverSplitsSurrogatePair) {
+    const absl::Time ts =
+            absl::FromCivil(absl::CivilSecond(2026, 11, 10, 12, 34, 56), absl::UTCTimeZone());
+    // 66 BMP codepoints + 1 astral emoji (2 UTF-16 units) + 4 BMP = 72 UTF-16 units (multipart,
+    // max 67 UTF-16 units per PDU). Put 🚀 at index 66 (units 67 & 68 -> straddles 67-unit limit!).
+    std::string msg(66, 'a');
+    msg += "🚀";
+    msg += "测试ab";
+
+    const absl::StatusOr<std::vector<SmsPdu>> pdus =
+            SmsDeliverPdusFromUtf8("+16505551212"sv, msg, ts);
+
+    ASSERT_TRUE(pdus.ok()) << pdus.status();
+    ASSERT_EQ(pdus->size(), 2U);
+    // First PDU has UDHI (0x64) and 66 'a' chars (132 bytes + 6 UDH bytes = 138 = 0x8a);
+    // 🚀 (d83dde80) must be intact at the start of the second PDU's payload!
+    EXPECT_THAT(parsing::BinToHex((*pdus)[0].data),
+                ::testing::StartsWith("00640b916105551512f20008"));
+    EXPECT_THAT(parsing::BinToHex((*pdus)[0].data), ::testing::Not(::testing::EndsWith("d83d")));
+    EXPECT_THAT(parsing::BinToHex((*pdus)[1].data),
+                ::testing::HasSubstr("050003000202d83dde806d4b8bd500610062"));
+}
+
+TEST(SmsPdusFromUtf8, SupportsUnicodeSurrogatePairs) {
+    const absl::StatusOr<std::vector<SmsPdu>> pdus =
+            SmsPdusFromUtf8("+16505551212"sv, "测试_🚀_é"sv);
+
+    ASSERT_TRUE(pdus.ok()) << pdus.status();
+    ASSERT_EQ(pdus->size(), 1U);
+    EXPECT_THAT(parsing::BinToHex((*pdus)[0].data),
+                ::testing::EndsWith("00080e6d4b8bd5005fd83dde80005f00e9"));
+}
+
+TEST(SmsPdusFromUtf8, MultipartUtf16NeverSplitsSurrogatePair) {
+    // 66 BMP codepoints (indices 0..65) + 1 astral emoji (2 UTF-16 units at indices 66..67,
+    // straddling the 67-unit multipart limit) + 4 BMP codepoints = 72 UTF-16 units total.
+    std::string msg(66, 'a');
+    msg += "🚀";
+    msg += "测试ab";
+
+    const absl::StatusOr<std::vector<SmsPdu>> pdus = SmsPdusFromUtf8("+16505551212"sv, msg);
+
+    ASSERT_TRUE(pdus.ok()) << pdus.status();
+    ASSERT_EQ(pdus->size(), 2U);
+    // First PDU has SMS-SUBMIT + UDHI (0x41), UDL = 6 UDH + 132 payload bytes = 138 (0x8a), and
+    // must not end with the high surrogate 0xd83d.
+    EXPECT_THAT(parsing::BinToHex((*pdus)[0].data),
+                ::testing::StartsWith("0041000b916105551512f200088a050003000201"));
+    EXPECT_THAT(parsing::BinToHex((*pdus)[0].data), ::testing::Not(::testing::EndsWith("d83d")));
+    // Second PDU starts its payload immediately after UDH with the intact 🚀 (d83dde80).
+    EXPECT_THAT(parsing::BinToHex((*pdus)[1].data),
+                ::testing::EndsWith("000812050003000202d83dde806d4b8bd500610062"));
+}
+
+TEST(SmsPdusFromUtf8, RejectsMalformedUtf8WithInvalidArgument) {
+    const absl::StatusOr<std::vector<SmsPdu>> truncated =
+            SmsPdusFromUtf8("+16505551212"sv, "\xF0\x9F"sv);
+    ASSERT_FALSE(truncated.ok());
+    EXPECT_EQ(truncated.status().code(), absl::StatusCode::kInvalidArgument);
+
+    const absl::StatusOr<std::vector<SmsPdu>> overlong =
+            SmsPdusFromUtf8("+16505551212"sv, "\xC0\xAF"sv);
+    ASSERT_FALSE(overlong.ok());
+    EXPECT_EQ(overlong.status().code(), absl::StatusCode::kInvalidArgument);
 }
 
 }  // namespace goldfish::gsm

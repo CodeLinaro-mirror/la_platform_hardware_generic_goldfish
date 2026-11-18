@@ -30,7 +30,6 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
-#include "absl/strings/str_split.h"
 #include "grpc_device.h"
 
 #include "adb_device.h"
@@ -58,6 +57,56 @@
 #include "wifi_device.h"
 
 namespace android::goldfish {
+namespace {
+
+// QEMU's virtio-serial-pci defaults to max_ports=31, allocating (31 + 1) * 2 =
+// 64 virtqueues in both host QEMU and the guest virtio_console driver.
+// LaunchQemu attaches at most 6 ports (logcat_null, logcat, uwb, bluetooth,
+// nfc, modem), so capping max_ports at 8 reduces virtqueue allocation to 18.
+constexpr int kVirtioSerialMaxPorts = 8;
+
+bool SupportsVirtconsoleLogcat(std::string_view build_type) {
+    return build_type == "userdebug" || build_type == "eng";
+}
+
+// Disables virtio ioeventfd on accelerators that lack kernel-level ioeventfd
+// support (e.g., Windows WHPX/AEHD, macOS HVF, TCG). Without kernel ioeventfd,
+// every guest virtqueue kick already causes a VM-exit and acquires the BQL in
+// memory_region_dispatch_write(), so ioeventfd=on only adds a redundant
+// userspace EventNotifier bounce through g_poll() and extra GPollFD handles
+// (which on Windows can exceed MAXIMUM_WAIT_OBJECTS - 1 = 63 in g_poll()).
+class VirtioIoeventfdConfig : public Device {
+  public:
+    explicit VirtioIoeventfdConfig(const CpuDevice& cpu_device)
+            : Device("virtio_ioeventfd_config"), cpu_device_(cpu_device) {}
+
+    absl::Status initialize(const EmulatorConfig& /*emulator*/) override {
+        return absl::OkStatus();
+    }
+
+    std::vector<std::string> getQemuParameters(const EmulatorConfig& emulator) const override {
+        if (cpu_device_.accelerator() == "kvm") {
+            return {};
+        }
+        std::vector<std::string> params = {
+            "-global", "virtio-serial-pci.ioeventfd=off", "-global", "virtio-blk-pci.ioeventfd=off",
+            "-global", "virtio-net-pci.ioeventfd=off",
+        };
+        if (emulator.avd().Arch() == Avd::CpuArchitecture::kArm) {
+            // ARM attaches virtio-blk-device and virtio-net-device via virtio-mmio
+            // (sysbus, hotpluggable=false). Only pass this global on ARM so x86
+            // avoids QEMU's unused non-hotpluggable global property warning.
+            params.emplace_back("-global");
+            params.emplace_back("virtio-mmio.ioeventfd=off");
+        }
+        return params;
+    }
+
+  private:
+    const CpuDevice& cpu_device_;
+};
+
+}  // namespace
 
 absl::Status LaunchQemu::addDevices() {
     // Device are initialized in order of appearance
@@ -89,6 +138,7 @@ absl::Status LaunchQemu::addDevices() {
         "-name", absl::StrFormat("%s,debug-threads=on", Device::EscapeQemuOptionValue(a.Name()))});
     addDevice<Machine>();
     const auto& cpu_device = addDevice<CpuDevice>();
+    addDevice<VirtioIoeventfdConfig>(cpu_device);
     addDevice<MemoryDevice>();
     addDevice<HugePageDevice>();
     addDevice<KernelDevice>(cpu_device);
@@ -104,10 +154,12 @@ absl::Status LaunchQemu::addDevices() {
     });
 
     // This is needed for virtconsole (logcat, bt, uwb).
-    // TODO old emulator also created a virtio-serial device, do we need to?
+    // Cap max_ports at kVirtioSerialMaxPorts (8) on virtio-serial-pci: it
+    // defaults to max_ports=31 ((31 + 1) * 2 = 64 virtqueues), whereas at most
+    // 6 ports are attached.
     addDevice<ParameterList>(std::initializer_list<std::string>{
         "-device",
-        "virtio-serial-pci",
+        absl::StrCat("virtio-serial-pci,max_ports=", kVirtioSerialMaxPorts),
     });
 
     // virtio logcat consoles, note that order matters here!
@@ -118,17 +170,28 @@ absl::Status LaunchQemu::addDevices() {
         "-chardev",
         "null,id=forhvc0",
     });
-    if (o.logcat_output) {
-        // virtio logcat consoles, note that order matters here!
-        addDevice<ParameterList>(std::initializer_list<std::string>{
-            // Actual logcat location.
-            "-device", "virtconsole,chardev=forhvc1,name=logcat", "-chardev",
-            absl::StrCat("file,id=forhvc1,path=", Device::EscapeQemuOptionValue(o.logcat_output))});
-    } else {
-        addDevice<ParameterList>(std::initializer_list<std::string>{
-            // Actual logcat location.
-            "-device", "virtconsole,chardev=forhvc1,name=logcat", "-chardev", "null,id=forhvc1"});
+    std::string logcat_chardev = "null,id=forhvc1";
+    if (o.logcat_output != nullptr && *o.logcat_output != '\0') {
+        const std::string build_type = a.BuildType();
+        if (SupportsVirtconsoleLogcat(build_type)) {
+            logcat_chardev = absl::StrCat("file,id=forhvc1,path=",
+                                          Device::EscapeQemuOptionValue(o.logcat_output));
+        } else {
+            ABSL_LOG(ERROR)
+                    << "Ignoring '-logcat-output " << o.logcat_output << "': AVD '" << a.Name()
+                    << "' uses a '" << build_type
+                    << "' system image, which disables virtconsole logcat output; "
+                       "'-logcat-output' is only supported on 'userdebug' and 'eng' images "
+                       "(use 'adb logcat' instead, or switch to a 'userdebug' / 'eng' image).";
+        }
     }
+    addDevice<ParameterList>(std::initializer_list<std::string>{
+        // Actual logcat location.
+        "-device",
+        "virtconsole,chardev=forhvc1,name=logcat",
+        "-chardev",
+        std::move(logcat_chardev),
+    });
 
     addDevice<ParameterList>(
             std::initializer_list<std::string>{"-serial", o.show_kernel ? "stdio" : "null"});
@@ -158,7 +221,8 @@ absl::Status LaunchQemu::addDevices() {
         // It should lookup the actual port number and set the property
         // "vendor.qemu.vport.<name>" to "/dev/vport8p<N>"
         // e.g. /dev/vport8p3 for bt (4th port)
-        std::string uwb_device = (a.VendorProperty("ro.vendor.uwb.dev") == "/dev/uwb0")
+        std::string uwb_device = UseUwbVirtserialport(a.VendorProperty("ro.vendor.uwb.dev", ""),
+                                                      a.BuildSdkFull(), a.BuildId())
                                          ? "virtserialport,chardev=uwb,name=uwb"
                                          : "virtconsole,chardev=uwb,name=uwb";
 
@@ -224,11 +288,13 @@ absl::Status LaunchQemu::addDevices() {
         addDevice<GoldfishAddressSpaceDevice>("1e.0");
     }
 
-    // Our virtio-vsock.
-    addDevice<ParameterList>(std::initializer_list<std::string>{
-        "-device",
-        "virtio-goldfish-vsock-pci,guest-cid=3",
-    });
+    if (a.ApiLevel() <= 0 || a.ApiLevel() >= kVirtioVsockMinApiLevel) {
+        // Our virtio-vsock.
+        addDevice<ParameterList>(std::initializer_list<std::string>{
+            "-device",
+            "virtio-goldfish-vsock-pci,guest-cid=3",
+        });
+    }
 
     // Must come after vsock.
     addDevice<AdbDevice>();
@@ -239,7 +305,7 @@ absl::Status LaunchQemu::addDevices() {
         // The webrtc device must be added before grpc, so it is realized *before* grpc
         // and unrealized *before* audio drivers.
         addDevice<ParameterList>(std::initializer_list<std::string>{"-device", "webrtc"});
-        addDevice<GrpcDevice>();
+        addDevice<GrpcDevice>(netsim_cellular);
     }
 
     // This should always be the last device, as it will finalize android emulator initialization.
@@ -257,7 +323,13 @@ absl::Status LaunchQemu::addDevices() {
     }
 
     if (o.qemu) {
-        addDevice<ParameterList>(absl::StrSplit(o.qemu, ' '));
+        std::vector<std::string> qemu_args = CpuDevice::FilterQemuPassthroughArgs(
+                o.qemu,
+                config_.feature_flags().IsEnabled(
+                        android_studio::EmulatorFeatureFlagState::ALLOW_SNAPSHOT_MIGRATION));
+        if (!qemu_args.empty()) {
+            addDevice<ParameterList>(std::move(qemu_args));
+        }
     }
 
     return absl::OkStatus();

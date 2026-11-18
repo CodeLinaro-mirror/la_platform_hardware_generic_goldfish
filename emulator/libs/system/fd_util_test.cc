@@ -15,16 +15,22 @@
 #include "android/base/fd_util.h"
 
 #include <fcntl.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #ifndef _WIN32
+#include <sys/resource.h>
 #include <unistd.h>
 #else
 #include <io.h>
 #include <windows.h>
 #endif
 
+#include "absl/status/status_matchers.h"
+
 namespace android::base {
+
+using ::absl_testing::IsOk;
 
 TEST(FdUtil, set_all_fds_cloexec) {
 #ifndef _WIN32
@@ -69,5 +75,54 @@ TEST(FdUtil, set_all_fds_cloexec) {
     _close(fd);
 #endif
 }
+
+TEST(FdUtil, raise_file_descriptor_limit_noop_when_already_satisfied) {
+    EXPECT_THAT(RaiseFileDescriptorLimit(1), IsOk());
+}
+
+#ifndef _WIN32
+TEST(FdUtil, raise_file_descriptor_limit_raises_lowered_soft_limit) {
+    struct rlimit original{};
+    ASSERT_EQ(0, ::getrlimit(RLIMIT_NOFILE, &original));
+    if (original.rlim_cur == RLIM_INFINITY || original.rlim_cur <= 64) {
+        GTEST_SKIP() << "Soft RLIMIT_NOFILE is not suitable for lowering/raising in test.";
+    }
+
+    struct rlimit lowered = original;
+    lowered.rlim_cur = original.rlim_cur - 1;
+    ASSERT_EQ(0, ::setrlimit(RLIMIT_NOFILE, &lowered));
+
+    EXPECT_THAT(RaiseFileDescriptorLimit(original.rlim_cur), IsOk());
+
+    struct rlimit restored{};
+    ASSERT_EQ(0, ::getrlimit(RLIMIT_NOFILE, &restored));
+    EXPECT_EQ(original.rlim_cur, restored.rlim_cur);
+
+    // Ensure original limits are restored even if expectations above fail.
+    (void)::setrlimit(RLIMIT_NOFILE, &original);
+}
+
+TEST(FdUtil, raise_file_descriptor_limit_clamps_to_hard_limit) {
+    struct rlimit original{};
+    ASSERT_EQ(0, ::getrlimit(RLIMIT_NOFILE, &original));
+    if (original.rlim_max == RLIM_INFINITY || original.rlim_max <= 64) {
+        GTEST_SKIP() << "Hard RLIMIT_NOFILE is not suitable for clamping test.";
+    }
+
+    if (original.rlim_cur >= original.rlim_max) {
+        struct rlimit lowered = original;
+        lowered.rlim_cur = original.rlim_max - 1;
+        ASSERT_EQ(0, ::setrlimit(RLIMIT_NOFILE, &lowered));
+    }
+
+    EXPECT_THAT(RaiseFileDescriptorLimit(static_cast<uint64_t>(original.rlim_max) + 1024), IsOk());
+
+    struct rlimit updated{};
+    ASSERT_EQ(0, ::getrlimit(RLIMIT_NOFILE, &updated));
+    EXPECT_EQ(original.rlim_max, updated.rlim_cur);
+
+    (void)::setrlimit(RLIMIT_NOFILE, &original);
+}
+#endif
 
 }  // namespace android::base

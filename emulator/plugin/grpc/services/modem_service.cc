@@ -13,7 +13,16 @@
 // limitations under the License.
 #include "android/emulation/control/incubating/modem_service.h"
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <utility>
+#include <vector>
+
 #include "absl/strings/str_cat.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/time/time.h"
 
 #include "android/emulation/control/absl_status_translate.h"
 #include "goldfish/parsing/hexbin.h"
@@ -28,6 +37,17 @@ using ClientType = ::goldfish::modem_simulator::IModemSimulatorClient;
 
 namespace {
 
+constexpr size_t kMaxSmsTextBytes = 1024;
+constexpr int kMaxCallCacheRefreshAttempts = 8;
+
+bool CallsEqual(const std::vector<ClientType::Call>& lhs,
+                const std::vector<ClientType::Call>& rhs) {
+    return std::equal(lhs.begin(), lhs.end(), rhs.begin(), rhs.end(),
+                      [](const ClientType::Call& a, const ClientType::Call& b) {
+                          return a.number == b.number && a.direction == b.direction &&
+                                 a.state == b.state;
+                      });
+}
 ClientType::CellStandard ToClient(const CellInfo::CellStandard cell_standard) {
     switch (cell_standard) {
     case CellInfo::CELL_STANDARD_UNKNOWN:
@@ -291,6 +311,8 @@ ClientType::CellInfo ToClient(const CellInfo& proto) {
     if (proto.has_cell_signal_strength()) {
         if (proto.cell_signal_strength().has_level()) {
             client.signalStrength = ToClient(proto.cell_signal_strength().level());
+        } else if (proto.cell_signal_strength().has_rssi()) {
+            client.rssi = proto.cell_signal_strength().rssi();
         }
     }
     client.meterStatus = ToClient(proto.cell_meter_status());
@@ -300,29 +322,33 @@ ClientType::CellInfo ToClient(const CellInfo& proto) {
 
 CellInfo ToProto(const ClientType::CellInfo& client) {
     CellInfo proto;
-    if (!client.identity.operatorLong.empty()) {
+    if (client.identity.operatorLong.has_value()) {
         proto.mutable_cell_identity()->mutable_operatoralphalong()->set_value(
-                client.identity.operatorLong);
+                *client.identity.operatorLong);
     }
-    if (!client.identity.operatorShort.empty()) {
+    if (client.identity.operatorShort.has_value()) {
         proto.mutable_cell_identity()->mutable_operatoralphashort()->set_value(
-                client.identity.operatorShort);
+                *client.identity.operatorShort);
     }
     proto.set_cell_standard(ToProto(client.standard));
     proto.set_cell_status_voice(ToProto(client.voiceStatus));
     proto.set_cell_status_data(ToProto(client.dataStatus));
-    proto.mutable_cell_signal_strength()->set_level(ToProto(client.signalStrength));
+    if (client.signalStrength.has_value()) {
+        proto.mutable_cell_signal_strength()->set_level(ToProto(*client.signalStrength));
+    } else if (client.rssi.has_value()) {
+        proto.mutable_cell_signal_strength()->set_rssi(*client.rssi);
+    }
     proto.set_cell_meter_status(ToProto(client.meterStatus));
     proto.set_sim_status(ToProto(client.simStatus));
     return proto;
 }
 
 ClientType::Call ToClient(const Call& proto) {
-    ClientType::Call client;
-    client.number = proto.number();
-    client.direction = ToClient(proto.direction());
-    client.state = ToClient(proto.state());
-    return client;
+    return ClientType::Call{
+        .number = proto.number(),
+        .direction = ToClient(proto.direction()),
+        .state = ToClient(proto.state()),
+    };
 }
 
 Call ToProto(const ClientType::Call& client) {
@@ -345,11 +371,36 @@ template <typename ClientT, typename ProtoT>
 }  // namespace
 
 ModemServiceImpl::ModemServiceImpl(
-        std::unique_ptr<goldfish::modem_simulator::IModemSimulatorClient> client)
-        : client_(std::move(client)) {}
+        std::unique_ptr<::goldfish::modem_simulator::IModemSimulatorClient> client,
+        ::goldfish::async::EventLoop* event_loop, const absl::Duration poll_interval)
+        : client_(std::move(client)) {
+    if (event_loop != nullptr && poll_interval > absl::ZeroDuration()) {
+        poll_timer_ = event_loop->ScheduleRepeating([this]() { return PollCallsIfSubscribed(); },
+                                                    poll_interval, poll_interval);
+    }
+}
+
+ModemServiceImpl::~ModemServiceImpl() {
+    poll_timer_.reset();
+}
 
 ::grpc::Status ModemServiceImpl::setCellInfo(::grpc::ServerContext* /*context*/,
                                              const CellInfo* request, CellInfo* response) {
+    if (request->has_cell_signal_strength() && request->cell_signal_strength().has_rssi()) {
+        const int32_t rssi = request->cell_signal_strength().rssi();
+        const bool valid_rssi =
+                (rssi >= ClientType::kMinAsuRssi && rssi <= ClientType::kMaxAsuRssi) ||
+                rssi == ClientType::kUnknownAsuRssi;
+        if (!valid_rssi) {
+            return ::grpc::Status(
+                    ::grpc::StatusCode::INVALID_ARGUMENT,
+                    absl::StrCat("Failed to set cellular signal strength in setCellInfo: rssi is ",
+                                 rssi,
+                                 ", outside the 3GPP TS 27.007 valid range of 0..31 or 99 "
+                                 "(unknown). Provide an rssi in 0..31 (or 99), or set 'level' "
+                                 "instead."));
+        }
+    }
     return ToGrpcResponse(client_->SetCellInfo(ToClient(*request)), response);
 }
 
@@ -361,30 +412,88 @@ ModemServiceImpl::ModemServiceImpl(
 
 ::grpc::Status ModemServiceImpl::createCall(::grpc::ServerContext* /*context*/, const Call* request,
                                             Call* response) {
-    return ToGrpcResponse(client_->CreateCall(ToClient(*request)), response);
+    {
+        const absl::MutexLock lock(calls_mutex_);
+        ++calls_epoch_;
+    }
+    const auto created = client_->CreateCall(ToClient(*request));
+    {
+        const absl::MutexLock lock(calls_mutex_);
+        ++calls_epoch_;
+    }
+    if (!created.ok()) {
+        return AbslStatusToGrpcStatus(created.status());
+    }
+    *response = ToProto(*created);
+    RefreshCachedCallsAndNotify(/*notify=*/true);
+    return ::grpc::Status::OK;
 }
 
 ::grpc::Status ModemServiceImpl::updateCall(::grpc::ServerContext* /*context*/, const Call* request,
                                             Call* response) {
-    return ToGrpcResponse(client_->UpdateCall(ToClient(*request)), response);
+    {
+        const absl::MutexLock lock(calls_mutex_);
+        ++calls_epoch_;
+    }
+    const auto updated = client_->UpdateCall(ToClient(*request));
+    {
+        const absl::MutexLock lock(calls_mutex_);
+        ++calls_epoch_;
+    }
+    if (!updated.ok()) {
+        return AbslStatusToGrpcStatus(updated.status());
+    }
+    *response = ToProto(*updated);
+    RefreshCachedCallsAndNotify(/*notify=*/true);
+    return ::grpc::Status::OK;
 }
 
 ::grpc::Status ModemServiceImpl::deleteCall(::grpc::ServerContext* /*context*/, const Call* request,
                                             ::google::protobuf::Empty* /*response*/) {
-    return AbslStatusToGrpcStatus(client_->DeleteCall(ToClient(*request)));
+    {
+        const absl::MutexLock lock(calls_mutex_);
+        ++calls_epoch_;
+    }
+    const absl::Status status = client_->DeleteCall(ToClient(*request));
+    {
+        const absl::MutexLock lock(calls_mutex_);
+        ++calls_epoch_;
+    }
+    if (!status.ok()) {
+        return AbslStatusToGrpcStatus(status);
+    }
+    RefreshCachedCallsAndNotify(/*notify=*/true);
+    return ::grpc::Status::OK;
 }
 
 ::grpc::Status ModemServiceImpl::listCalls(::grpc::ServerContext* /*context*/,
                                            const ::google::protobuf::Empty* /*request*/,
                                            ActiveCalls* response) {
-    auto result = client_->ListCalls();
-    if (result.ok()) {
-        for (const auto& call : *result) {
-            *response->add_calls() = ToProto(call);
-        }
-        return ::grpc::Status::OK;
+    uint64_t epoch_before = 0;
+    {
+        const absl::MutexLock lock(calls_mutex_);
+        epoch_before = calls_epoch_;
     }
-    return AbslStatusToGrpcStatus(result.status());
+    const auto result = client_->ListCalls();
+    if (!result.ok()) {
+        return AbslStatusToGrpcStatus(result.status());
+    }
+    for (const auto& call : *result) {
+        *response->add_calls() = ToProto(call);
+    }
+    bool changed = false;
+    {
+        const absl::MutexLock lock(calls_mutex_);
+        if (calls_epoch_ == epoch_before && !CallsEqual(*result, cached_calls_)) {
+            cached_calls_ = *result;
+            ++calls_epoch_;
+            changed = true;
+        }
+    }
+    if (changed) {
+        phone_events_.FireEvent(PhoneCallsChanged{});
+    }
+    return ::grpc::Status::OK;
 }
 
 ::grpc::Status ModemServiceImpl::receiveSms(::grpc::ServerContext* /*context*/,
@@ -392,6 +501,14 @@ ModemServiceImpl::ModemServiceImpl(
                                             ::google::protobuf::Empty* /*response*/) {
     absl::Status result;
     if (request->has_text()) {
+        if (request->text().size() > kMaxSmsTextBytes) {
+            return ::grpc::Status(
+                    ::grpc::StatusCode::INVALID_ARGUMENT,
+                    absl::StrCat("Failed to deliver SMS in receiveSms: 'text' length is ",
+                                 request->text().size(), " bytes, exceeding the maximum of ",
+                                 kMaxSmsTextBytes, " bytes. Shorten 'text' to at most ",
+                                 kMaxSmsTextBytes, " UTF-8 bytes."));
+        }
         result = client_->ReceiveSmsUtf8(request->number(), request->text());
     } else if (request->has_encodedmessage()) {
         auto binary = HexToBin(request->encodedmessage());
@@ -433,12 +550,76 @@ ModemServiceImpl::ModemServiceImpl(
     return AbslStatusToGrpcStatus(client_->UpdateClock());
 }
 
-::grpc::Status ModemServiceImpl::receivePhoneEvents(::grpc::ServerContext* /*context*/,
-                                                    const ::google::protobuf::Empty* /*request*/,
-                                                    ::grpc::ServerWriter<PhoneEvent>* /*writer*/) {
-    return ::grpc::Status(
-            ::grpc::StatusCode::UNIMPLEMENTED,
-            "receivePhoneEvents is not implemented yet. Poll active calls with listCalls instead.");
+::grpc::ServerWriteReactor<PhoneEvent>* ModemServiceImpl::receivePhoneEvents(
+        ::grpc::CallbackServerContext* /*context*/, const ::google::protobuf::Empty* /*request*/) {
+    return CreatePhoneEventWriter();
+}
+
+void ModemServiceImpl::PopulatePhoneEvent(PhoneEvent* event) const {
+    event->Clear();
+    event->set_type(PhoneEvent::PHONE_EVENT_TYPE_ACTIVE);
+    auto* active = event->mutable_active();
+    const absl::MutexLock lock(calls_mutex_);
+    for (const auto& call : cached_calls_) {
+        *active->add_calls() = ToProto(call);
+    }
+}
+
+void ModemServiceImpl::RefreshCachedCallsAndNotify(const bool notify) {
+    for (int attempt = 0; attempt < kMaxCallCacheRefreshAttempts; ++attempt) {
+        uint64_t epoch_before = 0;
+        {
+            const absl::MutexLock lock(calls_mutex_);
+            epoch_before = calls_epoch_;
+        }
+        auto calls = client_->ListCalls();
+        if (!calls.ok()) {
+            return;
+        }
+        {
+            const absl::MutexLock lock(calls_mutex_);
+            if (calls_epoch_ == epoch_before) {
+                cached_calls_ = *std::move(calls);
+                ++calls_epoch_;
+                break;
+            }
+        }
+    }
+    if (notify) {
+        phone_events_.FireEvent(PhoneCallsChanged{});
+    }
+}
+
+bool ModemServiceImpl::PollCallsIfSubscribed() {
+    if (phone_events_.CallbackCount() == 0U) {
+        return true;
+    }
+    uint64_t epoch_before = 0;
+    {
+        const absl::MutexLock lock(calls_mutex_);
+        epoch_before = calls_epoch_;
+    }
+    auto calls = client_->ListCalls();
+    if (!calls.ok()) {
+        return true;
+    }
+    bool changed = false;
+    {
+        const absl::MutexLock lock(calls_mutex_);
+        if (calls_epoch_ != epoch_before) {
+            // A concurrent RPC mutation already refreshed cached_calls_ with newer state.
+            return true;
+        }
+        if (!CallsEqual(*calls, cached_calls_)) {
+            cached_calls_ = *std::move(calls);
+            ++calls_epoch_;
+            changed = true;
+        }
+    }
+    if (changed) {
+        phone_events_.FireEvent(PhoneCallsChanged{});
+    }
+    return true;
 }
 
 }  // namespace incubating

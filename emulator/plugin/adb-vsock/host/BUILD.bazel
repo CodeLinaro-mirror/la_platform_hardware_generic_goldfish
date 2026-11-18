@@ -1,34 +1,34 @@
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 
 cc_library(
-    name = "host",
-    srcs = ["adb_host_server.cc"],
-    hdrs = ["include/goldfish/adb/adb_host_server.h"],
+    name = "shell_runner",
+    srcs = ["adb_shell_runner.cc"],
+    hdrs = ["include/goldfish/adb/adb_shell_runner.h"],
     includes = ["include"],
     visibility = ["//visibility:public"],
     deps = [
-        "//emulator/libs/sockets",
-        "//emulator/libs/status_macros",
-        "//emulator/libs/system",
+        "//emulator/libs/adbkey:adb_host_server",
+        "//emulator/libs/async:async_api",
+        "//emulator/libs/async:libuv_event_loop",
+        "//emulator/libs/async:threaded_event_loop",
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/status",
-        "@abseil-cpp//absl/status:statusor",
-        "@abseil-cpp//absl/strings",
-        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/time",
     ],
 )
 
 cc_test(
-    name = "host_unittests",
+    name = "shell_runner_unittests",
     size = "small",
-    srcs = [
-        "adb_host_server_test.cc",
-        "test_input_buffer_socket_server_thread.h",
-    ],
-    visibility = ["//visibility:public"],
+    srcs = ["adb_shell_runner_test.cc"],
     deps = [
-        ":host",
-        "//emulator/libs/system:test-headers",
+        ":shell_runner",
+        "//emulator/libs/async:async_api",
+        "//emulator/libs/async:libuv_event_loop",
+        "//emulator/libs/async:threaded_event_loop",
         "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
     ],
 )

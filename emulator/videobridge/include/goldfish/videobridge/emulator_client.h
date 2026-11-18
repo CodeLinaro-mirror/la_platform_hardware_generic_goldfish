@@ -65,16 +65,16 @@ class EmulatorClient {
      * @param discovery_file Optional absolute path to a specific emulator registration discovery
      * INI file. If empty, auto-discovery will scan the default discovery directory.
      */
-    explicit EmulatorClient(std::string discovery_file = "");
+    explicit EmulatorClient(std::string discovery_file);
     virtual ~EmulatorClient();
 
     /**
      * @brief Establishes a gRPC channel and verifies connectivity with the emulator controller.
      *
-     * @param timeout The connection timeout duration. Defaults to 5 seconds.
+     * @param timeout The connection timeout duration.
      * @return absl::Status OK if connected, deadline_exceeded or unavailable status on failure.
      */
-    virtual absl::Status Connect(absl::Duration timeout = absl::Seconds(5));
+    virtual absl::Status Connect(absl::Duration timeout);
 
     /**
      * @brief Disconnects the gRPC channel and destroys the controller stub.

@@ -41,6 +41,7 @@ struct AvdProperties {
     // False when the emulator was started with -no-snapshot: no snapshot may
     // be saved or loaded in this session.
     bool snapshots_enabled{true};
+    bool monitor_adb{false};
     // The snapshot version this emulator writes and accepts, composed by the
     // launcher (see goldfish/snapshot/snapshot_store.h). 0 if not provided.
     int32_t snapshot_version{0};

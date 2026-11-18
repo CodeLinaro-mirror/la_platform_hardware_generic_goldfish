@@ -57,6 +57,8 @@ class DataService : public ModemService, public std::enable_shared_from_this<Dat
     std::string dnses;
     std::string gateways;
   };
+  const PDPContext* FindActivePdpContext(int cid) const;
+
   std::vector<PDPContext> pdp_context_;
 };
 

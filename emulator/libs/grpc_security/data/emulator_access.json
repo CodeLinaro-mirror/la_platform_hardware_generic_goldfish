@@ -94,6 +94,16 @@
             ]
         },
         {
+            // Ephemeral in-memory JWT keypair injected by the emulator launcher for
+            // the Telnet console and graceful launcher shutdown.
+            "iss": "android-console",
+            "allowed": [
+                "/android.emulation.control.EmulatorController/.*",
+                "/android.emulation.control.SnapshotService/.*",
+                "/android.emulation.control.incubating.*"
+            ]
+        },
+        {
             "iss": "icebox",
             "protected": [
                 "/android.emulation.control.SnapshotService/PullSnapshot",

@@ -53,6 +53,7 @@ cc_library(
         "//emulator/plugin/grpc/services:ui_controller_forwarder",
         "//emulator/plugin/grpc/services:vehicle_service",
         "//emulator/plugin/grpc/services/v2:v2_services",
+        "//emulator/plugin/netsim:netsim_modem_client",
         "//emulator/plugin/vminterface:vm_lock",
         "//emulator/plugin/webrtc",
         "//emulator/tools:aemu_version",

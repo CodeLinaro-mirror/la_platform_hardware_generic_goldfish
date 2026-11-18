@@ -1,5 +1,6 @@
 #include "goldfish/file/file.h"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <cerrno>
@@ -15,6 +16,9 @@
 #include "goldfish/file/scoped_fd.h"
 #endif
 
+#include "absl/base/log_severity.h"
+#include "absl/cleanup/cleanup.h"
+#include "absl/log/scoped_mock_log.h"
 #include "absl/status/status_matchers.h"
 
 #include "android/base/eintr_wrapper.h"
@@ -132,24 +136,6 @@ TEST(File, pathOperations) {
     EXPECT_THAT(file::file_size(fooPath), absl_testing::StatusIs(absl::StatusCode::kInternal));
 }
 
-TEST(File, scandDirEntries) {
-    static const char* const kExpected[] = {"fifth", "first", "fourth", "second", "sixth", "third"};
-    static const char* const kInput[] = {"first", "second", "third", "fourth", "fifth", "sixth"};
-    const size_t kCount = 6;
-
-    TestTempDir myDir("scanDirEntries");
-    for (size_t n = 0; n < kCount; ++n) {
-        file::touch(myDir.Path() / kInput[n]).IgnoreError();
-    }
-
-    auto entries = file::scan_dir(myDir.Path());
-
-    ASSERT_EQ(kCount, entries.size());
-    for (size_t n = 0; n < kCount; ++n) {
-        EXPECT_STREQ(kExpected[n], entries[n].string().c_str()) << "#" << n;
-    }
-}
-
 TEST(File, scanDirEntriesWithFullPaths) {
     static const char* const kExpected[] = {"fifth", "first", "fourth", "second", "sixth", "third"};
     static const char* const kInput[] = {"first", "second", "third", "fourth", "fifth", "sixth"};
@@ -160,19 +146,156 @@ TEST(File, scanDirEntriesWithFullPaths) {
         file::touch(myDir.Path() / kInput[n]).IgnoreError();
     }
 
-    auto entries = file::scan_dir(myDir.Path(), true);
+    auto entries = file::scan_dir(myDir.Path());
 
     ASSERT_EQ(kCount, entries.size());
     for (size_t n = 0; n < kCount; ++n) {
-        std::string expected(myDir.Path().string());
-        expected += fs::path::preferred_separator;
-        expected += kExpected[n];
-        EXPECT_STREQ(expected.c_str(), entries[n].string().c_str()) << "#" << n;
+        EXPECT_EQ(myDir.Path() / kExpected[n], entries[n]) << "#" << n;
+    }
+
+    EXPECT_TRUE(file::scan_dir(myDir.Path() / "does_not_exist").empty());
+}
+
+TEST(File, scanDirEntriesReportsTypesWithoutFollowingSymlinksAndPropagatesErrors) {
+    TestTempDir tmpdir("scanDirEntriesTyped");
+    const fs::path root = tmpdir.Path() / "测试_🚀_é";
+    const fs::path sub_dir = root / "b_dir";
+    const fs::path nested_file = sub_dir / "nested.txt";
+    const fs::path top_file = root / "a_file.txt";
+    ASSERT_THAT(file::mkdir_recursive(sub_dir, 0755), absl_testing::IsOk());
+    ASSERT_THAT(file::touch(top_file), absl_testing::IsOk());
+    ASSERT_THAT(file::touch(nested_file), absl_testing::IsOk());
+
+#ifndef _WIN32
+    const fs::path dangling_link = root / "c_dangling_link";
+    const fs::path dir_link = root / "d_dir_link";
+    ASSERT_EQ(HANDLE_EINTR(::symlink("/nonexistent_target_path", dangling_link.c_str())), 0);
+    ASSERT_EQ(HANDLE_EINTR(::symlink(sub_dir.c_str(), dir_link.c_str())), 0);
+#endif
+
+    const auto shallow = file::scan_dir_entries(root);
+    ASSERT_THAT(shallow, absl_testing::IsOk());
+#ifndef _WIN32
+    const std::vector<file::DirEntry> expected_shallow = {
+        {.path = top_file, .type = fs::file_type::regular},
+        {.path = sub_dir, .type = fs::file_type::directory},
+        {.path = dangling_link, .type = fs::file_type::symlink},
+        {.path = dir_link, .type = fs::file_type::symlink},
+    };
+#else
+    const std::vector<file::DirEntry> expected_shallow = {
+        {.path = top_file, .type = fs::file_type::regular},
+        {.path = sub_dir, .type = fs::file_type::directory},
+    };
+#endif
+    EXPECT_EQ(*shallow, expected_shallow);
+
+    const auto recursive = file::scan_dir_entries_recursive(root, true, true);
+    ASSERT_THAT(recursive, absl_testing::IsOk());
+#ifndef _WIN32
+    // Directory symlinks are reported as symlinks and not traversed a second time.
+    const std::vector<file::DirEntry> expected_recursive = {
+        {.path = top_file, .type = fs::file_type::regular},
+        {.path = sub_dir, .type = fs::file_type::directory},
+        {.path = nested_file, .type = fs::file_type::regular},
+        {.path = dangling_link, .type = fs::file_type::symlink},
+        {.path = dir_link, .type = fs::file_type::symlink},
+    };
+#else
+    const std::vector<file::DirEntry> expected_recursive = {
+        {.path = top_file, .type = fs::file_type::regular},
+        {.path = sub_dir, .type = fs::file_type::directory},
+        {.path = nested_file, .type = fs::file_type::regular},
+    };
+#endif
+    EXPECT_EQ(*recursive, expected_recursive);
+
+    EXPECT_THAT(file::scan_dir_entries(root / "does_not_exist"),
+                absl_testing::StatusIs(absl::StatusCode::kInternal));
+    EXPECT_THAT(file::scan_dir_entries(top_file),
+                absl_testing::StatusIs(absl::StatusCode::kInternal));
+    EXPECT_THAT(file::scan_dir_entries_recursive(root / "does_not_exist", true, true),
+                absl_testing::StatusIs(absl::StatusCode::kInternal));
+    EXPECT_THAT(file::scan_dir_entries_recursive(top_file, true, true),
+                absl_testing::StatusIs(absl::StatusCode::kInternal));
+
+    // When `check_links` is false, entries omit `symlink_status` and leave `type` as `none`.
+    const auto untyped = file::scan_dir_entries(root, /*check_links=*/false);
+    ASSERT_THAT(untyped, absl_testing::IsOk());
+    ASSERT_EQ(untyped->size(), expected_shallow.size());
+    for (size_t i = 0; i < untyped->size(); ++i) {
+        EXPECT_EQ((*untyped)[i],
+                  (file::DirEntry{.path = expected_shallow[i].path, .type = fs::file_type::none}));
+        EXPECT_NE((*untyped)[i], expected_shallow[i]);
     }
 }
 
-TEST(File, copyIfMissing) {
-    const android::base::TestTempDir tmpdir("CopyIfMissing");
+#ifndef _WIN32
+TEST(File, scanDirEntriesAndScanDirBestEffortVsStrictPermissions) {
+    if (::geteuid() == 0) {
+        GTEST_SKIP() << "POSIX permission checks do not fail under root.";
+    }
+
+    TestTempDir tmpdir("scanDirPerms");
+    const fs::path root = tmpdir.Path() / "测试_🚀_é";
+    const fs::path unreadable_sub = root / "a_unreadable_dir";
+    const fs::path readable_sub = root / "b_readable_dir";
+    const fs::path readable_file = readable_sub / "ok.txt";
+    const fs::path unsearchable_dir = tmpdir.Path() / "unsearchable_dir";
+    const fs::path unstatable_file = unsearchable_dir / "entry.txt";
+
+    ASSERT_THAT(file::mkdir_recursive(unreadable_sub, 0755), absl_testing::IsOk());
+    ASSERT_THAT(file::touch(unreadable_sub / "secret.txt"), absl_testing::IsOk());
+    ASSERT_THAT(file::mkdir_recursive(readable_sub, 0755), absl_testing::IsOk());
+    ASSERT_THAT(file::touch(readable_file), absl_testing::IsOk());
+    ASSERT_THAT(file::mkdir_recursive(unsearchable_dir, 0755), absl_testing::IsOk());
+    ASSERT_THAT(file::touch(unstatable_file), absl_testing::IsOk());
+
+    absl::Cleanup restore_perms = [&] {
+        file::chmod(unreadable_sub, 0755).IgnoreError();
+        file::chmod(unsearchable_dir, 0755).IgnoreError();
+    };
+    ASSERT_THAT(file::chmod(unreadable_sub, 0000), absl_testing::IsOk());
+    // Read-only without execute bit allows `opendir`/`readdir` but fails `lstat` on children.
+    ASSERT_THAT(file::chmod(unsearchable_dir, 0400), absl_testing::IsOk());
+
+    // Strict recursive scan fails on unreadable subdirectory; best-effort skips it.
+    EXPECT_THAT(file::scan_dir_entries_recursive(root, /*check_links=*/true, /*strict=*/true),
+                absl_testing::StatusIs(absl::StatusCode::kInternal));
+    const auto best_effort_recursive =
+            file::scan_dir_entries_recursive(root, /*check_links=*/true, /*strict=*/false);
+    ASSERT_THAT(best_effort_recursive, absl_testing::IsOk());
+    const std::vector<file::DirEntry> expected_best_effort = {
+        {.path = unreadable_sub, .type = fs::file_type::directory},
+        {.path = readable_sub, .type = fs::file_type::directory},
+        {.path = readable_file, .type = fs::file_type::regular},
+    };
+    EXPECT_EQ(*best_effort_recursive, expected_best_effort);
+    EXPECT_EQ(file::scan_dir_recursive(root),
+              (std::vector<fs::path>{unreadable_sub, readable_sub, readable_file}));
+
+    // Strict link-checking fails when `symlink_status` gets EACCES; best-effort logs a warning
+    // and skips; `scan_dir` (`check_links = false`) lists the entry without `lstat`.
+    EXPECT_THAT(file::scan_dir_entries(unsearchable_dir, /*check_links=*/true, /*strict=*/true),
+                absl_testing::StatusIs(absl::StatusCode::kInternal));
+    {
+        absl::ScopedMockLog mock_log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(mock_log, Log(absl::LogSeverity::kWarning, ::testing::_,
+                                  ::testing::HasSubstr("Failed to stat:")))
+                .Times(1);
+        mock_log.StartCapturingLogs();
+        const auto skipped =
+                file::scan_dir_entries(unsearchable_dir, /*check_links=*/true, /*strict=*/false);
+        mock_log.StopCapturingLogs();
+        ASSERT_THAT(skipped, absl_testing::IsOk());
+        EXPECT_TRUE(skipped->empty());
+    }
+    EXPECT_EQ(file::scan_dir(unsearchable_dir), (std::vector<fs::path>{unstatable_file}));
+}
+#endif
+
+TEST(File, cpFile) {
+    const android::base::TestTempDir tmpdir("CpFile");
     const fs::path existing = tmpdir.Path() / "existing";
     const fs::path missing = tmpdir.Path() / "missing";
     const fs::path src = tmpdir.Path() / "src";
@@ -188,23 +311,15 @@ TEST(File, copyIfMissing) {
         f << "src";
     }
 
-    EXPECT_THAT(file::copy_if_missing(existing, src), absl_testing::IsOk());
-    {
-        std::ifstream f(existing);
-        ASSERT_TRUE(f);
-        std::string contents;
-        f >> contents;
-        EXPECT_EQ(contents, "existing");
-    }
+    EXPECT_THAT(file::cp_file(src, missing, /*overwrite=*/false), absl_testing::IsOk());
+    EXPECT_THAT(file::read_whole_file(missing, false), absl_testing::IsOkAndHolds("src"));
 
-    EXPECT_THAT(file::copy_if_missing(missing, src), absl_testing::IsOk());
-    {
-        std::ifstream f(missing);
-        ASSERT_TRUE(f);
-        std::string contents;
-        f >> contents;
-        EXPECT_EQ(contents, "src");
-    }
+    EXPECT_THAT(file::cp_file(src, existing, /*overwrite=*/false),
+                absl_testing::StatusIs(absl::StatusCode::kInternal));
+    EXPECT_THAT(file::read_whole_file(existing, false), absl_testing::IsOkAndHolds("existing"));
+
+    EXPECT_THAT(file::cp_file(src, existing, /*overwrite=*/true), absl_testing::IsOk());
+    EXPECT_THAT(file::read_whole_file(existing, false), absl_testing::IsOkAndHolds("src"));
 }
 
 TEST(File, mvFileOverwritesExisting) {

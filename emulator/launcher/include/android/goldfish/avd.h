@@ -34,11 +34,13 @@ namespace fs = std::filesystem;
 
 struct AvdWritableOptions {
     bool wipe_data = false;
+    bool read_only = false;
     bool verbose = false;
 
     static AvdWritableOptions From(const AndroidOptions& opts) {
         return {
             .wipe_data = opts.wipe_data != 0,
+            .read_only = opts.read_only != 0,
             .verbose = opts.verbose != 0,
         };
     }
@@ -106,31 +108,40 @@ class Avd {
     virtual CpuArchitecture Arch() const = 0;
     virtual std::string Abi() const = 0;
     virtual std::string BuildSdk() const = 0;
+    /**
+     * @brief Returns `ro.build.version.sdk_full` from `build.prop`, or an empty
+     * string if unset.
+     */
+    virtual std::string BuildSdkFull() const = 0;
     virtual std::string BuildId() const = 0;
     virtual std::string BuildFingerprint() const = 0;
     virtual int64_t BuildTimestamp() const = 0;
+    virtual std::string BuildType() const = 0;
     virtual std::string BuildFlavor() const = 0;
     virtual std::string BuildProductName() const = 0;
     virtual std::string BuildNumber() const = 0;
     virtual std::string VendorProperty(std::string_view key,
-                                       std::string_view default_value = {}) const = 0;
+                                       std::string_view default_value) const = 0;
 
     // Type of the device this will be extracted for the build.prop
     // file associated with the system image used by this avd.
     virtual DeviceType GetDeviceType() const = 0;
 
     /**
-     * @brief Returns the path to the AVD's content directory (typically
-     * `~/.android/avd/<name>.avd`, `<ANDROID_PRODUCT_OUT>/avd.tmp`, or
-     * `-datadir`).
+     * @brief Returns the path to the AVD's content directory. Before
+     * `PrepareWritableState` this is the base AVD directory (typically
+     * ~/.android/avd/<name>.avd, <ANDROID_PRODUCT_OUT>/avd.tmp, or -datadir);
+     * when `PrepareWritableState` is called with `read_only = true`, it switches
+     * to an ephemeral shallow-copy session directory.
      */
     virtual fs::path GetContentPath() const = 0;
 
     /**
      * @brief Performs post-lock writable preparation on the AVD content
-     * directory (creating `<ANDROID_PRODUCT_OUT>/avd.tmp` if needed, applying
-     * `-wipe-data` while preserving active lock files, and writing
-     * `hardware-qemu.ini`).
+     * directory (populating an ephemeral shallow-copy directory when
+     * `options.read_only` is true, or creating `<ANDROID_PRODUCT_OUT>/avd.tmp`
+     * if needed, applying `-wipe-data` while preserving active lock files, and
+     * writing `hardware-qemu.ini`).
      */
     virtual absl::Status PrepareWritableState(const AvdWritableOptions& options) = 0;
 
@@ -241,7 +252,7 @@ class Avd {
      *
      * @param inspector Optional function to inspect image files.
      */
-    virtual std::vector<SnapshotInfo> ListSnapshots(ImageInspector inspector = nullptr) const = 0;
+    virtual std::vector<SnapshotInfo> ListSnapshots(ImageInspector inspector) const = 0;
 
     /**
      * @brief Retrieves the filename associated with the given AVD image type.

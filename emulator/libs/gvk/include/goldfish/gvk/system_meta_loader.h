@@ -15,6 +15,8 @@
 
 #pragma once
 
+#include <filesystem>
+
 #include "goldfish/gvk/goldfish_gvk_populate_member_pfn_visitor.h"
 #include "goldfish/gvk/i_meta_loader.h"
 #include "goldfish/gvk/util/get_pfn.h"
@@ -31,7 +33,8 @@ namespace goldfish::gvk {
 
 class SystemMetaLoader : public IMetaLoader {
   public:
-    static IMetaLoader::Ptr get(const char* customSearchDir = nullptr);
+    static IMetaLoader::Ptr get(const char* customSearchDir);
+    static IMetaLoader::Ptr getFromIcd(const std::filesystem::path& icd_path);
 
     uint32_t enumerateInstanceVersion() const override;
     std::vector<VkLayerProperties> enumerateInstanceLayerProperties() const override;
@@ -41,7 +44,7 @@ class SystemMetaLoader : public IMetaLoader {
   private:
     struct Private {};
 
-    bool initPFNs(const util::GetPFN&);
+    bool initPFNs(const util::GetPFN&, const char* from, const char** missing_fn_name = nullptr);
 
     PFN_vkGetInstanceProcAddr getInstanceProcAddr() const override;
     VkInstance createInstance(const VkInstanceCreateInfo&) const override;

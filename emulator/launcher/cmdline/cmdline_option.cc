@@ -65,6 +65,18 @@ static std::vector<std::string>& ParseWarnings() {
     return *warnings;
 }
 
+static bool ParseBoolFlagValue(const char* value, int* out) {
+    if (!strcmp(value, "true") || !strcmp(value, "1")) {
+        *out = 1;
+        return true;
+    }
+    if (!strcmp(value, "false") || !strcmp(value, "0")) {
+        *out = 0;
+        return true;
+    }
+    return false;
+}
+
 int android_parse_options(int* pargc, char*** pargv, AndroidOptions* opt) {
     int nargs = *pargc - 1;
     char** aread = *pargv + 1;
@@ -95,8 +107,11 @@ int android_parse_options(int* pargc, char*** pargv, AndroidOptions* opt) {
 
         arg = aread[0] + 1;
 
+        const char* eq = strchr(arg, '=');
+        size_t name_len = eq ? static_cast<size_t>(eq - arg) : strlen(arg);
+
         /* an option cannot contain an underscore */
-        if (strchr(arg, '_') != nullptr) {
+        if (memchr(arg, '_', name_len) != nullptr) {
             break;
         }
 
@@ -107,6 +122,7 @@ int android_parse_options(int* pargc, char*** pargv, AndroidOptions* opt) {
         if (!strcmp(arg, "verbose")) {
             opt->verbose = 1;
             arg = "debug-init";
+            name_len = strlen(arg);
         }
 
         /* NOTE: variable tables map option names to values
@@ -123,7 +139,7 @@ int android_parse_options(int* pargc, char*** pargv, AndroidOptions* opt) {
          * into underscores.
          */
         arg2 = arg2_tab;
-        buffer_translate_char(arg2_tab, sizeof(arg2_tab), arg, '-', '_');
+        buffer_translate_char_with_len(arg2_tab, sizeof(arg2_tab), arg, name_len, '-', '_');
 
         /* look into our table of options
          *
@@ -133,10 +149,21 @@ int android_parse_options(int* pargc, char*** pargv, AndroidOptions* opt) {
 
             for (; oo->name; oo++) {
                 if (!strcmp(oo->name, arg2)) {
+                    int flag_val = 1;
+                    if (eq != nullptr) {
+                        if ((oo->var_type != OPTION_IS_FLAG &&
+                             oo->var_type != OPTION_IS_OBSOLETE_FLAG) ||
+                            !ParseBoolFlagValue(eq + 1, &flag_val)) {
+                            oo = nullptr;
+                            break;
+                        }
+                    }
+
                     if (oo->var_type == OPTION_IS_OBSOLETE_FLAG ||
                         oo->var_type == OPTION_IS_OBSOLETE_PARAM) {
                         // Accepted for backward compatibility, but ignored.
-                        ParseWarnings().push_back(std::string("option -") + arg +
+                        ParseWarnings().push_back(std::string("option -") +
+                                                  std::string(arg, name_len) +
                                                   " obsolete, ignored");
                         if (oo->var_type == OPTION_IS_OBSOLETE_PARAM && nargs > 0) {
                             nargs--;
@@ -178,28 +205,30 @@ int android_parse_options(int* pargc, char*** pargv, AndroidOptions* opt) {
                         }
                     } else {
                         /* flag option */
-                        (static_cast<int*>(field))[0] = 1;
+                        (static_cast<int*>(field))[0] = flag_val;
                     }
                     break;
                 }
             }
 
-            if (oo->name == nullptr) { /* unknown option ? */
+            if (oo == nullptr || oo->name == nullptr) { /* unknown option ? */
                 /* special handing for -debug <tags> and -debug-<tags> */
-                if (!strcmp(arg, "debug")) {
-                    if (nargs == 0) {
-                        LOG(ERROR) << "-debug must be followed by tags (see -help-verbose)";
-                        return -1;
+                if (oo != nullptr && eq == nullptr) {
+                    if (!strcmp(arg, "debug")) {
+                        if (nargs == 0) {
+                            LOG(ERROR) << "-debug must be followed by tags (see -help-verbose)";
+                            return -1;
+                        }
+                        nargs--;
+                        android_parse_debug_tags_option(*aread++, /*parse_as_suffix*/ false);
+                        continue;
+                    } else if (!strncmp(arg, "debug-", sizeof("debug-") - 1)) {
+                        // For a "-debug-<tag>" option we only allow a single tag,
+                        // otherwise it may look strange to someone.
+                        android_parse_debug_tags_option(arg + sizeof("debug-") - 1,
+                                                        /*parse_as_suffix*/ true);
+                        continue;
                     }
-                    nargs--;
-                    android_parse_debug_tags_option(*aread++, /*parse_as_suffix*/ false);
-                    continue;
-                } else if (!strncmp(arg, "debug-", sizeof("debug-") - 1)) {
-                    // For a "-debug-<tag>" option we only allow a single tag,
-                    // otherwise it may look strange to someone.
-                    android_parse_debug_tags_option(arg + sizeof("debug-") - 1,
-                                                    /*parse_as_suffix*/ true);
-                    continue;
                 }
 
                 nargs++;
@@ -245,6 +274,32 @@ int android_parse_options(int* pargc, char*** pargv, AndroidOptions* opt) {
     }
 
     return 0;
+}
+
+std::string android_describe_unparsed_option(const char* arg) {
+    if (arg[0] == '-') {
+        const char* name = arg + 1;
+        const char* eq = strchr(name, '=');
+        const size_t name_len = eq ? static_cast<size_t>(eq - name) : 0;
+        if (eq != nullptr && memchr(name, '_', name_len) == nullptr) {
+            char key[64];
+            buffer_translate_char_with_len(key, sizeof(key), name, name_len, '-', '_');
+            for (const OptionInfo* oo = kOptionKeys; oo->name; oo++) {
+                if (strcmp(oo->name, key) != 0) {
+                    continue;
+                }
+                const std::string option = "-" + std::string(name, name_len);
+                if (oo->var_type == OPTION_IS_FLAG || oo->var_type == OPTION_IS_OBSOLETE_FLAG) {
+                    return "invalid value '" + std::string(eq + 1) + "' for option " + option +
+                           " (expected true, false, 1 or 0)";
+                }
+                return "option " + option + " does not accept '=<value>', use '" + option +
+                       " <value>' instead";
+            }
+        }
+    }
+    return "unknown option: " + std::string(arg) +
+           " (please use -help for a list of valid options)";
 }
 
 void android_log_parse_warnings(void) {

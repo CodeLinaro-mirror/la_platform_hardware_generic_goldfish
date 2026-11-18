@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <utility>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -31,7 +32,7 @@
 #include "android/base/eintr_wrapper.h"
 #include "android/status/status_macros.h"
 #include "goldfish/file/file.h"
-#include "goldfish/file/storage_capacity.h"
+#include "goldfish/storage/storage_capacity.h"
 
 // NOLINTBEGIN
 namespace android::base::file {
@@ -177,31 +178,87 @@ absl::StatusOr<absl::Time> last_write_time(const fs::path& path) noexcept {
 }
 
 namespace {
-template <typename it_type>
-std::vector<fs::path> scan_dir_impl(const fs::path& dirPath, bool fullPath) noexcept {
+template <typename ItType>
+absl::StatusOr<std::vector<DirEntry>> scan_dir_entries_impl(const fs::path& dir_path,
+                                                            bool check_links,
+                                                            bool strict) noexcept {
     std::error_code ec;
-
-    std::vector<fs::path> x;
-    for (const auto& e : it_type(dirPath, ec)) {
-        if (fullPath) {
-            // This will be relative if dirPath is relative.
-            x.push_back(e.path());
-        } else {
-            x.push_back(e.path().filename());
-        }
+    const fs::directory_options dir_opts =
+            strict ? fs::directory_options::none : fs::directory_options::skip_permission_denied;
+    ItType it(dir_path, dir_opts, ec);
+    if (ec) {
+        return absl::InternalError(
+                absl::StrCat("Failed to scan directory: ", dir_path.string(), " - ", ec.message()));
     }
-    absl::c_sort(x);
 
-    return x;
+    std::vector<DirEntry> entries;
+    for (; !ec && it != ItType(); it.increment(ec)) {
+        fs::path entry_path = it->path();
+        fs::file_type entry_type = fs::file_type::none;
+        if (check_links) {
+            const fs::file_status st = it->symlink_status(ec);
+            if (ec) {
+                if (ec == std::errc::no_such_file_or_directory) {
+                    ec.clear();
+                    continue;
+                }
+                if (!strict) {
+                    LOG(WARNING) << "Failed to stat: " << entry_path.string() << " - "
+                                 << ec.message();
+                    ec.clear();
+                    continue;
+                }
+                return absl::InternalError(
+                        absl::StrCat("Failed to stat: ", entry_path.string(), " - ", ec.message()));
+            }
+            entry_type = st.type();
+        }
+        entries.push_back(DirEntry{.path = std::move(entry_path), .type = entry_type});
+    }
+    if (ec) {
+        if (strict) {
+            return absl::InternalError(absl::StrCat("Failed to scan directory: ", dir_path.string(),
+                                                    " - ", ec.message()));
+        }
+        LOG(WARNING) << "Failed to scan directory: " << dir_path.string() << " - " << ec.message();
+    }
+    absl::c_sort(entries, [](const DirEntry& a, const DirEntry& b) { return a.path < b.path; });
+    return entries;
+}
+
+std::vector<fs::path> entries_to_paths(absl::StatusOr<std::vector<DirEntry>> entries) noexcept {
+    if (!entries.ok()) {
+        return {};
+    }
+    std::vector<fs::path> paths;
+    paths.reserve(entries->size());
+    for (auto& entry : *entries) {
+        paths.push_back(std::move(entry.path));
+    }
+    return paths;
 }
 }  // namespace
 
-std::vector<fs::path> scan_dir(const fs::path& dirPath, bool fullPath) noexcept {
-    return scan_dir_impl<std::filesystem::directory_iterator>(dirPath, fullPath);
+absl::StatusOr<std::vector<DirEntry>> scan_dir_entries(const fs::path& dir_path, bool check_links,
+                                                       bool strict) noexcept {
+    return scan_dir_entries_impl<std::filesystem::directory_iterator>(dir_path, check_links,
+                                                                      strict);
 }
 
-std::vector<fs::path> scan_dir_recursive(const fs::path& dirPath) noexcept {
-    return scan_dir_impl<std::filesystem::recursive_directory_iterator>(dirPath, /*fullPath=*/true);
+absl::StatusOr<std::vector<DirEntry>> scan_dir_entries_recursive(const fs::path& dir_path,
+                                                                 bool check_links,
+                                                                 bool strict) noexcept {
+    return scan_dir_entries_impl<std::filesystem::recursive_directory_iterator>(
+            dir_path, check_links, strict);
+}
+
+std::vector<fs::path> scan_dir(const fs::path& dir_path) noexcept {
+    return entries_to_paths(scan_dir_entries(dir_path, /*check_links=*/false, /*strict=*/false));
+}
+
+std::vector<fs::path> scan_dir_recursive(const fs::path& dir_path) noexcept {
+    return entries_to_paths(
+            scan_dir_entries_recursive(dir_path, /*check_links=*/false, /*strict=*/false));
 }
 
 namespace {
@@ -322,7 +379,8 @@ absl::Status mv_file(const fs::path& from, const fs::path& to, bool fallback_to_
         return absl::InternalError(absl::StrCat("Failed to atomically rename file: ", from.string(),
                                                 "->", to.string(), " - ", ec.message()));
     }
-    // fs::rename can fail if files are on different disks or locked on Windows, so fallback to copy then rm.
+    // fs::rename can fail if files are on different disks or locked on Windows, so fallback to copy
+    // then rm.
     VLOG(1) << "fs::rename failed for " << from.string() << " -> " << to.string()
             << " - reverting to slower copy-then-delete: " << ec.message();
     RETURN_IF_ERROR(cp_file(from, to, /*overwrite=*/true));
@@ -349,19 +407,6 @@ absl::StatusOr<std::string> read_whole_file(const fs::path& path, bool binary) n
     }
 
     return data;
-}
-
-absl::Status copy_if_missing(const fs::path& dst, const fs::path& src) {
-    if (fs::exists(dst)) {
-        return absl::OkStatus();
-    }
-
-    std::error_code ec;
-    if (!fs::copy_file(src, dst, ec)) {
-        return absl::InternalError(ec.message());
-    }
-
-    return absl::OkStatus();
 }
 
 // NOLINTEND

@@ -20,6 +20,8 @@
 
 #include "absl/status/statusor.h"
 
+#include "android/goldfish/input_paths.h"
+
 namespace android::goldfish {
 
 class Avd;
@@ -27,6 +29,7 @@ class Avd;
 namespace fs = std::filesystem;
 
 absl::StatusOr<std::optional<fs::path>> prepareUserdataSrcDir(const Avd& avd,
-                                                              const fs::path& init_data);
+                                                              const fs::path& init_data,
+                                                              const UserPaths& user_paths);
 
 }  // namespace android::goldfish

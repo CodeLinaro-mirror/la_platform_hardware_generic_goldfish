@@ -15,24 +15,31 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 
 #include "android/status/status_macros.h"
+#include "goldfish/adb/adb_shell_runner.h"
 #include "goldfish/avd/avd_info.h"
 #include "goldfish/devices/multidisplay/multidisplay_device.h"
 #include "goldfish/display/abstract_multi_display.h"
 #include "goldfish/display/display.h"
 #include "goldfish/display/multi_display_callbacks.h"
 #include "goldfish/display/virtual_display.h"
+#include "goldfish/legacy/goldfish_gpu/goldfish_gpu.h"
 #include "goldfish/perfetto/perfetto_categories.h"
 #include "goldfish/physics/rotation.h"
 #include "goldfish/physics/skin_rotation.h"
@@ -281,24 +288,31 @@ class MultiDisplayImpl : public IMultiDisplay {
                     num_virtual, kMaxDisplays - 1));
         }
 
+        struct SavedVirtualDisplay {
+            uint32_t id = 0;
+            uint32_t width = 0;
+            uint32_t height = 0;
+            uint32_t dpi = 0;
+            uint32_t flags = 0;
+        };
+        std::vector<SavedVirtualDisplay> saved_virtual;
+        saved_virtual.reserve(num_virtual);
         for (uint32_t i = 0; i < num_virtual; ++i) {
-            uint32_t id, width, height, dpi, flags;
-            RETURN_IF_ERROR(ReadValue(reader, id, width, height, dpi, flags));
-            if (id == 0 || id >= kMaxDisplays || width == 0 || height == 0 ||
-                width > kMaxDisplayDimension || height > kMaxDisplayDimension) {
+            SavedVirtualDisplay entry;
+            RETURN_IF_ERROR(
+                    ReadValue(reader, entry.id, entry.width, entry.height, entry.dpi, entry.flags));
+            if (entry.id == 0 || entry.id >= kMaxDisplays || entry.width == 0 ||
+                entry.height == 0 || entry.width > kMaxDisplayDimension ||
+                entry.height > kMaxDisplayDimension) {
                 return absl::InvalidArgumentError(absl::StrFormat(
                         "Failed to load multi-display snapshot: virtual display entry %u has "
                         "out-of-range id=%u or dimensions=%ux%u (expected id in [1, %u] and "
                         "dimensions in [1, %u]). Verify that the snapshot is not corrupted or "
                         "cold-boot the AVD.",
-                        i, id, width, height, kMaxDisplays - 1, kMaxDisplayDimension));
+                        i, entry.id, entry.width, entry.height, kMaxDisplays - 1,
+                        kMaxDisplayDimension));
             }
-
-            auto disp = CreateDisplay(id, width, height, dpi, flags);
-            if (!disp.ok()) {
-                LOG(WARNING) << "Failed to recreate virtual display " << id << " (" << width << "x"
-                             << height << ", dpi=" << dpi << ") from snapshot: " << disp.status();
-            }
+            saved_virtual.push_back(entry);
         }
 
         uint32_t num_active_states = 0;
@@ -311,9 +325,11 @@ class MultiDisplayImpl : public IMultiDisplay {
                     num_active_states, kMaxDisplays));
         }
 
+        std::vector<std::pair<uint32_t, bool>> saved_active_states;
+        saved_active_states.reserve(num_active_states);
         for (uint32_t i = 0; i < num_active_states; ++i) {
-            uint32_t id;
-            bool active;
+            uint32_t id = 0;
+            bool active = false;
             RETURN_IF_ERROR(ReadValue(reader, id, active));
             if (id >= kMaxDisplays) {
                 return absl::InvalidArgumentError(absl::StrFormat(
@@ -322,21 +338,89 @@ class MultiDisplayImpl : public IMultiDisplay {
                         "is not corrupted or cold-boot the AVD.",
                         i, id, kMaxDisplays - 1));
             }
-
-            const absl::MutexLock lock(display_access_);
-            active_states_[id] = active;
+            saved_active_states.emplace_back(id, active);
         }
 
         bool res_f = false;
         uint32_t res_m = 0;
         RETURN_IF_ERROR(ReadValue(reader, res_f, res_m));
 
+        VirtualDisplayMap removed_virtual;
+        std::vector<SharedVirtualDisplayImpl> restored_displays;
+        restored_displays.reserve(saved_virtual.size());
+        std::vector<devices::multidisplay::MultiDisplayDevice::RestoredDisplay> device_restored;
+        device_restored.reserve(saved_virtual.size());
         {
             const absl::MutexLock lock(display_access_);
+            removed_virtual = std::move(virtual_displays_);
+            virtual_displays_.clear();
+            for (auto it = active_states_.begin(); it != active_states_.end();) {
+                if (qemu_displays_.find(it->first) == qemu_displays_.end()) {
+                    it = active_states_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+
+            for (const SavedVirtualDisplay& entry : saved_virtual) {
+                auto disp = VirtualDisplay::Create(
+                        loop_, qemu_loop_, static_cast<uint8_t>(entry.id), entry.width,
+                        entry.height, entry.dpi, entry.flags, /*notify_guest=*/false);
+                if (!disp.ok()) {
+                    LOG(WARNING) << "Failed to recreate virtual display " << entry.id << " ("
+                                 << entry.width << "x" << entry.height << ", dpi=" << entry.dpi
+                                 << ") from snapshot: " << disp.status();
+                    continue;
+                }
+                virtual_displays_.emplace(entry.id, *disp);
+                active_states_[entry.id] = true;
+                restored_displays.push_back(*std::move(disp));
+                device_restored.push_back({
+                    .display_id = entry.id,
+                    .width = entry.width,
+                    .height = entry.height,
+                    .dpi = entry.dpi,
+                    .flag = VirtualDisplay::ResolveGuestFlags(static_cast<uint8_t>(entry.id),
+                                                              entry.flags),
+                });
+            }
+
+            for (const auto& [id, active] : saved_active_states) {
+                active_states_[id] = active;
+            }
             display_mode_ = res_m;
         }
 
+        if (auto* avd = avd::GetNullableAvd()) {
+            if (auto device = avd->GetActiveMultiDisplayDevice()) {
+                device->SyncRestoredDisplays(device_restored);
+            }
+        }
+
+        // Tear down pre-load virtual displays without sending kCmdDel to the
+        // restored guest. EventLoopDispatcher queues FireEvent onto `loop_` in
+        // FIFO order without capturing `this`, so posting Remove() first keeps
+        // ordering (Remove -> DeletedEvent -> AddedEvent) without UAF on `this`.
+        for (auto& [old_id, old_display] : removed_virtual) {
+            old_display->DisconnectHostOnly();
+            if (loop_ != nullptr && !loop_->IsOnLoopThread()) {
+                loop_->Post([old_display = std::move(old_display)] {
+                         old_display->Remove();
+                     }).IgnoreError();
+            } else {
+                old_display->Remove();
+            }
+            FireEvent(DisplayEvent{DisplayEvent::DeletedEvent{old_id}});
+        }
+        for (const auto& restored : restored_displays) {
+            SyncDisplayRotation(*restored);
+            FireEvent(DisplayEvent{DisplayEvent::AddedEvent{restored}});
+        }
+
         SetFolded(res_f);
+        ApplyResizableDisplayConfig(res_m, /*update_ui_info=*/
+                                    !(res_m == IMultiDisplay::kDisplayModeFoldable && res_f));
+
         for (const auto& display : SnapshotQemuDisplays()) {
             display->OnDeviceReset();
         }
@@ -362,6 +446,10 @@ class MultiDisplayImpl : public IMultiDisplay {
             }
             display_mode_ = 0;
         }
+
+        // The rebooting guest re-reads the active display config from the GPU: keep it (and
+        // display 0's host dimensions) in sync with the reset display_mode_.
+        ApplyResizableDisplayConfig(0, /*update_ui_info=*/true);
 
         for (const auto& display : SnapshotQemuDisplays()) {
             display->OnDeviceReset();
@@ -447,13 +535,15 @@ class MultiDisplayImpl : public IMultiDisplay {
             }
         }
 
+        bool mode_changed = false;
         {
             const absl::MutexLock lock(display_access_);
+            mode_changed = display_mode_ != mode;
             display_mode_ = mode;
         }
 
-        auto screen = GetDisplay(0);
-        if (screen.ok()) {
+        uint32_t flags = 0;
+        if (auto screen = GetDisplay(0); screen.ok()) {
             if (auto display = screen->lock()) {
                 if (dpi == 0) {
                     dpi = display->Dpi();
@@ -462,17 +552,38 @@ class MultiDisplayImpl : public IMultiDisplay {
                 if (auto con = display->GetConsole()) {
                     grpc_dpy_gfx_update_ui_info(con, width, height);
                 }
-
-                auto* avd = ::goldfish::avd::GetNullableAvd();
-                if (auto device = avd ? avd->GetActiveMultiDisplayDevice() : nullptr) {
-                    device->SendSetDisplay(guest_mode_id, width, height, dpi, display->Flags());
-                } else {
-                    LOG(WARNING) << "Dropped multidisplay SetDisplay(mode=" << mode
-                                 << ", guest_mode_id=" << guest_mode_id << ", " << width << "x"
-                                 << height << ", dpi=" << dpi
-                                 << ") message: guest multidisplay device is not connected.";
-                }
+                flags = display->Flags();
             }
+        }
+
+        // The guest is only told about a change once it is up: the initial mode (applied at
+        // startup, before adbd exists) and a re-selected mode need nothing.
+        auto* avd = ::goldfish::avd::GetNullableAvd();
+        if (!mode_changed || avd == nullptr) {
+            return;
+        }
+        auto* adb_shell = avd->GetAdbShell();
+        const bool guest_up = avd->GetGuestStatus().IsBootCompleted();
+        if (avd->Props().avd_api <= kLastApiUsingAdbDisplayModeSwitch) {
+            // Select the SurfaceFlinger display config over ADB the way the classic emulator
+            // does on these images (su is available on the google_apis images that ship them;
+            // Play Store images are not supported here).
+            if (adb_shell && guest_up) {
+                ApplyGuestDisplayModeOverAdb(*adb_shell, guest_mode_id, dpi, mode);
+            }
+            return;
+        }
+        if (auto device = avd->GetActiveMultiDisplayDevice()) {
+            device->SendSetDisplay(guest_mode_id, width, height, dpi, flags);
+        } else {
+            LOG(WARNING) << "Dropped multidisplay SetDisplay(mode=" << mode
+                         << ", guest_mode_id=" << guest_mode_id << ", " << width << "x" << height
+                         << ", dpi=" << dpi << ") message: guest multidisplay device is not connected.";
+        }
+        // The guest's SET_DISPLAY handler only switches the SurfaceFlinger mode; density and
+        // orientation follow over ADB as in the classic emulator.
+        if (adb_shell && guest_up) {
+            ApplyGuestDisplayModeOverAdb(*adb_shell, std::nullopt, dpi, mode);
         }
     }
 
@@ -482,6 +593,69 @@ class MultiDisplayImpl : public IMultiDisplay {
     }
 
   private:
+    // Last API level whose mode switches select the SurfaceFlinger config over ADB
+    // (transaction 1035) instead of the SET_DISPLAY (0x10) pipe command, as in the classic
+    // emulator: the API 34 MultiDisplayProvider rejects SET_DISPLAY ("unexpected event 16")
+    // and the API 35 one is not relied on either; the pipe command is used from API 36 on.
+    static constexpr int32_t kLastApiUsingAdbDisplayModeSwitch = 35;
+
+    // Classic emulator's resizable mode switch over ADB: SurfaceFlinger transaction 1035
+    // selects the display config (`sf_mode_id`, only on images without SET_DISPLAY), the
+    // window density follows the mode's dpi, and large modes ignore app orientation requests.
+    // The commands run in order on the AVD's ADB worker; a newer switch replaces a pending one
+    // and stops a running one before its next (now stale) command, so only the latest mode is
+    // applied when switches arrive faster than ADB serves them.
+    static void ApplyGuestDisplayModeOverAdb(::goldfish::adb::AdbShellRunner& adb_shell,
+                                             std::optional<uint32_t> sf_mode_id, uint32_t dpi,
+                                             uint32_t mode) {
+        std::vector<std::string> commands;
+        if (sf_mode_id) {
+            commands.push_back(
+                    absl::StrCat("su 0 service call SurfaceFlinger 1035 i32 ", *sf_mode_id));
+        }
+        commands.push_back(absl::StrCat("wm density ", dpi));
+        const bool large_display = mode != IMultiDisplay::kDisplayModePhone;
+        commands.push_back(absl::StrCat("cmd window set-ignore-orientation-request ",
+                                        large_display ? "true" : "false"));
+        adb_shell.Run(std::move(commands), ::goldfish::adb::AdbShellRunner::kQuickRetry,
+                      std::string(kAdbDisplayModeJob), [mode](const absl::Status& status) {
+                          if (!status.ok() && !absl::IsCancelled(status)) {
+                              LOG(WARNING) << "Failed to apply display mode " << mode
+                                           << " to the guest via ADB: " << status;
+                          }
+                      });
+    }
+    static constexpr std::string_view kAdbDisplayModeJob = "display_mode";
+
+    // Makes the GPU's active display config and display 0's host dimensions follow `mode` when
+    // the AVD is resizable (a no-op otherwise: GoldfishGpu then knows no config for `mode`).
+    // `update_ui_info` also pushes the new size to the guest console; callers skip it while the
+    // device is folded, where display 0 is inactive.
+    void ApplyResizableDisplayConfig(uint32_t mode, bool update_ui_info) {
+        int cfg_w = 0, cfg_h = 0, cfg_dpi_x = 0, cfg_dpi_y = 0;
+        auto& gpu = ::goldfish::legacy::GetGoldfishGpu();
+        if (!gpu.GetDisplayConfig(static_cast<int>(mode), &cfg_w, &cfg_h, &cfg_dpi_x,
+                                  &cfg_dpi_y)) {
+            return;
+        }
+        gpu.SetDisplayActiveConfig(static_cast<int>(mode));
+        if (cfg_w <= 0 || cfg_h <= 0) {
+            return;
+        }
+        auto screen = GetDisplay(0);
+        if (!screen.ok()) {
+            return;
+        }
+        if (auto display = screen->lock()) {
+            display->SetDimensions(static_cast<uint32_t>(cfg_w), static_cast<uint32_t>(cfg_h));
+            if (update_ui_info) {
+                if (auto con = display->GetConsole()) {
+                    grpc_dpy_gfx_update_ui_info(con, cfg_w, cfg_h);
+                }
+            }
+        }
+    }
+
     template <typename Map>
     absl::StatusOr<std::weak_ptr<typename Map::mapped_type::element_type>> FindDisplayWeak(
             const Map& map, DisplayId display_id) const
@@ -533,15 +707,14 @@ class MultiDisplayImpl : public IMultiDisplay {
     }
 
     void NotifyDisplayRemoved(SharedDisplay display, DisplayId display_id) {
-        auto notify = [this, display = std::move(display), display_id]() {
-            display->Remove();
-            FireEvent(DisplayEvent{DisplayEvent::DeletedEvent{display_id}});
-        };
         if (loop_ != nullptr && !loop_->IsOnLoopThread()) {
-            loop_->Post(std::move(notify)).IgnoreError();
+            loop_->Post([display = std::move(display)] { display->Remove(); }).IgnoreError();
         } else {
-            notify();
+            display->Remove();
         }
+        // LoopBoundCallbackSource::FireEvent copies weak listeners immediately
+        // and posts onto `loop_` (FIFO after Remove() above) without capturing `this`.
+        FireEvent(DisplayEvent{DisplayEvent::DeletedEvent{display_id}});
     }
 
     EventLoop* const qemu_loop_;

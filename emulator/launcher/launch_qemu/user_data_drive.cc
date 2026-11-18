@@ -18,7 +18,11 @@
 
 #include <filesystem>
 #include <fstream>
+#include <optional>
+#include <string>
+#include <system_error>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
@@ -26,30 +30,16 @@
 #include "android/goldfish/avd.h"
 #include "android/goldfish/constants.h"
 #include "android/status/status_macros.h"
+#include "goldfish/adb/adbkey.h"
 #include "goldfish/file/file.h"
-#include "goldfish/file/storage_capacity.h"
+#include "goldfish/storage/storage_capacity.h"
 
 namespace android::goldfish {
 
 namespace fs = std::filesystem;
 
 namespace {
-bool hasFoldableUserdata(const Avd& avd) {
-    return avd.Hw().hw_sensor_hinge && avd.ApiLevel() >= kMinFoldableApiLevel;
-}
-
-std::optional<fs::path> getUserdataScratchDirectory(const Avd& avd) {
-    if (hasFoldableUserdata(avd)) {
-        return avd.GetContentPath() / "data";
-    } else {
-        return std::nullopt;
-    }
-}
-
-absl::StatusOr<fs::path> prepareUserdataSrcDirImpl(fs::path scratch_dir,
-                                                   const fs::path& init_data) {
-    LOG(INFO) << __func__ << ": init_data=" << init_data << ", scratch_dir=" << scratch_dir;
-
+absl::Status prepareFoldableConfigs(fs::path scratch_dir, const fs::path& init_data) {
     // API 35+ system images ship misc/pixel_9_pro_fold, while API 34 system
     // images only ship misc/pixel_fold (identical layout configuration).
     fs::path src_dir = init_data / "misc" / "pixel_9_pro_fold";
@@ -64,7 +54,6 @@ absl::StatusOr<fs::path> prepareUserdataSrcDirImpl(fs::path scratch_dir,
         }
     }
 
-    RETURN_IF_ERROR(base::file::rm_recursive(scratch_dir));
     const fs::path dst_dir = scratch_dir / "system";
     RETURN_IF_ERROR(base::file::mkdir_recursive(dst_dir, 0755));
 
@@ -77,30 +66,98 @@ absl::StatusOr<fs::path> prepareUserdataSrcDirImpl(fs::path scratch_dir,
                                                 dst_dir.string(), ": ", ec.message()));
     }
 
-    return scratch_dir;
+    return absl::OkStatus();
+}
+
+absl::Status prepareAdbkeys(const fs::path& scratch_dir, const UserPaths& user_paths) {
+    if (absl::StatusOr<std::string> key = ::goldfish::adb::ResolveHostAdbPublicKey(
+                user_paths.user_directory, user_paths.sdk_directory,
+                user_paths.is_shared_user_directory);
+        key.ok()) {
+        // Permissions match system/core/rootdir/init.usb.rc (mode 0750 for
+        // /data/misc/adb and 0640 for /data/misc/adb/adb_keys).
+        const fs::path guest_adb_dir = scratch_dir / "misc" / "adb";
+        RETURN_IF_ERROR(base::file::mkdir_recursive(guest_adb_dir, 0750));
+        RETURN_IF_ERROR(base::file::chmod(guest_adb_dir, 0750));
+
+        const fs::path guest_adb_key_path = guest_adb_dir / "adb_keys";
+        std::ofstream ofs(guest_adb_key_path, std::ios::out | std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            return absl::InternalError(
+                    absl::StrCat("Failed to open guest ADB key file for writing: ",
+                                 guest_adb_key_path.string()));
+        }
+        ofs << *key << '\n';
+        ofs.close();
+        if (!ofs) {
+            return absl::InternalError(absl::StrCat("Failed to write guest ADB key file: ",
+                                                    guest_adb_key_path.string()));
+        }
+        RETURN_IF_ERROR(base::file::chmod(guest_adb_key_path, 0640));
+        LOG(INFO) << "Successfully initialized " << guest_adb_key_path.string();
+    } else {
+        LOG(WARNING) << "No ADB public key available to pass to the guest (" << key.status()
+                     << "). Guest ADB connections may be unauthorized; resolve the issue "
+                        "and restart the emulator.";
+    }
+
+    return absl::OkStatus();
 }
 }  // namespace
 
 absl::StatusOr<std::optional<fs::path>> prepareUserdataSrcDir(const Avd& avd,
-                                                              const fs::path& init_data) {
-    if (init_data.empty() && !hasFoldableUserdata(avd)) {
-        return std::nullopt;
-    }
-    if (!base::file::is_dir(init_data)) {
-        return absl::InvalidArgumentError(absl::StrCat(
-                "data partition initialization path is not a directory: ", init_data.string()));
+                                                              const fs::path& init_data,
+                                                              const UserPaths& user_paths) {
+    const int avd_api_level = avd.ApiLevel();
+
+    bool needs_data_files = false;
+    bool needs_foldable_cfgs = false;
+
+    if (!init_data.empty()) {
+        if (!base::file::is_dir(init_data)) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                    "data partition initialization path is not a directory: ", init_data.string()));
+        }
+
+        needs_data_files = !base::file::exists(init_data / "empty_data_disk");
+        needs_foldable_cfgs = avd.Hw().hw_sensor_hinge && (avd_api_level >= kMinFoldableApiLevel);
     }
 
-    std::optional<fs::path> scratch_directory = getUserdataScratchDirectory(avd);
-    if (scratch_directory) {
-        return prepareUserdataSrcDirImpl(*std::move(scratch_directory), init_data);
-    } else if (base::file::exists(init_data / "empty_data_disk")) {
+    const bool needs_adb_key_files =
+            (avd_api_level > 0) && (avd_api_level < kAdbKeysInBootconfigApiLevel);
+
+    const bool needs_data_dir = needs_data_files || needs_adb_key_files || needs_foldable_cfgs;
+    if (!needs_data_dir) {
         return std::nullopt;
     }
 
-    LOG(WARNING) << "No empty_data_disk marker found but data dirs are not fully supported by this "
-                    "version of the emulator: data partition will be initialized empty";
-    return std::nullopt;
+    const fs::path scratch_dir = avd.GetContentPath() / "data.tmp";
+    RETURN_IF_ERROR(base::file::rm_recursive(scratch_dir));
+    RETURN_IF_ERROR(base::file::mkdir_recursive(scratch_dir, 0755));
+
+    absl::Cleanup cleanup_scratch = [&scratch_dir]() {
+        android::base::file::rm_recursive(scratch_dir).IgnoreError();
+    };
+
+    if (needs_data_files) {
+        RETURN_IF_ERROR(base::file::cp_recursive(init_data, scratch_dir, /*overwrite=*/true));
+    }
+
+    if (needs_adb_key_files) {
+        RETURN_IF_ERROR(prepareAdbkeys(scratch_dir, user_paths));
+    }
+
+    if (needs_foldable_cfgs) {
+        RETURN_IF_ERROR(prepareFoldableConfigs(scratch_dir, init_data));
+    }
+
+    const fs::path data_dir = avd.GetContentPath() / "data";
+    RETURN_IF_ERROR(base::file::rm_recursive(data_dir));
+    RETURN_IF_ERROR(
+            android::base::file::mv_file(scratch_dir, data_dir, /*fallback_to_copy_rm=*/false));
+
+    std::move(cleanup_scratch).Cancel();
+    return data_dir;
 }
 
 }  // namespace android::goldfish

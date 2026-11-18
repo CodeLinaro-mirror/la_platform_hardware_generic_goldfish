@@ -58,6 +58,7 @@
 #include "goldfish/grpc/grpc_key_utils.h"
 #include "goldfish/grpc/v2/v2_services.h"
 #include "goldfish/modem_simulator/modem_simulator_client.h"
+#include "goldfish/netsim/netsim_modem_client.h"
 #include "goldfish/tools/aemu_version.h"
 
 // clang-format off
@@ -107,6 +108,7 @@ struct GrpcConfig {
     bool enable_embedded{false};
     bool use_token{false};
     bool use_jwt{false};
+    bool netsim_modem{false};
     int idle_timeout{0};
     int port{0};
     int modem_simulator_port{0};
@@ -130,7 +132,8 @@ static_assert(std::is_standard_layout_v<GrpcDev>);
 #define GRPC_DEV(obj) OBJECT_CHECK(GrpcDev, (obj), TYPE_GRPC)
 
 std::vector<std::shared_ptr<::grpc::Service>> CreateServices(avd::AvdUniverse& avd_universe,
-                                                             int modem_simulator_port) {
+                                                             int modem_simulator_port,
+                                                             bool netsim_modem) {
     std::vector<std::shared_ptr<::grpc::Service>> services;
 
     auto* vm_operations = &avd_universe.GetVmOperations();
@@ -155,9 +158,25 @@ std::vector<std::shared_ptr<::grpc::Service>> CreateServices(avd::AvdUniverse& a
     if (modem_simulator_port > 0) {
         services.emplace_back(
                 std::make_shared<::android::emulation::control::incubating::ModemServiceImpl>(
-                        std::make_unique<ModemSimulatorClient>(modem_simulator_port)));
+                        std::make_unique<ModemSimulatorClient>(modem_simulator_port),
+                        goldfish::avd::globalEventLoop()));
+    } else if (netsim_modem && !avd_universe.GetNetsimEndpoint().empty()) {
+        services.emplace_back(
+                std::make_shared<::android::emulation::control::incubating::ModemServiceImpl>(
+                        std::make_unique<::goldfish::netsim::NetsimModemClient>(
+                                avd_universe.Props().avd_display_name),
+                        goldfish::avd::globalEventLoop()));
+    } else if (netsim_modem) {
+        LOG(WARNING) << "Skipping gRPC ModemService registration for AVD '"
+                     << avd_universe.Props().avd_display_name
+                     << "': netsim_modem=true, but no netsimd endpoint is available. Verify that "
+                        "netsimd started successfully and '-no-netsim' is not set.";
     } else {
-        LOG(WARNING) << "No valid modem_simulator_port. Not enabling gRPC ModemService.";
+        LOG(WARNING) << "Skipping gRPC ModemService registration: modem_simulator_port="
+                     << modem_simulator_port
+                     << " (expected > 0) and netsim_modem=false. Ensure cellular emulation is "
+                        "enabled (omit '-no-netsim' and '-no-netsim-modem') if ModemService RPCs "
+                        "are needed.";
     }
 
     for (const auto& webrtc_service : WebrtcGetServices()) {
@@ -199,6 +218,11 @@ CreateInterceptors(bool enable_logging, int idle_timeout) {
 
 bool IsLocalAddress(const std::string& addr) {
     return addr == "[::1]" || addr == "127.0.0.1" || addr == "localhost";
+}
+
+void GrpcSetNetsimModem(Object* obj, bool v, Error** /*errp*/) {
+    GrpcDev* grpc_device = GRPC_DEV(obj);
+    grpc_device->config->netsim_modem = v;
 }
 
 struct PortRes {
@@ -495,7 +519,8 @@ void grpc_realize(DeviceState* dev, Error** errp) {
     auto credentials = CreateCredentials(*cred_conf, is_local_address);
 
     avd::AvdUniverse& avd_universe = goldfish::avd::GetAvd();
-    config->grpc_services = CreateServices(avd_universe, config->modem_simulator_port);
+    config->grpc_services =
+            CreateServices(avd_universe, config->modem_simulator_port, config->netsim_modem);
     auto interceptors = CreateInterceptors(config->enable_logging, config->idle_timeout);
 
     ::grpc::ServerBuilder builder;
@@ -714,6 +739,10 @@ void grpc_class_init(ObjectClass* oc, const void* data) {
 
     // TODO should this be done on instance realization rather than setup?
     grpc_display_register();
+
+    object_class_property_add_bool(oc, "netsim_modem", nullptr, GrpcSetNetsimModem);
+    object_class_property_set_description(
+            oc, "netsim_modem", "Enable gRPC ModemService backed by netsimd's CellService.");
 
     DeviceClass* dc = DEVICE_CLASS(oc);
     dc->realize = grpc_realize;
