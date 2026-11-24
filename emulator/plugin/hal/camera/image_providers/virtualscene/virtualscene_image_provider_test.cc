@@ -26,6 +26,7 @@
 #include "android/base/bazel_info.h"
 #include "android/goldfish/fake_hardware_config.h"
 #include "goldfish/camera_image_providers/virtualscene/virtualscene.h"
+#include "goldfish/file/file.h"
 #include "goldfish/sensors/physical_model.h"
 #include "goldfish/system/testing/fake_clocks.h"
 
@@ -131,8 +132,12 @@ TEST(VirtualsceneImageProvider, CreateStartCaptureStopMultiStream) {
     fs::create_directories(targetDir.parent_path());
     fs::create_directory_symlink(objRunfile.parent_path(), targetDir);
 
-    const fs::path vulkanDir =
-            ::android::base::Bazel::RunfilesPath("goldfish+/emulator/libs/ver/lib64/vulkan");
+    const fs::path lvpIcd = ::android::base::Bazel::RunfilesPath(
+            "goldfish+/emulator/libs/ver/lib64/vulkan/lvp_icd.json");
+    const fs::path vulkanDir = ::android::base::file::exists(lvpIcd)
+                                       ? lvpIcd.parent_path()
+                                       : fs::path(::android::base::Bazel::RunfilesPath(
+                                                 "goldfish+/emulator/libs/ver/lib64/vulkan"));
     ASSERT_TRUE(ver_initialize({tempRoot}, vulkanDir));
 
     system::testing::FakeVirtualClock virtualClock;
@@ -406,7 +411,7 @@ TEST(VirtualsceneImageProvider, Capture2DImageFile_RotatesAccordingToDeviceOrien
     const fs::path posterRunfile = ::android::base::Bazel::RunfilesPath(
             "goldfish_prebuilts_common+/virtualscene/Toren1BD/poster.png");
     ASSERT_TRUE(fs::exists(posterRunfile));
-    ASSERT_TRUE(ver_initialize({posterRunfile.parent_path()}));
+    ASSERT_TRUE(ver_initialize({posterRunfile.parent_path()}, {}));
 
     system::testing::FakeVirtualClock virtualClock;
     sensors::PhysicalModel physicalModel(android::goldfish::FakeHardwareConfig::GetHwConfig(),
@@ -485,7 +490,7 @@ TEST(VirtualsceneImageProvider, SharesScaledFramebufferAcrossMultiStreamSession)
     const fs::path posterRunfile = ::android::base::Bazel::RunfilesPath(
             "goldfish_prebuilts_common+/virtualscene/Toren1BD/poster.png");
     ASSERT_TRUE(fs::exists(posterRunfile));
-    ASSERT_TRUE(ver_initialize({posterRunfile.parent_path()}));
+    ASSERT_TRUE(ver_initialize({posterRunfile.parent_path()}, {}));
 
     system::testing::FakeVirtualClock virtualClock;
     sensors::PhysicalModel physicalModel(android::goldfish::FakeHardwareConfig::GetHwConfig(),

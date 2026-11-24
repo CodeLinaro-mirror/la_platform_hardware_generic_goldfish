@@ -48,6 +48,20 @@ class MFVideoEncoderH264Test {
         absl::MutexLock lock(&encoder.mutex_);
         return encoder.input_buffer_.Get();
     }
+
+    static void ConfigureOutputStream(MFVideoEncoderH264& encoder, int width, int height,
+                                      DWORD flags, DWORD min_size) {
+        absl::MutexLock lock(&encoder.mutex_);
+        encoder.codec_settings_.width = static_cast<uint16_t>(width);
+        encoder.codec_settings_.height = static_cast<uint16_t>(height);
+        encoder.output_stream_info_.dwFlags = flags;
+        encoder.output_stream_info_.cbSize = min_size;
+    }
+
+    static HRESULT AllocateOutput(MFVideoEncoderH264& encoder) {
+        absl::MutexLock lock(&encoder.mutex_);
+        return encoder.AllocateOutputBuffers();
+    }
 };
 
 namespace {
@@ -74,7 +88,7 @@ void BmPrepareInputSampleReused(benchmark::State& state) {
     const int height = static_cast<int>(state.range(1));
     const uint32_t nv12_bytes = CalculateNV12BufferSize(width, height);
 
-    MFVideoEncoderH264 encoder;
+    MFVideoEncoderH264 encoder(webrtc::SdpVideoFormat("H264"));
     if (FAILED(MFVideoEncoderH264Test::AllocateInput(encoder, width, height))) {
         state.SkipWithError("Failed to pre-allocate Media Foundation input sample/buffer");
         return;
@@ -98,7 +112,7 @@ void BmPrepareInputSamplePerFrameAllocBaseline(benchmark::State& state) {
     const int height = static_cast<int>(state.range(1));
     const uint32_t nv12_bytes = CalculateNV12BufferSize(width, height);
 
-    MFVideoEncoderH264 encoder;
+    MFVideoEncoderH264 encoder(webrtc::SdpVideoFormat("H264"));
     if (FAILED(MFVideoEncoderH264Test::AllocateInput(encoder, width, height))) {
         state.SkipWithError("Failed to initialize Media Foundation");
         return;
@@ -154,7 +168,7 @@ void BmPrepareInputSampleNv12Direct(benchmark::State& state) {
     const int height = static_cast<int>(state.range(1));
     const uint32_t nv12_bytes = CalculateNV12BufferSize(width, height);
 
-    MFVideoEncoderH264 encoder;
+    MFVideoEncoderH264 encoder(webrtc::SdpVideoFormat("H264"));
     if (FAILED(MFVideoEncoderH264Test::AllocateInput(encoder, width, height))) {
         state.SkipWithError("Failed to pre-allocate Media Foundation input sample/buffer");
         return;
@@ -178,7 +192,7 @@ void BmPrepareInputSampleNv12ViaToI420Baseline(benchmark::State& state) {
     const int height = static_cast<int>(state.range(1));
     const uint32_t nv12_bytes = CalculateNV12BufferSize(width, height);
 
-    MFVideoEncoderH264 encoder;
+    MFVideoEncoderH264 encoder(webrtc::SdpVideoFormat("H264"));
     if (FAILED(MFVideoEncoderH264Test::AllocateInput(encoder, width, height))) {
         state.SkipWithError("Failed to pre-allocate Media Foundation input sample/buffer");
         return;
@@ -223,6 +237,87 @@ BENCHMARK(BmPrepareInputSampleNv12ViaToI420Baseline)
         ->Args({1920, 1080})
         ->Args({3840, 2160})
         ->Unit(benchmark::kMicrosecond);
+
+void BmAllocateOutputBuffersMftProvidesSamples(benchmark::State& state) {
+    const int width = static_cast<int>(state.range(0));
+    const int height = static_cast<int>(state.range(1));
+
+    MFVideoEncoderH264 encoder(webrtc::SdpVideoFormat("H264"));
+    MFVideoEncoderH264Test::ConfigureOutputStream(
+            encoder, width, height, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, /*min_size=*/0);
+
+    for (auto _ : state) {
+        HRESULT hr = MFVideoEncoderH264Test::AllocateOutput(encoder);
+        benchmark::DoNotOptimize(hr);
+    }
+
+    state.counters["output_buf_bytes"] = benchmark::Counter(0.0);
+}
+
+void BmAllocateOutputBuffersUnconditionalBaseline(benchmark::State& state) {
+    const int width = static_cast<int>(state.range(0));
+    const int height = static_cast<int>(state.range(1));
+    const uint32_t nv12_bytes = CalculateNV12BufferSize(width, height);
+    const uint32_t buffer_size = (nv12_bytes > 1048576U) ? nv12_bytes : 1048576U;
+
+    MFVideoEncoderH264 encoder(webrtc::SdpVideoFormat("H264"));
+
+    for (auto _ : state) {
+        ComPtr<IMFSample> sample;
+        ComPtr<IMFMediaBuffer> media_buffer;
+        MFCreateSample(&sample);
+        MFCreateMemoryBuffer(buffer_size, &media_buffer);
+        sample->AddBuffer(media_buffer.Get());
+        benchmark::DoNotOptimize(sample.Get());
+    }
+
+    state.counters["output_buf_bytes"] =
+            benchmark::Counter(static_cast<double>(buffer_size), benchmark::Counter::kDefaults,
+                               benchmark::Counter::OneK::kIs1024);
+}
+
+BENCHMARK(BmAllocateOutputBuffersMftProvidesSamples)
+        ->Args({1280, 720})
+        ->Args({1920, 1080})
+        ->Args({3840, 2160})
+        ->Unit(benchmark::kNanosecond);
+
+BENCHMARK(BmAllocateOutputBuffersUnconditionalBaseline)
+        ->Args({1280, 720})
+        ->Args({1920, 1080})
+        ->Args({3840, 2160})
+        ->Unit(benchmark::kNanosecond);
+
+void BmAllocateOutputBuffersStreamChangeReused(benchmark::State& state) {
+    const int width = static_cast<int>(state.range(0));
+    const int height = static_cast<int>(state.range(1));
+    const uint32_t nv12_bytes = CalculateNV12BufferSize(width, height);
+    const uint32_t buffer_size = (nv12_bytes > 1048576U) ? nv12_bytes : 1048576U;
+
+    MFVideoEncoderH264 encoder(webrtc::SdpVideoFormat("H264"));
+    MFVideoEncoderH264Test::ConfigureOutputStream(encoder, width, height, /*flags=*/0,
+                                                  /*min_size=*/0);
+    if (FAILED(MFVideoEncoderH264Test::AllocateOutput(encoder))) {
+        state.SkipWithError("Failed to pre-allocate Media Foundation output sample/buffer");
+        return;
+    }
+
+    for (auto _ : state) {
+        HRESULT hr = MFVideoEncoderH264Test::AllocateOutput(encoder);
+        benchmark::DoNotOptimize(hr);
+    }
+
+    state.counters["peak_output_buf_bytes"] =
+            benchmark::Counter(static_cast<double>(buffer_size), benchmark::Counter::kDefaults,
+                               benchmark::Counter::OneK::kIs1024);
+    state.counters["per_change_alloc_bytes"] = benchmark::Counter(0.0);
+}
+
+BENCHMARK(BmAllocateOutputBuffersStreamChangeReused)
+        ->Args({1280, 720})
+        ->Args({1920, 1080})
+        ->Args({3840, 2160})
+        ->Unit(benchmark::kNanosecond);
 
 }  // namespace
 }  // namespace goldfish::videobridge

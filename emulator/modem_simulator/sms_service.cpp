@@ -286,27 +286,20 @@ void SmsService::HandleSendSMSPDU(const Client& client, std::string& command) {
     port = std::stoi(phone_number);
   }
 
+  bool is_remote_port =
+      port >= kRemotePortRange.first && port <= kRemotePortRange.second;
   if (phone_number == "") {  /* Phone number unknown */
     LOG(ERROR) << "Failed to get phone number form address";
     client.SendCommandResponse(kCmsErrorSCAddressUnknown);
     return;
-  } else if (port >= kRemotePortRange.first &&
-             port <= kRemotePortRange.second) {
-    auto remote_host_port = std::to_string(port);
-    if (GetHostId() == remote_host_port) {  // Send SMS to local host port
-      thread_looper_->Post(
-          makeSafeCallback<SmsService>(
-              this,
-              [&sms_pdu](SmsService* me) { me->HandleReceiveSMS(sms_pdu); }),
-          std::chrono::seconds(1));
-    } else {  // Send SMS to remote host port
-      SendSmsToRemote(remote_host_port, sms_pdu);
-    }
-  } else if (sim_service_ && phone_number == sim_service_->GetPhoneNumber()) {
-    /* Local phone number */
+  } else if (is_remote_port && GetHostId() != std::to_string(port)) {
+    // Send SMS to remote host port
+    SendSmsToRemote(std::to_string(port), sms_pdu);
+  } else if (is_remote_port ||
+             (sim_service_ && phone_number == sim_service_->GetPhoneNumber())) {
+    // Send SMS to local host port or local phone number
     thread_looper_->Post(
-        makeSafeCallback<SmsService>(
-            this, [sms_pdu](SmsService* me) { me->HandleReceiveSMS(sms_pdu); }),
+        makeSafeCallback(this, &SmsService::HandleReceiveSMS, sms_pdu),
         std::chrono::seconds(1));
   } /* else pretend send SMS success */
 
@@ -317,12 +310,9 @@ void SmsService::HandleSendSMSPDU(const Client& client, std::string& command) {
   client.SendCommandResponse(responses);
 
   if (sms_pdu.IsNeededStatuReport()) {
-    int ref = message_reference_;
     thread_looper_->Post(
-        makeSafeCallback<SmsService>(this,
-                                     [sms_pdu, ref](SmsService* me) {
-                                       me->HandleSMSStatuReport(sms_pdu, ref);
-                                     }),
+        makeSafeCallback(this, &SmsService::HandleSMSStatuReport, sms_pdu,
+                         message_reference_),
         std::chrono::seconds(1));
   }
 }
@@ -379,10 +369,6 @@ void SmsService::HandleReceiveRemoteSMS(const Client& /*client*/, std::string& c
     LOG(ERROR) << "Failed to decode PDU";
     return;
   }
-  pdu = sms_pdu.CreatePDU();
-  if (pdu != "") {
-    SendUnsolicitedCommand("+CMT: 0");
-    SendUnsolicitedCommand(pdu);
-  }
+  HandleReceiveSMS(sms_pdu);
 }
 }  // namespace cuttlefish

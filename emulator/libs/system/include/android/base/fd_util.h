@@ -14,10 +14,22 @@
 
 #pragma once
 
+#include <cstdint>
+
+#include "absl/status/status.h"
+
 namespace android::base {
+
+inline constexpr uint64_t kDefaultMinOpenFiles = 4096;
 
 // Mark all file descriptors (except stdin, stdout, stderr) as close-on-exec.
 // On Windows, this sets the HANDLE_FLAG_INHERIT to 0 for all CRT file descriptors.
 void SetAllFdsCloexec();
+
+// Raises the process soft open file descriptor limit (RLIMIT_NOFILE) to at
+// least `min_open_files` (clamped to the hard limit `rlim_max` when finite).
+// Returns OkStatus() without changes if the current soft limit already meets or
+// exceeds `min_open_files`, or on platforms without RLIMIT_NOFILE (Windows).
+absl::Status RaiseFileDescriptorLimit(uint64_t min_open_files = kDefaultMinOpenFiles);
 
 }  // namespace android::base

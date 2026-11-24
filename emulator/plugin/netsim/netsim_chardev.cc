@@ -12,13 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "goldfish/netsim/netsim_chardev.h"
+
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "absl/base/internal/endian.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/synchronization/mutex.h"
 
 extern "C" {
 // clang-format off
@@ -26,6 +33,7 @@ extern "C" {
 #include "qemu/osdep.h"
 #include "qemu/main-loop.h"
 #include "chardev/char.h"
+#include "migration/snapshot.h"
 #include "qapi/error.h"
 #include "qapi/visitor.h"
 #include "qemu/error-report.h"
@@ -140,8 +148,7 @@ class UwbProtocol : public FramedProtocol {
 
   protected:
     size_t ParsePayloadLength(const std::vector<uint8_t>& header) const override {
-        uint8_t message_type =
-                (header[0] & UCI_MESSAGE_TYPE_MASK) >> UCI_MESSAGE_TYPE_SHIFT;
+        uint8_t message_type = (header[0] & UCI_MESSAGE_TYPE_MASK) >> UCI_MESSAGE_TYPE_SHIFT;
         if (message_type == UCI_MESSAGE_TYPE_DATA) {
             return absl::little_endian::Load16(&header[2]);
         }
@@ -316,13 +323,44 @@ struct NetsimChardevState {
     template <typename ProtocolFactory>
     NetsimChardevState(Object* obj, ProtocolFactory&& make_protocol)
             : incoming_bh(goldfish::qemu::MakeQemuBh(&netsim_chardev_bh, obj))
-            , protocol(make_protocol(parser_packet_queue)) {}
+            , protocol(make_protocol(parser_packet_queue)) {
+        DCHECK(bql_locked());
+        snapshot_progress_entry = add_snapshot_progress_handler(&OnSnapshotProgress, this);
+    }
+
+    ~NetsimChardevState() {
+        if (snapshot_progress_entry != nullptr) {
+            DCHECK(bql_locked());
+            del_snapshot_progress_handler(snapshot_progress_entry);
+        }
+        // `transport` points back to `this` (via `nc->state` in its recv callback),
+        // which is why we need to `.reset()` it explicitly before destroying
+        // `incoming_mutex` and `incoming_packet`.
+        transport.reset();
+    }
+
+    static void OnSnapshotProgress(void* opaque, const QemuSnapshotProgress* progress) {
+        if (progress == nullptr || progress->operation != QEMU_SNAPSHOT_OP_LOAD) {
+            return;
+        }
+        auto* state = static_cast<NetsimChardevState*>(opaque);
+        if (progress->phase == QEMU_SNAPSHOT_PHASE_COMPLETED) {
+            state->pending_snapshot_reset = true;
+        } else if (progress->phase == QEMU_SNAPSHOT_PHASE_PREPARING ||
+                   progress->phase == QEMU_SNAPSHOT_PHASE_FAILED) {
+            state->pending_snapshot_reset = false;
+        }
+    }
 
     const goldfish::qemu::QEMUBHPtr incoming_bh;
     std::vector<Packet> parser_packet_queue;
     const std::unique_ptr<Protocol> protocol;
     std::unique_ptr<PacketTransport> transport;
-    std::unique_ptr<Packet> incoming_packet;
+    std::unique_ptr<Packet> incoming_packet ABSL_GUARDED_BY(incoming_mutex);
+    absl::Mutex incoming_mutex;
+    QemuSnapshotProgressEntry* snapshot_progress_entry = nullptr;
+    // Stays armed until the next frontend open, which may be well after the load.
+    bool pending_snapshot_reset = false;
 };
 
 struct NetsimChardev {
@@ -370,66 +408,81 @@ int netsim_chardev_write(Chardev* chr, const uint8_t* buf, int len) {
 void netsim_chardev_set_fe_open(Chardev* chr, int fe_open) {
     auto* nc = NETSIM_CHARDEV(chr);
     auto* state = nc->state;
-    if (state->transport) {
-        if (fe_open) {
-            VLOG(1) << "NETSIM chardev: transport already exists, destroying old one first: "
-                    << chr->label;
-        } else {
-            VLOG(1) << "NETSIM chardev: frontend disconnected: " << chr->label;
-        }
-        state->transport.reset();
-    }
-
     if (!fe_open) {
+        VLOG(1) << "NETSIM chardev: frontend disconnected: " << chr->label;
+        state->protocol->reset();
+        std::unique_ptr<Packet> dropped_packet;
+        {
+            const absl::MutexLock lock(state->incoming_mutex);
+            dropped_packet = std::move(state->incoming_packet);
+            if (dropped_packet && state->incoming_bh) {
+                qemu_bh_cancel(state->incoming_bh.get());
+            }
+        }
+        if (dropped_packet) {
+            if (state->transport) {
+                state->transport->next_recv();
+            }
+        }
         qemu_chr_be_event(chr, CHR_EVENT_CLOSED);
         return;
     }
 
-    VLOG(1) << "NETSIM chardev: frontend connected, sending reset: " << chr->label;
-    state->transport = CreatePacketTransport([nc](Packet& packet) {
-        if (nc->state->incoming_packet) {
-            // This shouldn't happen because we always return false from this lambda and
-            // only call next_recv() once the last incoming_packet has been cleared.
-            DCHECK(false) << "A new packet arrived from Netsim while the previous "
-                             "packet is still pending delivery on QEMU's main loop. "
-                             "Dropping the new packet to preserve flow control.";
+    if (!state->transport) {
+        VLOG(1) << "NETSIM chardev: frontend connected, initializing transport: " << chr->label;
+        state->transport = CreatePacketTransport([nc](Packet& packet) {
+            const absl::MutexLock lock(nc->state->incoming_mutex);
+            if (nc->state->incoming_packet) {
+                // This shouldn't happen because we always return false from this lambda and
+                // only call next_recv() once the last incoming_packet has been cleared.
+                DCHECK(false) << "A new packet arrived from Netsim while the previous "
+                                 "packet is still pending delivery on QEMU's main loop. "
+                                 "Dropping the new packet to preserve flow control.";
+                return false;
+            }
+            nc->state->incoming_packet = std::make_unique<Packet>(std::move(packet));
+            if (nc->state->incoming_bh) {
+                qemu_bh_schedule(nc->state->incoming_bh.get());
+            }
             return false;
+        });
+
+        if (auto status = state->transport->initialize(state->protocol->chip_info());
+            !status.ok()) {
+            error_printf("failed to initialize netsim transport %s: %s", chr->label,
+                         status.ToString().c_str());
+            state->transport.reset();
+            return;
         }
-        nc->state->incoming_packet = std::make_unique<Packet>(std::move(packet));
-        if (nc->state->incoming_bh) {
-            qemu_bh_schedule(nc->state->incoming_bh.get());
-        }
-        return false;
-    });
+    }
 
     // TODO maybe connect in background
     // TODO maybe reconnect - ondone callback and then call initialize again (also send reset to
     // guest).
     state->protocol->reset();
 
-    if (auto status = state->transport->initialize(state->protocol->chip_info()); !status.ok()) {
-        error_printf("failed to initialize netsim transport %s: %s", chr->label,
-                     status.ToString().c_str());
-        state->transport.reset();
-        return;
-    }
-
     qemu_chr_be_event(chr, CHR_EVENT_OPENED);
 
-    // Send reset sequence to guest.
-    state->protocol->reset_guest(chr);
+    if (std::exchange(state->pending_snapshot_reset, false)) {
+        state->protocol->reset_guest(chr);
+    }
 }
 
 void netsim_chardev_bh(void* obj) {
     auto* nc = NETSIM_CHARDEV(obj);
-    if (!nc->state->incoming_packet) {
+    std::unique_ptr<Packet> packet;
+    {
+        const absl::MutexLock lock(nc->state->incoming_mutex);
+        packet = std::move(nc->state->incoming_packet);
+    }
+    if (!packet) {
         DCHECK(false)
                 << "Netsim chardev bottom half execution was scheduled on QEMU's main loop, but no "
                    "incoming packet buffer was found. Skipping packet transmission.";
         return;
     }
     auto* chr = CHARDEV(obj);
-    nc->state->protocol->netsim_to_guest_packet(chr, std::move(nc->state->incoming_packet));
+    nc->state->protocol->netsim_to_guest_packet(chr, std::move(packet));
     if (nc->state->transport) {
         nc->state->transport->next_recv();
     }
@@ -459,6 +512,7 @@ void NetsimChardevInstanceInit(Object* obj) {
 void netsim_chardev_instance_finalize(Object* obj) {
     NetsimChardev* nc = NETSIM_CHARDEV(obj);
     delete nc->state;
+    nc->state = nullptr;
 }
 
 void netsim_chardev_class_init(ObjectClass* oc, const void* data) {

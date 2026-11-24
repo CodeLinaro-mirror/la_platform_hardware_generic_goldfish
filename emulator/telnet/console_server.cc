@@ -141,11 +141,13 @@ class ConsoleServer::Connection : public std::enable_shared_from_this<ConsoleSer
 };
 
 ConsoleServer::ConsoleServer(AsyncSocketFactory& factory, EventLoop* main_loop, Endpoint endpoint,
-                             std::shared_ptr<LineCommandHandler> handler)
+                             std::shared_ptr<LineCommandHandler> handler,
+                             size_t max_active_sessions)
         : factory_(factory)
         , main_loop_(main_loop)
         , endpoint_(std::move(endpoint))
-        , handler_(std::move(handler)) {}
+        , handler_(std::move(handler))
+        , max_active_sessions_(max_active_sessions) {}
 
 absl::Status ConsoleServer::Start() {
     LOG(INFO) << "Starting emulator console server on " << goldfish::network::ToString(endpoint_);
@@ -247,16 +249,53 @@ absl::Status ConsoleServer::Stop(absl::Duration timeout) {
 }
 
 EventLoop* ConsoleServer::ProvideLoopForConnection(Endpoint remote) {
+    {
+        const absl::MutexLock lock(mutex_);
+        if (active_sessions_.size() + pending_loops_.size() >= max_active_sessions_) {
+            LOG(WARNING) << "Rejected incoming telnet console connection from "
+                         << goldfish::network::ToString(remote) << " on "
+                         << goldfish::network::ToString(endpoint_)
+                         << ": maximum active session limit (" << max_active_sessions_
+                         << ") reached (" << active_sessions_.size() << " active, "
+                         << pending_loops_.size()
+                         << " pending). Close unused telnet console connections and retry.";
+            return nullptr;
+        }
+    }
+
     VLOG(2) << "Allocating new thread loop for incoming connection from "
             << goldfish::network::ToString(remote);
     auto libuv_loop = goldfish::async::LibuvEventLoop::Create("ConsoleServerLoop");
     auto thread_loop = ThreadedEventLoop::Create(std::move(libuv_loop));
+    if (!thread_loop) {
+        LOG(WARNING) << "Rejected incoming telnet console connection from "
+                     << goldfish::network::ToString(remote) << " on "
+                     << goldfish::network::ToString(endpoint_)
+                     << ": failed to start per-session event loop thread. Close unused telnet "
+                        "console connections or free host OS file descriptors/threads and retry.";
+        return nullptr;
+    }
     auto* loop_ptr = thread_loop.get();
 
-    const absl::MutexLock lock(mutex_);
-    auto [it, inserted] = pending_loops_.try_emplace(
-            loop_ptr, PendingLoopInfo{.loop = std::move(thread_loop), .remote = std::move(remote)});
-    DCHECK(inserted) << "Duplicate loop pointer in pending_loops_: " << loop_ptr;
+    std::unique_ptr<ThreadedEventLoop> rejected_loop;
+    {
+        const absl::MutexLock lock(mutex_);
+        if (active_sessions_.size() + pending_loops_.size() >= max_active_sessions_) {
+            LOG(WARNING) << "Rejected incoming telnet console connection from "
+                         << goldfish::network::ToString(remote) << " on "
+                         << goldfish::network::ToString(endpoint_)
+                         << ": maximum active session limit (" << max_active_sessions_
+                         << ") reached (" << active_sessions_.size() << " active, "
+                         << pending_loops_.size()
+                         << " pending). Close unused telnet console connections and retry.";
+            rejected_loop = std::move(thread_loop);
+            return nullptr;
+        }
+        auto [it, inserted] = pending_loops_.try_emplace(
+                loop_ptr,
+                PendingLoopInfo{.loop = std::move(thread_loop), .remote = std::move(remote)});
+        DCHECK(inserted) << "Duplicate loop pointer in pending_loops_: " << loop_ptr;
+    }
     return loop_ptr;
 }
 

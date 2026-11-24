@@ -13,6 +13,9 @@
 // limitations under the License.
 #pragma once
 
+#include <cstddef>
+#include <string_view>
+
 namespace android::goldfish {
 
 // TODO(b/579556831): Finish end-to-end verification for API 25 quickboot
@@ -24,9 +27,41 @@ constexpr int kMinSupportedApiLevel = 24;
 // goldfish-events ("qwerty2", ACPI GFSH0002) SysBus device.
 constexpr int kVirtioInputMinApiLevel = 29;
 
+// Minimum Android API level whose system image ships MultiDisplayService
+// (com.android.emulator.multidisplay) and enables MultiDisplay in
+// advancedFeatures.ini.
+constexpr int kMinMultiDisplayApiLevel = 30;
+
+// Minimum Android API level where adb keys are delivered through bootconfig.
+constexpr int kAdbKeysInBootconfigApiLevel = 31;
+
+// Minimum Android API level where virtio-vsock is available and used by adbd
+// and vendor HALs. Earlier APIs (API 24-30) disable virtio-vsock and use
+// goldfish_pipe ("pipe:qemud:adb:<port>") for ADB.
+constexpr int kVirtioVsockMinApiLevel = 31;
+
 // Minimum Android API level with dual-screen foldable support
 // (SupportPixelFold, HWC external foldable display, and misc/pixel_fold data).
 constexpr int kMinFoldableApiLevel = 34;
+
+// Minimum Android API level with resizable AVD support (hw.resizable.configs:
+// HWC multi-configs on display 0 and display mode switches). Below it the
+// resizable configs are ignored and the AVD boots as a fixed hw.lcd display.
+constexpr int kMinResizableApiLevel = 34;
+
+// Minimum Android API level whose system image knows the DESKTOP resizable
+// mode (hw.resizable.configs id 3). Older images were built against the
+// classic emulator, which only registers the PHONE, FOLDABLE and TABLET
+// configs with the guest (its PRESET_SIZE_MAX is 3 and it ignores desktop),
+// and their SurfaceFlinger mode table is sized and indexed accordingly
+// (guest mode = 2 - mode): offering a 4th config confuses the guest's mode
+// selection. Below this level the desktop config is dropped.
+constexpr int kMinResizableDesktopModeApiLevel = 37;
+
+// Whether a resizable AVD of `api_level` gets the DESKTOP mode.
+constexpr bool SupportsResizableDesktopMode(int api_level) {
+    return api_level >= kMinResizableDesktopModeApiLevel;
+}
 
 // Minimum Android API level where virtio-gpu (minigbm/gfxstream) and modern
 // virtio devices replace legacy goldfish_pipe, goldfish_sync, and
@@ -53,6 +88,38 @@ constexpr int kNetsimModemMinApiLevel = 37;
 // `Avd::ApiLevel()`.
 constexpr bool UseNetsimModem(bool no_netsim_modem_opt, int api_level) {
     return !no_netsim_modem_opt && api_level >= kNetsimModemMinApiLevel;
+}
+
+// Android 37.2 (26Q4) SDK zips omit vendor-build.prop, so ro.vendor.uwb.dev
+// is missing. Pre-cut 37.2 builds in 260804-260820 (including 37.2_r04
+// CP41.260814.003.B1) expect virtconsole (/dev/hvc2); 260821+ switched to
+// /dev/uwb0, and earlier 26Q4 builds were 37.1, so dates outside
+// [260804, 260821) fall through to virtserialport.
+constexpr bool UseUwbVirtserialport(std::string_view vendor_uwb_dev, std::string_view sdk_full,
+                                    std::string_view build_id) {
+    if (!vendor_uwb_dev.empty()) {
+        return vendor_uwb_dev == "/dev/uwb0";
+    }
+    if (sdk_full != "37.2") {
+        return false;
+    }
+    const std::size_t dot = build_id.find('.');
+    if (dot == std::string_view::npos) {
+        return true;
+    }
+    const std::string_view rest = build_id.substr(dot + 1);
+    const std::string_view date = rest.substr(0, rest.find('.'));
+    if (date.size() != 6) {
+        return true;
+    }
+    int yymmdd = 0;
+    for (const char c : date) {
+        if (c < '0' || c > '9') {
+            return true;
+        }
+        yymmdd = yymmdd * 10 + (c - '0');
+    }
+    return yymmdd < 260804 || yymmdd >= 260821;
 }
 
 }  // namespace android::goldfish

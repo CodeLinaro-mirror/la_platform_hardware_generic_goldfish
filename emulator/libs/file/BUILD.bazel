@@ -5,7 +5,6 @@ cc_library(
     name = "file",
     srcs = [
         "file.cc",
-        "storage_capacity.cc",
     ] + select({
         "@platforms//os:windows": ["file_atomic_win.cc"],
         "//conditions:default": ["file_atomic_posix.cc"],
@@ -13,15 +12,7 @@ cc_library(
     hdrs = [
         "include/goldfish/file/file.h",
         "include/goldfish/file/file_atomic.h",
-        "include/goldfish/file/storage_capacity.h",
     ],
-    implementation_deps = select({
-        "@platforms//os:windows": [],
-        "//conditions:default": [
-            ":posix_fd_io",
-            ":scoped_fd",
-        ],
-    }),
     includes = ["include"],
     linkopts = select({
         "@platforms//os:windows": ["-DEFAULTLIB:advapi32.lib"],
@@ -32,6 +23,7 @@ cc_library(
     deps = [
         "//emulator/libs/base",
         "//emulator/libs/status_macros",
+        "//emulator/libs/storage",
         "//emulator/libs/system:eintr_wrapper",
         "@abseil-cpp//absl/algorithm:container",
         "@abseil-cpp//absl/log",
@@ -46,6 +38,13 @@ cc_library(
             "@aemu//windows:compat-hdrs",
         ],
         "//conditions:default": [],
+    }),
+    implementation_deps = select({
+        "@platforms//os:windows": [],
+        "//conditions:default": [
+            ":posix_fd_io",
+            ":scoped_fd",
+        ],
     }),
 )
 
@@ -91,6 +90,21 @@ cc_library(
         "//conditions:default": ["file_lock_posix.cc"],
     }),
     hdrs = ["include/goldfish/file/file_lock.h"],
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//emulator/libs/base",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/time",
+        "@abseil-cpp//absl/time:clock_interface",
+    ] + select({
+        "@platforms//os:windows": [
+            "//emulator/libs/windows:scoped_file_handle",
+            "@aemu//windows:compat-hdrs",
+        ],
+        "//conditions:default": [],
+    }),
     implementation_deps = [
         ":file",
         "//emulator/libs/system:eintr_wrapper",
@@ -106,21 +120,6 @@ cc_library(
             ":scoped_fd",
         ],
     }),
-    includes = ["include"],
-    visibility = ["//visibility:public"],
-    deps = [
-        "//emulator/libs/base",
-        "@abseil-cpp//absl/status",
-        "@abseil-cpp//absl/status:statusor",
-        "@abseil-cpp//absl/time",
-        "@abseil-cpp//absl/time:clock_interface",
-    ] + select({
-        "@platforms//os:windows": [
-            "//emulator/libs/windows:scoped_file_handle",
-            "@aemu//windows:compat-hdrs",
-        ],
-        "//conditions:default": [],
-    }),
 )
 
 cc_library(
@@ -133,13 +132,6 @@ cc_library(
         "//conditions:default": ["shared_file_lock_posix.cc"],
     }),
     hdrs = ["include/goldfish/file/shared_file_lock.h"],
-    implementation_deps = [
-        "//emulator/libs/system:eintr_wrapper",
-        "@abseil-cpp//absl/strings",
-    ] + select({
-        "@platforms//os:windows": ["//emulator/libs/windows:win32_utils"],
-        "//conditions:default": [],
-    }),
     includes = ["include"],
     visibility = ["//visibility:public"],
     deps = [
@@ -154,6 +146,13 @@ cc_library(
             "@aemu//windows:compat-hdrs",
         ],
         "//conditions:default": [":scoped_fd"],
+    }),
+    implementation_deps = [
+        "//emulator/libs/system:eintr_wrapper",
+        "@abseil-cpp//absl/strings",
+    ] + select({
+        "@platforms//os:windows": ["//emulator/libs/windows:win32_utils"],
+        "//conditions:default": [],
     }),
 )
 
@@ -175,12 +174,14 @@ cc_test(
     srcs = [
         "file_atomic_test.cc",
         "file_test.cc",
-        "storage_capacity_test.cc",
     ],
     deps = [
         ":file",
         "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/base:log_severity",
+        "@abseil-cpp//absl/cleanup",
+        "@abseil-cpp//absl/log:scoped_mock_log",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:status_matchers",
     ] + select({

@@ -180,7 +180,7 @@ fs::path FindLatestStudioDirIn(const fs::path& scan_path, std::string_view requi
     fs::path latest_path;
     std::optional<StudioVersion> latest_version;
 
-    for (const fs::path& entry_path : android::base::file::scan_dir(scan_path, /*fullPath=*/true)) {
+    for (const fs::path& entry_path : android::base::file::scan_dir(scan_path)) {
         if (!android::base::file::is_dir(entry_path)) {
             continue;
         }

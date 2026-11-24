@@ -18,6 +18,7 @@
 #include <string>
 #include <thread>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/synchronization/mutex.h"
 
@@ -27,14 +28,14 @@
 namespace goldfish::modem_simulator {
 
 struct ModemSimulatorClient : public IModemSimulatorClient {
-    ModemSimulatorClient(int serverPort);
+    explicit ModemSimulatorClient(int serverPort);
 
-    absl::StatusOr<CellInfo> SetCellInfo(const CellInfo&) override;
-    absl::StatusOr<CellInfo> GetCellInfo() override;
-    absl::StatusOr<Call> CreateCall(const Call&) override;
-    absl::StatusOr<Call> UpdateCall(const Call&) override;
-    absl::Status DeleteCall(const Call&) override;
-    absl::StatusOr<std::vector<Call>> ListCalls() override;
+    absl::StatusOr<CellInfo> SetCellInfo(const CellInfo&) override ABSL_LOCKS_EXCLUDED(mtx_);
+    absl::StatusOr<CellInfo> GetCellInfo() override ABSL_LOCKS_EXCLUDED(mtx_);
+    absl::StatusOr<Call> CreateCall(const Call&) override ABSL_LOCKS_EXCLUDED(mtx_);
+    absl::StatusOr<Call> UpdateCall(const Call&) override ABSL_LOCKS_EXCLUDED(mtx_);
+    absl::Status DeleteCall(const Call&) override ABSL_LOCKS_EXCLUDED(mtx_);
+    absl::StatusOr<std::vector<Call>> ListCalls() override ABSL_LOCKS_EXCLUDED(mtx_);
     absl::Status ReceiveSmsUtf8(std::string_view sender, std::string_view message) override;
     absl::Status ReceiveSmsEncoded(std::vector<uint8_t> binary) override;
     absl::Status UpdateClock() override;
@@ -51,17 +52,18 @@ struct ModemSimulatorClient : public IModemSimulatorClient {
 
   private:
     struct ModemCall {
-        ModemCall(cuttlefish::SharedFD);
+        explicit ModemCall(cuttlefish::SharedFD);
         ~ModemCall();
 
-        void UpdateState(ModemCallState);
-        ModemCallState GetState() const;
+        void UpdateState(ModemCallState) ABSL_LOCKS_EXCLUDED(mtx_);
+        ModemCallState GetState() const ABSL_LOCKS_EXCLUDED(mtx_);
 
       private:
-        static constexpr size_t kMaxRequestSize = 2;
+        static constexpr size_t kMaxRequestSize = 256;
 
-        bool ProcessCallData(const cuttlefish::SharedFD& socket, std::string& requestBuf);
-        bool ProcessRequest(std::string request);
+        bool ProcessCallData(const cuttlefish::SharedFD& socket, std::string& requestBuf)
+                ABSL_LOCKS_EXCLUDED(mtx_);
+        bool ProcessRequest(std::string request) ABSL_LOCKS_EXCLUDED(mtx_);
 
         ModemCallState state_ ABSL_GUARDED_BY(mtx_) = ModemCallState::ACTIVE;
         cuttlefish::SharedFD cancelator_;
@@ -69,8 +71,11 @@ struct ModemSimulatorClient : public IModemSimulatorClient {
         mutable absl::Mutex mtx_;
     };
 
+    void PruneHungUpCallsLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mtx_);
+
+    CellInfo cell_info_ ABSL_GUARDED_BY(mtx_);
     absl::flat_hash_map<std::string, std::unique_ptr<ModemCall>> calls_ ABSL_GUARDED_BY(mtx_);
-    absl::Mutex mtx_;
+    mutable absl::Mutex mtx_;
     const int serverPort_;
 };
 

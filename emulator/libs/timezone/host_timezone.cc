@@ -22,7 +22,7 @@
 #include "absl/strings/str_split.h"
 
 #include "goldfish/file/file.h"
-#include "goldfish/file/storage_capacity.h"
+#include "goldfish/storage/storage_capacity.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -211,13 +211,12 @@ bool IsZoneinfoCopyDir(std::string_view name) {
 // Symlinks are skipped: they are aliases of other zones.
 void CollectZoneFiles(const fs::path& root, const fs::path& relative_dir, int depth,
                       std::vector<fs::path>* zone_files) {
-    for (const fs::path& entry : android::base::file::scan_dir(root / relative_dir)) {
-        const std::string filename = entry.string();
+    for (const fs::path& path : android::base::file::scan_dir(root / relative_dir)) {
+        const std::string filename = path.filename().string();
         if (filename.empty() || filename.front() == '.') {
             continue;
         }
         const fs::path relative_path = relative_dir / filename;
-        const fs::path path = root / relative_path;
         if (android::base::file::is_link(path)) {
             continue;
         }

@@ -210,7 +210,7 @@ int EmulatorAdvertisement::GarbageCollect() const {
     auto start = absl::Now();
     VLOG(1) << "Starting garbage collection of advertisement.";
     int collected = 0;
-    for (const fs::path& entry : file::scan_dir(shared_directory_, true)) {
+    for (const fs::path& entry : file::scan_dir(shared_directory_)) {
         VLOG(1) << "Checking: " << entry.string();
         if (!liveness_checker_(location_, entry)) {
             VLOG(1) << "Deleting " << entry.string();
@@ -243,7 +243,7 @@ absl::StatusOr<std::vector<fs::path>> EmulatorAdvertisement::DiscoverRunningEmul
         return absl::InternalError("Discovery directory is missing or not a directory");
     }
     std::vector<fs::path> discovered;
-    for (const fs::path& entry : file::scan_dir(shared_directory_, true)) {
+    for (const fs::path& entry : file::scan_dir(shared_directory_)) {
         if (entry != location_ && liveness_checker_(location_, entry)) {
             discovered.push_back(entry);
         }

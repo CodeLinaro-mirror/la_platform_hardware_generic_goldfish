@@ -46,6 +46,12 @@ std::string getDeviceParam(const Avd& avd, std::string_view diskId, std::string_
     }
 }
 
+// `fs_config` rules in `ext4_utils` key off the guest mount point (`"data/..."`
+// for the `userdata` block device, e.g. `"data/misc/adb"` -> 0770 system:shell).
+std::string getExt4MountPoint(std::string_view disk_id) {
+    return disk_id == "userdata" ? "data" : std::string(disk_id);
+}
+
 }  // namespace
 
 std::vector<std::string> NullDrive::getQemuParameters(const EmulatorConfig& emulator) const {
@@ -110,7 +116,8 @@ absl::Status BlankWritableDrive::initialize(const EmulatorConfig& emulator) {
 
     if (!base::file::exists(backing_image_)) {
         LOG(INFO) << "Preparing empty drive '" << id() << "': " << backing_image_;
-        RETURN_IF_ERROR(::goldfish::fsimage::CreateEmptyExt4Image(backing_image_, size_, id()));
+        RETURN_IF_ERROR(::goldfish::fsimage::CreateEmptyExt4Image(backing_image_, size_,
+                                                                  getExt4MountPoint(id())));
     }
 
     return MakeQcow2(/*wipe=*/true);
@@ -124,8 +131,8 @@ absl::Status WritableDirectoryDrive::initialize(const EmulatorConfig& emulator) 
     if (!base::file::exists(backing_image_)) {
         LOG(INFO) << "Preparing non empty drive '" << id() << "': " << backing_image_
                   << " from src directory " << src_directory_;
-        RETURN_IF_ERROR(::goldfish::fsimage::CreateExt4ImageFromDir(backing_image_, src_directory_,
-                                                                    size_, id()));
+        RETURN_IF_ERROR(::goldfish::fsimage::CreateExt4ImageFromDir(
+                backing_image_, src_directory_, size_, getExt4MountPoint(id())));
     }
 
     return MakeQcow2(/*wipe=*/true);

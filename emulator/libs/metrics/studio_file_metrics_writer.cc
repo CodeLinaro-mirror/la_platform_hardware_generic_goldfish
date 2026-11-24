@@ -209,7 +209,7 @@ std::vector<std::string> StudioFileMetricsWriter::FinalizeAbandonedSessionFiles(
         const fs::path& spool_dir) {
     std::vector<std::string> abandoned_sessions;
     absl::flat_hash_set<std::string> seen_sessions;
-    for (const auto& path : android::base::file::scan_dir(spool_dir, /*fullPath=*/true)) {
+    for (const auto& path : android::base::file::scan_dir(spool_dir)) {
         const std::string path_as_string = path.filename().string();
         std::string_view session_id;
         uint32_t pid;
@@ -232,7 +232,7 @@ std::vector<std::string> StudioFileMetricsWriter::FinalizeAbandonedSessionFiles(
 // static
 void StudioFileMetricsWriter::FinalizeProcessFiles(const fs::path& spool_dir,
                                                    std::string_view session_id, uint32_t pid) {
-    for (const auto& path : android::base::file::scan_dir(spool_dir, /*fullPath=*/true)) {
+    for (const auto& path : android::base::file::scan_dir(spool_dir)) {
         const std::string filename = path.filename().string();
         std::string_view matched_session_id;
         uint32_t matched_pid = 0;

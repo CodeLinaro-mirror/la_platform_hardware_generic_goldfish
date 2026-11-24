@@ -19,10 +19,12 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <numbers>
 #include <vector>
 
@@ -446,6 +448,22 @@ TEST(PcmPullPipelineTest, ScaleGuestPcmBufferScalesAndClampsInPlace) {
     EXPECT_FLOAT_EQ(f32_samples[1], 0.0F);
     EXPECT_FLOAT_EQ(f32_samples[2], 1.0F);
     EXPECT_FLOAT_EQ(f32_samples[3], -1.0F);
+
+    // Big-endian S32, U32, and F32 scaling.
+    std::array<uint8_t, 4> s32_be = {0x40, 0x00, 0x01, 0x20};
+    ScaleGuestPcmBuffer(GuestPcmFormat::kS32, /*big_endian=*/true, 0.5F, s32_be.data(),
+                        s32_be.size());
+    EXPECT_EQ(s32_be, (std::array<uint8_t, 4>{0x20, 0x00, 0x00, 0x90}));
+
+    std::array<uint8_t, 4> u32_be = {0xC0, 0x00, 0x01, 0x20};
+    ScaleGuestPcmBuffer(GuestPcmFormat::kU32, /*big_endian=*/true, 0.5F, u32_be.data(),
+                        u32_be.size());
+    EXPECT_EQ(u32_be, (std::array<uint8_t, 4>{0xA0, 0x00, 0x00, 0x90}));
+
+    std::array<uint8_t, 4> f32_be = {0x3E, 0x80, 0x00, 0x00};  // +0.25F in big-endian IEEE-754.
+    ScaleGuestPcmBuffer(GuestPcmFormat::kF32, /*big_endian=*/true, 2.0F, f32_be.data(),
+                        f32_be.size());
+    EXPECT_EQ(f32_be, (std::array<uint8_t, 4>{0x3F, 0x00, 0x00, 0x00}));  // +0.5F in big-endian.
 }
 
 // Returns a source that fills every requested frame with @p value and counts the frames.
@@ -471,15 +489,19 @@ TEST(PcmPullPipelineTest, MixIntoSumsSourcesOfDifferentFormats) {
     std::vector<float> mix(kFrames * 2, 0.0F);
     size_t pulled = 0;
 
-    mono_s16.MixInto(kFrames, mix.data(), ConstantS16(8192, &pulled));  // 0.25 on both channels.
-    stereo_f32.MixInto(kFrames, mix.data(), [](void* dst, size_t max_frames) -> size_t {
-        auto* samples = static_cast<float*>(dst);
-        for (size_t i = 0; i < max_frames; ++i) {
-            samples[2 * i] = 0.5F;
-            samples[2 * i + 1] = -0.5F;
-        }
-        return max_frames;
-    });
+    mono_s16.MixInto(kFrames, mix.data(), ConstantS16(8192, &pulled), false,
+                     1.0F);  // 0.25 on both channels.
+    stereo_f32.MixInto(
+            kFrames, mix.data(),
+            [](void* dst, size_t max_frames) -> size_t {
+                auto* samples = static_cast<float*>(dst);
+                for (size_t i = 0; i < max_frames; ++i) {
+                    samples[2 * i] = 0.5F;
+                    samples[2 * i + 1] = -0.5F;
+                }
+                return max_frames;
+            },
+            false, 1.0F);
 
     EXPECT_EQ(pulled, kFrames);
     for (size_t i = 0; i < kFrames; ++i) {
@@ -514,10 +536,61 @@ TEST(PcmPullPipelineTest, MutedMixIntoAdvancesSourceAndResamplerButAddsNothing) 
     std::vector<float> mix(160, 0.125F);
     size_t pulled = 0;
 
-    pipeline.MixInto(mix.size(), mix.data(), ConstantS16(20000, &pulled), /*input_muted=*/true);
+    pipeline.MixInto(mix.size(), mix.data(), ConstantS16(20000, &pulled), /*input_muted=*/true,
+                     1.0F);
 
     EXPECT_GT(pulled, 0U);
     EXPECT_THAT(mix, ::testing::Each(0.125F));
+}
+
+TEST(PcmPullPipelineTest, EncodeGuestSamplesMatchesSingleSampleEncodingAcrossAllFormatsAndEndians) {
+    const std::vector<float> samples = {
+        -2.5F,
+        -1.0F,
+        -0.9999695F,
+        -0.5F,
+        -0.5F / 128.0F,
+        -0.5F / 32768.0F,
+        -1.0e-7F,
+        -0.0F,
+        0.0F,
+        1.0e-7F,
+        0.5F / 32768.0F,
+        0.5F / 128.0F,
+        0.5F,
+        0.9999695F,
+        1.0F,
+        2.5F,
+        -std::numeric_limits<float>::infinity(),
+        std::numeric_limits<float>::infinity(),
+    };
+
+    constexpr std::array<GuestPcmFormat, 7> kFormats = {
+        GuestPcmFormat::kS8,  GuestPcmFormat::kU8,  GuestPcmFormat::kS16, GuestPcmFormat::kU16,
+        GuestPcmFormat::kS32, GuestPcmFormat::kU32, GuestPcmFormat::kF32,
+    };
+
+    for (const GuestPcmFormat format : kFormats) {
+        const size_t bps = BytesPerGuestSample(format);
+        for (const bool big_endian : {false, true}) {
+            const GuestAudioConfig config{
+                .sample_rate_hz = 48000,
+                .channels = 2,
+                .format = format,
+                .big_endian = big_endian,
+            };
+            const bool swap_endian = big_endian != (std::endian::native == std::endian::big);
+
+            std::vector<uint8_t> actual(samples.size() * bps, 0xAA);
+            EncodeGuestSamples(config, samples.data(), samples.size(), actual.data());
+
+            std::vector<uint8_t> expected(samples.size() * bps, 0x55);
+            for (size_t i = 0; i < samples.size(); ++i) {
+                EncodeGuestSample(format, swap_endian, samples[i], expected.data() + i * bps);
+            }
+            EXPECT_EQ(actual, expected);
+        }
+    }
 }
 
 }  // namespace

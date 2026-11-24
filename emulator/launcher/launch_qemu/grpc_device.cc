@@ -70,6 +70,9 @@ std::vector<std::string> GrpcDevice::getQemuParameters(const EmulatorConfig& emu
     params.emplace_back(std::pair{"logging", emulator.opts().verbose_grpc ? "true" : "false"});
     params.emplace_back(std::pair{"embedded", emulator.opts().qt_hide_window ? "true" : "false"});
 
+    if (mNetsimCellular) {
+        params.emplace_back(std::pair{"netsim_modem", "true"});
+    }
     if (emulator.chardev_endpoints().modem_simulator_host_id > 0) {
         params.emplace_back(
                 std::pair{"modem_simulator_port",

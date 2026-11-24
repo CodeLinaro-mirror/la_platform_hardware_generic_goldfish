@@ -29,6 +29,7 @@
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
 #include "absl/synchronization/mutex.h"
@@ -50,6 +51,7 @@
 #include "goldfish/display/pixman_display.h"
 #include "goldfish/display/write_png.h"
 #include "goldfish/fps_calculator.h"
+#include "goldfish/legacy/goldfish_gpu/goldfish_gpu.h"
 #include "goldfish/memory/shared_memory.h"
 #include "goldfish/perfetto/perfetto_categories.h"
 #include "goldfish/physics/rotation.h"
@@ -106,12 +108,32 @@ DisplayServiceImpl::DisplayServiceImpl(::goldfish::display::IMultiDisplay* displ
     mRotationSubscription = mMultiDisplay.RegisterPhysicalModel(mPhysicalModel);
 
     if (!resizable_configs_.empty()) {
+        for (const auto& rc : resizable_configs_) {
+            ::goldfish::legacy::GetGoldfishGpu().SetDisplayConfigs(
+                    static_cast<int>(rc.id), static_cast<int>(rc.width),
+                    static_cast<int>(rc.height), static_cast<int>(rc.dpi),
+                    static_cast<int>(rc.dpi));
+        }
+        bool applied_initial_config = false;
         auto screen = mMultiDisplay.GetDisplay(0);
         if (screen.ok()) {
             if (auto d0 = screen->lock()) {
                 auto dims = d0->GetDimensions();
                 for (const auto& rc : resizable_configs_) {
                     if (rc.width == dims.width && rc.height == dims.height) {
+                        ApplyResizableConfig(rc);
+                        applied_initial_config = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!applied_initial_config) {
+            if (auto* avd = ::goldfish::avd::GetNullableAvd()) {
+                const auto& hw = avd->Props().hw_config;
+                for (const auto& rc : resizable_configs_) {
+                    if (rc.width == static_cast<uint32_t>(hw.hw_lcd_width) &&
+                        rc.height == static_cast<uint32_t>(hw.hw_lcd_height)) {
                         ApplyResizableConfig(rc);
                         break;
                     }
@@ -536,17 +558,27 @@ Status DisplayServiceImpl::getScreenshot(ServerContext* /*context*/, const Image
         }
         out_dims = *dims;
         std::vector<uint8_t> png_bytes;
-        const bool png_ok = ::goldfish::display::write_png(4, out_dims.width, out_dims.height,
-                                                           rgba->data(), png_bytes);
+        const bool png_ok =
+                needs_side_channel
+                        ? ::goldfish::display::write_png(4U, out_dims.width, out_dims.height,
+                                                         rgba->data(), png_bytes)
+                        : ::goldfish::display::write_png(4U, out_dims.width, out_dims.height,
+                                                         rgba->data(), *reply->mutable_image());
         rgba.reset();
         if (!png_ok) {
-            return Status(grpc::StatusCode::INTERNAL, "Failed to create PNG screenshot!");
+            return Status(grpc::StatusCode::INTERNAL,
+                          absl::StrFormat("Failed to encode PNG screenshot for display %u "
+                                          "(%ux%u): libpng write failed; retry with RGBA8888 "
+                                          "or RGB888.",
+                                          display->Id(), out_dims.width, out_dims.height));
         }
-        auto allocated_pixels = allocator(reply, png_bytes.size());
-        if (!allocated_pixels.ok()) {
-            return AbslStatusToGrpcStatus(allocated_pixels.status());
+        if (needs_side_channel) {
+            auto allocated_pixels = allocator(reply, png_bytes.size());
+            if (!allocated_pixels.ok()) {
+                return AbslStatusToGrpcStatus(allocated_pixels.status());
+            }
+            std::memcpy(*allocated_pixels, png_bytes.data(), png_bytes.size());
         }
-        std::memcpy(*allocated_pixels, png_bytes.data(), png_bytes.size());
     } else {
         const ReadFormat read_fmt =
                 (format == PixelFormat::kRgb888) ? ReadFormat::kRgb888 : ReadFormat::kRgba8888;
@@ -582,7 +614,7 @@ Status DisplayServiceImpl::getScreenshot(ServerContext* /*context*/, const Image
     reply->set_timestampus(absl::ToUnixMicros(ts));
     reply->set_seq(static_cast<uint32_t>(ev.frame_id));
 
-    if (!hw.hw_resizable_configs.empty()) {
+    if (!resizable_configs_.empty()) {
         reply->mutable_format()->set_displaymode(
                 static_cast<DisplayModeValue>(mMultiDisplay.GetDisplayMode()));
     }
@@ -606,13 +638,14 @@ Status DisplayServiceImpl::getScreenshot(ServerContext* /*context*/, const Image
     return Status::OK;
 }
 
-Status DisplayServiceImpl::getDisplayConfigurations(const IMultiDisplay& multiDisplay,
+Status DisplayServiceImpl::getDisplayConfigurations(const IMultiDisplay& multi_display,
                                                     DisplayConfigurations* reply) {
-    for (uint32_t i = 0; i < multiDisplay.kMaxDisplays; ++i) {
-        auto screen = multiDisplay.GetDisplay(i);
+    constexpr int kMaxUserConfigurableDisplays = 3;
+    for (uint32_t i = 0; i < multi_display.kMaxDisplays; ++i) {
+        auto screen = multi_display.GetDisplay(i);
         if (screen.ok()) {
             if (auto display = screen->lock()) {
-                if (!multiDisplay.IsActive(i)) continue;
+                if (!multi_display.IsActive(i)) continue;
                 auto cfg = reply->add_displays();
                 auto dims = display->GetDimensions();
                 cfg->set_width(dims.width);
@@ -624,9 +657,8 @@ Status DisplayServiceImpl::getDisplayConfigurations(const IMultiDisplay& multiDi
         }
     }
 
-    // TODO(jansene): Where should these really come from?
-    reply->set_maxdisplays(multiDisplay.kMaxDisplays);
-    reply->set_userconfigurable(3);
+    reply->set_maxdisplays(multi_display.kMaxDisplays);
+    reply->set_userconfigurable(kMaxUserConfigurableDisplays);
 
     return Status::OK;
 }
@@ -634,6 +666,15 @@ Status DisplayServiceImpl::getDisplayConfigurations(const IMultiDisplay& multiDi
 Status DisplayServiceImpl::setDisplayConfigurations(ServerContext* context,
                                                     const DisplayConfigurations* request,
                                                     DisplayConfigurations* reply) {
+    constexpr int kMaxUserConfigurableDisplays = 3;
+    if (request->displays_size() > kMaxUserConfigurableDisplays) {
+        return Status(
+                grpc::StatusCode::INVALID_ARGUMENT,
+                absl::StrCat("Too many secondary displays requested (", request->displays_size(),
+                             "); at most ", kMaxUserConfigurableDisplays,
+                             " user-configurable secondary displays are supported."));
+    }
+
     std::unordered_set<uint32_t> requested_ids;
     // Validation
     for (int i = 0; i < request->displays_size(); ++i) {
@@ -644,9 +685,18 @@ Status DisplayServiceImpl::setDisplayConfigurations(ServerContext* context,
             return Status(grpc::StatusCode::INVALID_ARGUMENT,
                           "Display ID 0 (primary) cannot be modified.");
         }
-        if (disp.width() == 0 || disp.height() == 0) {
+        if (id >= IMultiDisplay::kMaxDisplays) {
             return Status(grpc::StatusCode::INVALID_ARGUMENT,
-                          "Display width and height must be greater than 0.");
+                          absl::StrCat("Display ID ", id, " is out of range [1, ",
+                                       IMultiDisplay::kMaxDisplays - 1, "]."));
+        }
+        if (disp.width() == 0 || disp.height() == 0 ||
+            disp.width() > IMultiDisplay::kMaxDisplayDimension ||
+            disp.height() > IMultiDisplay::kMaxDisplayDimension) {
+            return Status(grpc::StatusCode::INVALID_ARGUMENT,
+                          absl::StrCat("Display dimensions ", disp.width(), "x", disp.height(),
+                                       " are out of range [1, ",
+                                       IMultiDisplay::kMaxDisplayDimension, "]."));
         }
         if (!requested_ids.insert(id).second) {
             return Status(grpc::StatusCode::INVALID_ARGUMENT,
@@ -702,8 +752,11 @@ Status DisplayServiceImpl::setDisplayConfigurations(ServerContext* context,
         }
 
         if (need_create) {
-            mMultiDisplay.CreateDisplay(id, disp.width(), disp.height(), disp.dpi(), disp.flags())
-                    .IgnoreError();
+            auto created = mMultiDisplay.CreateDisplay(id, disp.width(), disp.height(), disp.dpi(),
+                                                       disp.flags());
+            if (!created.ok()) {
+                return AbslStatusToGrpcStatus(created.status());
+            }
         }
     }
 
@@ -730,6 +783,7 @@ void DisplayServiceImpl::ApplyResizableConfig(
         const ::goldfish::parsing::ResizableDisplayConfig& config) {
     const uint32_t total_modes = static_cast<uint32_t>(resizable_configs_.size());
     const uint32_t guest_mode_id = total_modes - 1 - config.id;
+    ::goldfish::legacy::GetGoldfishGpu().SetDisplayActiveConfig(static_cast<int>(config.id));
     mMultiDisplay.SetDisplayMode(config.id, config.width, config.height, config.dpi, guest_mode_id);
 }
 

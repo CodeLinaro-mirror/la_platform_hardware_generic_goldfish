@@ -1,5 +1,5 @@
 load("@aemu//tools/clang_tidy:defs.bzl", "clang_tidy_test")
-load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
 
 cc_library(
     name = "gvk",
@@ -34,12 +34,66 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         "//emulator/libs/debug",
+        "//emulator/libs/file",
         "//emulator/libs/os",
+        "//emulator/libs/system",
         "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/strings",
+        "@nlohmann_json//:json",
         "@vulkan-headers//:vulkan_headers",
-    ],
+    ] + select({
+        "@platforms//os:windows": ["//emulator/libs/windows:win32_utils"],
+        "//conditions:default": [],
+    }),
     alwayslink = True,
 )
+
+[
+    cc_binary(
+        name = lib_name,
+        testonly = True,
+        srcs = ["test/fake_vulkan_icd.cc"],
+        features = features,
+        linkshared = True,
+        target_compatible_with = compatible_with,
+        visibility = ["//visibility:private"],
+        deps = [
+            "@vulkan-headers//:vulkan_headers",
+        ],
+    )
+    for lib_name, compatible_with, features in [
+        (
+            "libfake_vulkan_icd.so",
+            ["@platforms//os:linux"],
+            [],
+        ),
+        (
+            "libfake_vulkan_icd.dylib",
+            ["@platforms//os:macos"],
+            [],
+        ),
+        (
+            "fake_vulkan_icd.dll",
+            ["@platforms//os:windows"],
+            [
+                "-windows_export_all_symbols",
+                "no_windows_export_all_symbols",
+            ],
+        ),
+    ]
+]
+
+_FAKE_ICD_DATA = select({
+    "@platforms//os:macos": [":libfake_vulkan_icd.dylib"],
+    "@platforms//os:windows": [":fake_vulkan_icd.dll"],
+    "//conditions:default": [":libfake_vulkan_icd.so"],
+})
+
+_FAKE_ICD_RLOCATION = select({
+    "@platforms//os:macos": {"GVK_FAKE_ICD_RLOCATION": "$(rlocationpath :libfake_vulkan_icd.dylib)"},
+    "@platforms//os:windows": {"GVK_FAKE_ICD_RLOCATION": "$(rlocationpath :fake_vulkan_icd.dll)"},
+    "//conditions:default": {"GVK_FAKE_ICD_RLOCATION": "$(rlocationpath :libfake_vulkan_icd.so)"},
+})
 
 cc_test(
     name = "gvk_unittests",
@@ -47,13 +101,23 @@ cc_test(
     srcs = [
         "build_device_queue_create_info_test.cc",
         "get_memory_type_index_test.cc",
+        "system_meta_loader_test.cc",
     ],
+    data = _FAKE_ICD_DATA,
+    env = _FAKE_ICD_RLOCATION,
     includes = ["test"],
     visibility = ["//visibility:public"],
     deps = [
         ":gvk",
+        "//emulator/libs/file",
+        "//emulator/libs/os",
+        "//emulator/libs/system",
+        "//emulator/libs/system:bazel_info",
         "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/base:log_severity",
+        "@abseil-cpp//absl/log:scoped_mock_log",
         "@gfxstream//third_party/glm",
+        "@googletest//:gtest",
     ],
 )
 

@@ -24,7 +24,9 @@
 #include "android/base/testing/test_temp_dir.h"
 #include "android/goldfish/input_paths.h"
 #include "android/status/status_matcher_macros.h"
+#include "avd_session_lock.h"
 #include "goldfish/file/file_lock.h"
+#include "goldfish/fsimage/qcow2.h"
 #include "host-common/constants.h"
 
 using ::absl_testing::IsOk;
@@ -304,6 +306,43 @@ TEST_F(AvdTest, FinalizeSavesConfig) {
     EXPECT_GE(hw_config->GetInt("vm.heapSize", 0), 16);
 }
 
+TEST_F(AvdTest, SdCardCommandLineOptionEnablesSdCard) {
+    auto avd_dir = CreateTestAvd("test_avd", "android-30", 30);
+    WriteToFile(avd_dir / "config.ini", "target=android-30\nimage.sysdir.1=sysimg\n");
+    const fs::path sdcard = avd_dir / "option_sdcard_测试_🚀_é.img";
+    WriteToFile(sdcard, "");
+
+    // Without -sdcard, config.ini leaves the SD card off.
+    {
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("test_avd"));
+        EXPECT_FALSE(avd->Hw().hw_sdCard);
+    }
+
+    // -sdcard turns it on and records the path, including in hardware-qemu.ini.
+    std::string sdcard_str = sdcard.string();
+    opts_.sdcard = sdcard_str.data();
+    {
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("test_avd"));
+        ASSERT_OK(avd->PrepareWritableState());
+        EXPECT_TRUE(avd->Hw().hw_sdCard);
+        EXPECT_EQ(avd->Hw().sdcard_path, sdcard_str);
+
+        IniFile hw_config(avd_dir / "hardware-qemu.ini");
+        ASSERT_TRUE(hw_config.Read());
+        EXPECT_TRUE(hw_config.GetBool("hw.sdCard", false));
+        EXPECT_EQ(hw_config.GetString("sdcard.path", ""), sdcard_str);
+    }
+
+    // An empty -sdcard is ignored.
+    std::string empty_sdcard;
+    opts_.sdcard = empty_sdcard.data();
+    {
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("test_avd"));
+        EXPECT_FALSE(avd->Hw().hw_sdCard);
+        EXPECT_TRUE(avd->Hw().sdcard_path.empty());
+    }
+}
+
 TEST_F(AvdTest, CameraCommandLineOverride) {
     auto avd_dir = CreateTestAvd("test_avd", "android-30", 30);
     WriteToFile(avd_dir / "config.ini",
@@ -433,6 +472,26 @@ TEST_F(AvdTest, CpuArchitecture) {
     {
         ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("x86_avd"));
         EXPECT_EQ(avd->Arch(), Avd::CpuArchitecture::kX86);
+        EXPECT_EQ(avd->Abi(), "x86_64");
+    }
+
+    auto x86_32_avd_dir = CreateTestAvd("x86_32_avd", "android-27", 27);
+    WriteToFile(x86_32_avd_dir / "config.ini",
+                "abi.type=x86\ntarget=android-27\nimage.sysdir.1=sysimg");
+    WriteToFile(paths_.sdk_directory / "sysimg" / "build.prop",
+                "ro.system.build.version.sdk=27\nro.product.cpu.abi=x86");
+    {
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("x86_32_avd"));
+        EXPECT_EQ(avd->Arch(), Avd::CpuArchitecture::kX86);
+        EXPECT_EQ(avd->Abi(), "x86");
+    }
+
+    // Also infers kX86 from ro.product.cpu.abi=x86 when abi.type is absent in config.ini.
+    WriteToFile(x86_32_avd_dir / "config.ini", "target=android-27\nimage.sysdir.1=sysimg");
+    {
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("x86_32_avd"));
+        EXPECT_EQ(avd->Arch(), Avd::CpuArchitecture::kX86);
+        EXPECT_EQ(avd->Abi(), "x86");
     }
 
     auto arm_avd_dir = CreateTestAvd("arm_avd", "android-30", 30);
@@ -444,6 +503,12 @@ TEST_F(AvdTest, CpuArchitecture) {
         ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("arm_avd"));
         EXPECT_EQ(avd->Arch(), Avd::CpuArchitecture::kArm);
     }
+
+    // Rejects mismatched config.ini abi.type=x86 against arm64-v8a build.prop.
+    WriteToFile(x86_32_avd_dir / "config.ini",
+                "abi.type=x86\ntarget=android-27\nimage.sysdir.1=sysimg");
+    EXPECT_THAT(LoadAvd("x86_32_avd"), StatusIs(absl::StatusCode::kInvalidArgument,
+                                                testing::HasSubstr("Architecture mismatch")));
 
     auto unknown_avd_dir = CreateTestAvd("unknown_avd", "android-30", 30);
     WriteToFile(unknown_avd_dir / "config.ini",
@@ -716,9 +781,27 @@ TEST_F(AvdTest, VendorProperty) {
                 "ro.vendor.uwb.dev=/dev/uwb0\nro.vendor.test.key=test_val\n");
 
     ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("vendor_prop_avd"));
-    EXPECT_EQ(avd->VendorProperty("ro.vendor.uwb.dev"), "/dev/uwb0");
-    EXPECT_EQ(avd->VendorProperty("ro.vendor.test.key"), "test_val");
+    EXPECT_EQ(avd->VendorProperty("ro.vendor.uwb.dev", ""), "/dev/uwb0");
+    EXPECT_EQ(avd->VendorProperty("ro.vendor.test.key", ""), "test_val");
     EXPECT_EQ(avd->VendorProperty("non_existent_key", "default_val"), "default_val");
+}
+
+TEST_F(AvdTest, BuildSdkFull) {
+    CreateTestAvd("sdk_full_avd", "android-37", 37);
+    const fs::path build_prop = paths_.sdk_directory / "sysimg" / "build.prop";
+
+    {
+        WriteToFile(build_prop, "ro.system.build.version.sdk=37\nro.product.cpu.abi=x86_64\n");
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("sdk_full_avd"));
+        EXPECT_EQ(avd->BuildSdkFull(), "");
+    }
+    {
+        WriteToFile(build_prop,
+                    "ro.system.build.version.sdk=37\nro.build.version.sdk_full=37.2\n"
+                    "ro.product.cpu.abi=x86_64\n");
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("sdk_full_avd"));
+        EXPECT_EQ(avd->BuildSdkFull(), "37.2");
+    }
 }
 
 TEST_F(AvdTest, ListSnapshotsWithoutInspector) {
@@ -732,7 +815,7 @@ TEST_F(AvdTest, ListSnapshotsWithoutInspector) {
     WriteToFile(avd_dir / "cache.img.qcow2", "dummy qcow");
 
     ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("snap_avd"));
-    auto snaps = avd->ListSnapshots();
+    auto snaps = avd->ListSnapshots(nullptr);
     ASSERT_EQ(snaps.size(), 1);
     EXPECT_EQ(snaps[0].name, "snap1");
     EXPECT_TRUE(snaps[0].has_snapshot_pb);
@@ -1120,6 +1203,298 @@ TEST_F(AvdTest, PrepareWritableStateWipeDataPreservesActiveLocks) {
     EXPECT_TRUE(base::file::exists(multi_lock));
     EXPECT_TRUE(base::file::exists(avd_dir / CORE_CONFIG_INI));
     EXPECT_FALSE(base::file::exists(userdata_qcow));
+}
+
+TEST_F(AvdTest, BuildType) {
+    CreateTestAvd("type_avd", "android-35", 35);
+    const fs::path build_prop = paths_.sdk_directory / "sysimg" / "build.prop";
+
+    WriteToFile(build_prop, "ro.system.build.version.sdk=35\nro.product.cpu.abi=x86_64");
+    {
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("type_avd"));
+        EXPECT_EQ(avd->BuildType(), "unknown");
+    }
+
+    WriteToFile(build_prop,
+                "ro.build.type=user\nro.system.build.type=userdebug\n"
+                "ro.system.build.version.sdk=35\nro.product.cpu.abi=x86_64");
+    {
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("type_avd"));
+        EXPECT_EQ(avd->BuildType(), "user");
+    }
+
+    WriteToFile(build_prop,
+                "ro.system.build.type=eng\n"
+                "ro.system.build.version.sdk=35\nro.product.cpu.abi=x86_64");
+    {
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("type_avd"));
+        EXPECT_EQ(avd->BuildType(), "eng");
+    }
+
+    WriteToFile(build_prop,
+                "ro.build.flavor=sdk_gphone64_x86_64-user\n"
+                "ro.system.build.version.sdk=35\nro.product.cpu.abi=x86_64");
+    {
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("type_avd"));
+        EXPECT_EQ(avd->BuildType(), "user");
+    }
+
+    WriteToFile(build_prop,
+                "ro.build.fingerprint=google/sdk_gphone64_x86_64/emu64x:15/AP3A/12345:userdebug/"
+                "dev-keys\n"
+                "ro.system.build.version.sdk=35\nro.product.cpu.abi=x86_64");
+    {
+        ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("type_avd"));
+        EXPECT_EQ(avd->BuildType(), "userdebug");
+    }
+}
+
+TEST_F(AvdTest, WearAvdApi37CapsMinimumRamAt2048) {
+    fs::path wear_dir = CreateTestAvd("wear_api37_avd", "android-37", 37);
+    WriteToFile(wear_dir / "config.ini",
+                "target=android-37\nimage.sysdir.1=sysimg\n"
+                "tag.id=android-wear\nhw.ramSize=1536\n"
+                "hw.lcd.width=454\nhw.lcd.height=454\nhw.lcd.density=320\n");
+
+    ASSERT_OK_AND_ASSIGN(auto wear_avd, LoadAvd("wear_api37_avd"));
+    EXPECT_EQ(wear_avd->GetDeviceType(), DeviceType::kWear);
+    EXPECT_EQ(wear_avd->Hw().hw_ramSize, 2048);
+
+    fs::path phone_dir = CreateTestAvd("phone_api37_avd", "android-37", 37);
+    WriteToFile(phone_dir / "config.ini",
+                "target=android-37\nimage.sysdir.1=sysimg\n"
+                "tag.id=google_apis\nhw.ramSize=1536\n"
+                "hw.lcd.width=1080\nhw.lcd.height=2400\nhw.lcd.density=420\n");
+
+    ASSERT_OK_AND_ASSIGN(auto phone_avd, LoadAvd("phone_api37_avd"));
+    EXPECT_EQ(phone_avd->GetDeviceType(), DeviceType::kPhone);
+    EXPECT_EQ(phone_avd->Hw().hw_ramSize, 4096);
+}
+
+TEST_F(AvdTest, MultiDisplayCliOptionPopulatesAndOverridesSecondaryDisplays) {
+    fs::path avd_dir = CreateTestAvd("md_cli_avd", "android-36", 36);
+    WriteToFile(avd_dir / "config.ini",
+                "target=android-36\nimage.sysdir.1=sysimg\n"
+                "hw.display1.width=640\nhw.display1.height=480\nhw.display1.density=160\n"
+                "hw.display2.width=800\nhw.display2.height=600\nhw.display2.density=240\n");
+
+    std::string md_arg = "1,720,1280,320,0,3,1024,768,213,4";
+    opts_.multidisplay = md_arg.data();
+    ASSERT_OK_AND_ASSIGN(auto avd, LoadAvd("md_cli_avd"));
+    const HardwareConfig& hw = avd->Hw();
+    EXPECT_EQ(hw.hw_display1_width, 720);
+    EXPECT_EQ(hw.hw_display1_height, 1280);
+    EXPECT_EQ(hw.hw_display1_density, 320);
+    EXPECT_EQ(hw.hw_display1_flag, 0);
+    // Display 2 was not in -multidisplay, so it is cleared when -multidisplay is passed.
+    EXPECT_EQ(hw.hw_display2_width, 0);
+    EXPECT_EQ(hw.hw_display2_height, 0);
+    EXPECT_EQ(hw.hw_display2_density, 0);
+    EXPECT_EQ(hw.hw_display3_width, 1024);
+    EXPECT_EQ(hw.hw_display3_height, 768);
+    EXPECT_EQ(hw.hw_display3_density, 213);
+    EXPECT_EQ(hw.hw_display3_flag, 4);
+}
+
+TEST_F(AvdTest, MultiDisplayCliOptionRejectsMalformedSpecs) {
+    CreateTestAvd("md_bad_avd", "android-36", 36);
+
+    std::string too_few = "1,720,1280,320";
+    opts_.multidisplay = too_few.data();
+    EXPECT_THAT(LoadAvd("md_bad_avd"), StatusIs(absl::StatusCode::kInvalidArgument,
+                                                ::testing::HasSubstr("-multidisplay")));
+
+    std::string bad_id = "4,720,1280,320,0";
+    opts_.multidisplay = bad_id.data();
+    EXPECT_THAT(LoadAvd("md_bad_avd"), StatusIs(absl::StatusCode::kInvalidArgument,
+                                                ::testing::HasSubstr("-multidisplay")));
+
+    std::string bad_dim = "1,99720,1280,320,0";
+    opts_.multidisplay = bad_dim.data();
+    EXPECT_THAT(LoadAvd("md_bad_avd"), StatusIs(absl::StatusCode::kInvalidArgument,
+                                                ::testing::HasSubstr("-multidisplay")));
+
+    std::string dup_id = "1,720,1280,320,0,1,800,600,240,0";
+    opts_.multidisplay = dup_id.data();
+    EXPECT_THAT(LoadAvd("md_bad_avd"),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         ::testing::HasSubstr("Duplicate -multidisplay display id 1")));
+}
+
+TEST_F(AvdTest, ReadOnlyPrepareWritableStatePopulatesShallowOverlaysAndPreservesBaseDir) {
+    CreateTestAvd("ro_session_avd", "android-37", 37);
+    const fs::path base_dir = tmp_->Path() / "ro_测试_🚀_é,1";
+    ASSERT_OK(base::file::mkdir_recursive(base_dir / "snapshots" / "default_boot", 0755));
+    WriteToFile(base_dir / "snapshots" / "default_boot" / "version.txt", "1");
+    WriteToFile(base_dir / AVD_QEMU_VERSION_FILENAME, "10");
+    WriteToFile(base_dir / MULTIINSTANCE_LOCK, "");
+    WriteToFile(base_dir / "snapshots.qcow2", "vmstate_placeholder");
+
+    // Existing booted userdata (.img + .qcow2) and encryptionkey (.qcow2 only).
+    WriteToFile(base_dir / "userdata-qemu.img", std::string(4096, 'u'));
+    ASSERT_OK(::goldfish::fsimage::CreateQcow2Overlay(base_dir / "userdata-qemu.img.qcow2",
+                                                      base_dir / "userdata-qemu.img"));
+    ASSERT_OK(::goldfish::fsimage::CreateQcow2Overlay(
+            base_dir / "encryptionkey.img.qcow2",
+            paths_.sdk_directory / "sysimg" / "encryptionkey.img"));
+
+    // Unbooted / Studio-wiped raw sdcard.img with no .qcow2 yet, plus an unrelated .img file.
+    WriteToFile(base_dir / "sdcard.img", std::string(4096, 's'));
+    WriteToFile(base_dir / "stray.img", std::string(4096, 'x'));
+
+    ASSERT_OK_AND_ASSIGN(auto avd, Avd::Load({.opts = opts_,
+                                              .user_paths = paths_,
+                                              .name = "ro_session_avd",
+                                              .content_override = base_dir}));
+    EXPECT_EQ(avd->GetContentPath(), base_dir);
+
+    ASSERT_OK(avd->PrepareWritableState({.read_only = true}));
+
+    const fs::path ro_temp_dir = avd->GetContentPath();
+    EXPECT_NE(ro_temp_dir, base_dir);
+    EXPECT_TRUE(base::file::is_dir(ro_temp_dir));
+    EXPECT_FALSE(base::file::exists(base_dir / CORE_HARDWARE_INI));
+    EXPECT_TRUE(base::file::exists(ro_temp_dir / CORE_HARDWARE_INI));
+
+    // Lock files, subdirectories, and snapshots.qcow2 are skipped.
+    EXPECT_FALSE(base::file::exists(ro_temp_dir / MULTIINSTANCE_LOCK));
+    EXPECT_FALSE(base::file::exists(ro_temp_dir / "snapshots"));
+    EXPECT_FALSE(base::file::exists(ro_temp_dir / "snapshots.qcow2"));
+
+    // Existing .qcow2 files get stacked QCoW2 overlays with no .img placeholders.
+    EXPECT_FALSE(base::file::exists(ro_temp_dir / "userdata-qemu.img"));
+    EXPECT_THAT(::goldfish::fsimage::ReadQcow2BackingPath(ro_temp_dir / "userdata-qemu.img.qcow2"),
+                IsOkAndHolds(base_dir / "userdata-qemu.img.qcow2"));
+    EXPECT_THAT(::goldfish::fsimage::ReadQcow2BackingPath(ro_temp_dir / "encryptionkey.img.qcow2"),
+                IsOkAndHolds(base_dir / "encryptionkey.img.qcow2"));
+
+    // Known unwrapped disk .img (sdcard.img) gets a QCoW2 overlay onto base sdcard.img with no
+    // .img placeholder, while unrelated .img files are ignored and base_dir stays untouched.
+    EXPECT_FALSE(base::file::exists(ro_temp_dir / "sdcard.img"));
+    EXPECT_THAT(::goldfish::fsimage::ReadQcow2BackingPath(ro_temp_dir / "sdcard.img.qcow2"),
+                IsOkAndHolds(base_dir / "sdcard.img"));
+    EXPECT_FALSE(base::file::exists(base_dir / "sdcard.img.qcow2"));
+    EXPECT_FALSE(base::file::exists(ro_temp_dir / "stray.img"));
+    EXPECT_FALSE(base::file::exists(ro_temp_dir / "stray.img.qcow2"));
+
+    // Copied qemu-version.txt preserves GetLastRunQemuVersion() while keeping base_dir untouched.
+    EXPECT_THAT(avd->GetLastRunQemuVersion(), IsOkAndHolds(10));
+    ASSERT_OK(avd->SetLastRunQemuVersion(99));
+    EXPECT_THAT(base::file::read_whole_file(base_dir / AVD_QEMU_VERSION_FILENAME, /*binary=*/false),
+                IsOkAndHolds("10"));
+
+    // Destroying the Avd instance deletes its ephemeral session directory.
+    avd.reset();
+    EXPECT_FALSE(base::file::exists(ro_temp_dir));
+}
+
+TEST_F(AvdTest, ReadOnlyPrepareWritableStateSupportsMissingBaseDirAndConcurrentSessions) {
+    // 1. State 1: Platform build where <ANDROID_PRODUCT_OUT>/avd.tmp does not exist yet.
+    const fs::path build_out = tmp_->Path() / "product_out";
+    tmp_->MakeSubDir("product_out");
+    tmp_->MakeSubDir("product_out/system");
+    tmp_->MakeSubDir("product_out/data");
+    WriteToFile(build_out / "system" / "build.prop",
+                "ro.system.build.version.sdk=36\nro.product.cpu.abi=x86_64");
+    WriteToFile(build_out / "advancedFeatures.ini", "");
+    WriteToFile(build_out / "VerifiedBootParams.textproto", "");
+    WriteToFile(build_out / "kernel_cmdline.txt", "");
+    WriteToFile(build_out / "kernel-ranchu", "");
+    WriteToFile(build_out / "ramdisk-qemu.img", "");
+    WriteToFile(build_out / "system-qemu.img", "");
+    WriteToFile(build_out / "vendor-qemu.img", "");
+    WriteToFile(build_out / "encryptionkey.img", "");
+    WriteToFile(build_out / "config.ini", "abi.type=x86_64\ntarget=android-36");
+    {
+        ASSERT_OK_AND_ASSIGN(auto build_avd, Avd::Load({.opts = opts_,
+                                                        .user_paths = paths_,
+                                                        .name = "aosp_cf_x86_64",
+                                                        .android_build_out = build_out}));
+        EXPECT_FALSE(base::file::exists(build_out / "avd.tmp"));
+
+        ASSERT_OK(build_avd->PrepareWritableState({.read_only = true}));
+        const fs::path ro_dir = build_avd->GetContentPath();
+        EXPECT_NE(ro_dir, build_out / "avd.tmp");
+        EXPECT_FALSE(base::file::exists(build_out / "avd.tmp"));
+        EXPECT_TRUE(base::file::exists(ro_dir / CORE_HARDWARE_INI));
+
+        build_avd.reset();
+        EXPECT_FALSE(base::file::exists(ro_dir));
+    }
+
+    // 2. Concurrent -read-only sessions on the same AVD acquire shared locks, get distinct
+    // ephemeral directories, and tear down independently without mutating base_dir.
+    const fs::path base_dir = CreateTestAvd("concurrent_ro_avd", "android-37", 37);
+    WriteToFile(base_dir / "userdata.img", std::string(4096, 'u'));
+    ASSERT_OK(::goldfish::fsimage::CreateQcow2Overlay(base_dir / "userdata.img.qcow2",
+                                                      base_dir / "userdata.img"));
+
+    ASSERT_OK_AND_ASSIGN(auto lock1, AvdSessionLock::Acquire(base_dir, "concurrent_ro_avd",
+                                                             {.read_only = true}));
+    ASSERT_OK_AND_ASSIGN(auto lock2, AvdSessionLock::Acquire(base_dir, "concurrent_ro_avd",
+                                                             {.read_only = true}));
+    ASSERT_OK_AND_ASSIGN(auto avd1, LoadAvd("concurrent_ro_avd"));
+    ASSERT_OK_AND_ASSIGN(auto avd2, LoadAvd("concurrent_ro_avd"));
+    ASSERT_OK(avd1->PrepareWritableState({.read_only = true}));
+    ASSERT_OK(avd2->PrepareWritableState({.read_only = true}));
+
+    const fs::path ro_dir1 = avd1->GetContentPath();
+    const fs::path ro_dir2 = avd2->GetContentPath();
+    EXPECT_NE(ro_dir1, ro_dir2);
+    EXPECT_THAT(::goldfish::fsimage::ReadQcow2BackingPath(ro_dir1 / "userdata.img.qcow2"),
+                IsOkAndHolds(base_dir / "userdata.img.qcow2"));
+    EXPECT_THAT(::goldfish::fsimage::ReadQcow2BackingPath(ro_dir2 / "userdata.img.qcow2"),
+                IsOkAndHolds(base_dir / "userdata.img.qcow2"));
+
+    avd1.reset();
+    EXPECT_FALSE(base::file::exists(ro_dir1));
+    EXPECT_TRUE(base::file::is_dir(ro_dir2));
+    avd2.reset();
+    EXPECT_FALSE(base::file::exists(ro_dir2));
+}
+
+TEST_F(AvdTest, ReadOnlyPrepareWritableStateWrapsAllUnwrappedLocalDisksAndRollsBackOnCorruptQcow2) {
+    // 1. States 2 & 6: All unwrapped local disk .img files (userdata.img, sdcard.emu.img,
+    // cache.img) receive initial .qcow2 overlays without .img placeholders.
+    const fs::path wiped_dir = CreateTestAvd("wiped_ro_avd", "android-37", 37);
+    WriteToFile(wiped_dir / "userdata.img", std::string(4096, 'u'));
+    WriteToFile(wiped_dir / "sdcard.emu.img", std::string(4096, 'e'));
+    WriteToFile(wiped_dir / "cache.img", std::string(4096, 'c'));
+
+    ASSERT_OK_AND_ASSIGN(auto wiped_avd, LoadAvd("wiped_ro_avd"));
+    ASSERT_OK(wiped_avd->PrepareWritableState({.read_only = true}));
+    const fs::path wiped_ro_dir = wiped_avd->GetContentPath();
+    for (const char* name : {"userdata.img", "sdcard.emu.img", "cache.img"}) {
+        SCOPED_TRACE(name);
+        EXPECT_FALSE(base::file::exists(wiped_ro_dir / name));
+        EXPECT_FALSE(base::file::exists(wiped_dir / absl::StrCat(name, ".qcow2")));
+        EXPECT_THAT(::goldfish::fsimage::ReadQcow2BackingPath(wiped_ro_dir /
+                                                              absl::StrCat(name, ".qcow2")),
+                    IsOkAndHolds(wiped_dir / name));
+    }
+
+    // 2. State 7: Base AVD is itself a .qcow2-only shallow clone (no .img files in clone_dir).
+    const fs::path clone_dir = CreateTestAvd("clone_ro_avd", "android-37", 37);
+    ASSERT_OK(::goldfish::fsimage::CreateQcow2Overlay(clone_dir / "userdata.img.qcow2",
+                                                      wiped_dir / "userdata.img"));
+    ASSERT_OK_AND_ASSIGN(auto clone_avd, LoadAvd("clone_ro_avd"));
+    ASSERT_OK(clone_avd->PrepareWritableState({.read_only = true}));
+    EXPECT_TRUE(::goldfish::fsimage::IsValidQcow2Image(clone_avd->GetContentPath() /
+                                                       "userdata.img.qcow2"));
+    EXPECT_THAT(::goldfish::fsimage::ReadQcow2BackingPath(clone_avd->GetContentPath() /
+                                                          "userdata.img.qcow2"),
+                IsOkAndHolds(clone_dir / "userdata.img.qcow2"));
+    EXPECT_THAT(clone_avd->PrepareWritableState({.read_only = true}),
+                StatusIs(absl::StatusCode::kFailedPrecondition,
+                         ::testing::HasSubstr("already initialized for AVD 'clone_ro_avd'")));
+
+    // 3. Corrupt .qcow2 in base_dir aborts PrepareWritableState and leaves GetContentPath() intact.
+    WriteToFile(clone_dir / "corrupt.qcow2", "not a qcow2 header");
+    ASSERT_OK_AND_ASSIGN(auto bad_avd, LoadAvd("clone_ro_avd"));
+    EXPECT_THAT(bad_avd->PrepareWritableState({.read_only = true}),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         ::testing::HasSubstr("Failed to populate -read-only session directory")));
+    EXPECT_EQ(bad_avd->GetContentPath(), clone_dir);
 }
 
 }  // namespace android::goldfish::avd

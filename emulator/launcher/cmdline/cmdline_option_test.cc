@@ -213,3 +213,101 @@ TEST(CmdLineOptions, noNetsimModemIsParsed) {
     EXPECT_EQ(1, opts.no_netsim_modem);
     EXPECT_EQ(0, remaining);
 }
+
+TEST(CmdLineOptions, boolFlagWithEqualsValueDoesNotDropSubsequentOptions) {
+    AndroidOptions opts;
+    int remaining = -1;
+
+    EXPECT_EQ(0, parseOptions({"-grpc", "10287", "-grpc-use-token=false", "-no-window", "-qemu",
+                               "-L /share/qemu -smp cores=2", "-append",
+                               "panic=3 clearcpuid=111 nopti enable_test_harness=1"},
+                              &opts, &remaining));
+    EXPECT_EQ(0, remaining);
+    ASSERT_NE(nullptr, opts.grpc);
+    EXPECT_STREQ("10287", opts.grpc);
+    EXPECT_EQ(0, opts.grpc_use_token);
+    EXPECT_EQ(1, opts.no_window);
+    ASSERT_NE(nullptr, opts.qemu);
+    EXPECT_STREQ("-L /share/qemu -smp cores=2", opts.qemu);
+    ASSERT_NE(nullptr, opts.append);
+    EXPECT_STREQ("panic=3 clearcpuid=111 nopti enable_test_harness=1", opts.append->param);
+    free(opts.grpc);
+    free(opts.qemu);
+    free(opts.append->param);
+    delete opts.append;
+
+    EXPECT_EQ(0, parseOptions({"-grpc-use-token=true", "-no-window=0", "-no-audio=1"}, &opts,
+                              &remaining));
+    EXPECT_EQ(0, remaining);
+    EXPECT_EQ(1, opts.grpc_use_token);
+    EXPECT_EQ(0, opts.no_window);
+    EXPECT_EQ(1, opts.no_audio);
+
+    EXPECT_EQ(0,
+              parseOptions({"-grpc-use-token=true", "-grpc-use-token=false"}, &opts, &remaining));
+    EXPECT_EQ(0, remaining);
+    EXPECT_EQ(0, opts.grpc_use_token);
+
+    EXPECT_EQ(0, parseOptions({"-enable-vnc=false", "-no-window"}, &opts, &remaining));
+    EXPECT_EQ(0, remaining);
+    EXPECT_EQ(1, opts.no_window);
+    android_log_parse_warnings();
+
+    // An invalid value is not parsed: the argument stays in argv.
+    EXPECT_EQ(0, parseOptions({"-grpc-use-token=invalid", "-no-window"}, &opts, &remaining));
+    EXPECT_EQ(2, remaining);
+    EXPECT_EQ(0, opts.no_window);
+
+    EXPECT_EQ(0, parseOptions({"-debug-metrics=invalid", "-no-window"}, &opts, &remaining));
+    EXPECT_EQ(2, remaining);
+    EXPECT_EQ(0, opts.no_window);
+}
+
+TEST(CmdLineOptions, unrecognizedArgumentStopsParsingAndStaysInArgv) {
+    AndroidOptions opts;
+    int remaining = -1;
+
+    EXPECT_EQ(0, parseOptions({"-unknown-option", "-no-window"}, &opts, &remaining));
+    EXPECT_EQ(2, remaining);
+    EXPECT_EQ(0, opts.no_window);
+
+    EXPECT_EQ(0, parseOptions({"-bad_underscore", "-no-window"}, &opts, &remaining));
+    EXPECT_EQ(2, remaining);
+    EXPECT_EQ(0, opts.no_window);
+
+    EXPECT_EQ(0, parseOptions({"positional", "-no-window"}, &opts, &remaining));
+    EXPECT_EQ(2, remaining);
+    EXPECT_EQ(0, opts.no_window);
+
+    // Options that only the legacy emulator knows.
+    EXPECT_EQ(0, parseOptions({"-no-window", "-crash-report-mode", "disabled"}, &opts, &remaining));
+    EXPECT_EQ(2, remaining);
+    EXPECT_EQ(1, opts.no_window);
+
+    // The legacy emulator takes every argument after -qemu; this parser takes
+    // one and leaves the rest in argv.
+    std::vector<const char*> args = {"emulator", "-qemu", "-cpu", "host", nullptr};
+    int argc = static_cast<int>(args.size()) - 1;
+    char** argv = const_cast<char**>(args.data());
+    EXPECT_EQ(0, android_parse_options(&argc, &argv, &opts));
+    ASSERT_EQ(2, argc);
+    EXPECT_STREQ("host", argv[1]);
+    ASSERT_NE(nullptr, opts.qemu);
+    EXPECT_STREQ("-cpu", opts.qemu);
+    free(opts.qemu);
+}
+
+TEST(CmdLineOptions, describeUnparsedOption) {
+    EXPECT_EQ("unknown option: -crash-report-mode (please use -help for a list of valid options)",
+              android_describe_unparsed_option("-crash-report-mode"));
+    EXPECT_EQ("unknown option: host (please use -help for a list of valid options)",
+              android_describe_unparsed_option("host"));
+    EXPECT_EQ("unknown option: -unknown=1 (please use -help for a list of valid options)",
+              android_describe_unparsed_option("-unknown=1"));
+    EXPECT_EQ("unknown option: -no_window=yes (please use -help for a list of valid options)",
+              android_describe_unparsed_option("-no_window=yes"));
+    EXPECT_EQ("invalid value 'yes' for option -no-window (expected true, false, 1 or 0)",
+              android_describe_unparsed_option("-no-window=yes"));
+    EXPECT_EQ("option -grpc does not accept '=<value>', use '-grpc <value>' instead",
+              android_describe_unparsed_option("-grpc=8554"));
+}

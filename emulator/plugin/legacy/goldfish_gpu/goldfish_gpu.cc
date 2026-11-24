@@ -22,6 +22,8 @@
 #include <functional>
 #include <ios>
 #include <iterator>
+#include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -62,6 +64,7 @@
 #include "render-utils/Renderer.h"
 #include "render-utils/snapshot_operations.h"
 #include "render-utils/sync_device.h"
+#include "render-utils/virtio_gpu_ops.h"
 
 // The process-wide GoldfishGpu: the IGoldfishGpu facade that the legacy
 // goldfish_pipe / goldfish_sync / goldfish_address_space devices and the QEMU
@@ -228,7 +231,7 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
                 android::base::System::Get()->EnvGet("ANDROID_EMU_GOLDFISH_GPU_VERIFY"),
                 config.verify_mode);
 
-        Stop();
+        StopImpl(/*destroy_renderer=*/true, /*clear_display_configs=*/false);
 
         gfxstream::host::FeatureSet features;
         const bool egl_on_egl = android::base::System::Get()->EnvGet("ANDROID_EGL_ON_EGL") == "1";
@@ -275,6 +278,8 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
                     ", features='", config.renderer_features, "') failed"));
         }
 
+        std::map<int, DisplayConfigEntry> display_configs;
+        int active_display_config = -1;
         {
             absl::MutexLock lock(&mu_);
             config_ = std::move(config);
@@ -295,8 +300,11 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
             color_buffers_.clear();
             next_puid_.store(1, std::memory_order_relaxed);
             next_timeline_id_.store(1, std::memory_order_relaxed);
+            display_configs = display_configs_;
+            active_display_config = active_display_config_;
         }
 
+        ApplyDisplayConfigs(renderer.get(), display_configs, active_display_config);
         renderer->setPostCallback(&GoldfishGpu::OnPostCallback, this,
                                   /*useBgraReadback=*/true, /*displayId=*/0);
         if (has_secondary) {
@@ -307,10 +315,12 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
         return VerifyState(VerifyPhase::kSteady);
     }
 
-    void Stop() ABSL_LOCKS_EXCLUDED(mu_) override { StopImpl(/*destroy_renderer=*/true); }
+    void Stop() ABSL_LOCKS_EXCLUDED(mu_) override {
+        StopImpl(/*destroy_renderer=*/true, /*clear_display_configs=*/true);
+    }
 
     void StopForProcessExit() ABSL_LOCKS_EXCLUDED(mu_) override {
-        StopImpl(/*destroy_renderer=*/false);
+        StopImpl(/*destroy_renderer=*/false, /*clear_display_configs=*/false);
     }
 
     // `destroy_renderer == false` stops every render thread but intentionally
@@ -319,7 +329,7 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
     // calling thread and asserts (EglContext::~EglContext) at QEMU exit, when
     // the display is already being torn down. virtio-gpu-gfxstream never
     // finalizes the renderer at exit either.
-    void StopImpl(bool destroy_renderer) ABSL_LOCKS_EXCLUDED(mu_) {
+    void StopImpl(bool destroy_renderer, bool clear_display_configs) ABSL_LOCKS_EXCLUDED(mu_) {
         gfxstream::ITextureLoaderPtr old_texture_loader;
         // Same order as in Start(): the Renderer is destroyed before the
         // RenderLib it came from when they go out of scope below.
@@ -346,6 +356,10 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
             color_buffers_.clear();
             next_puid_.store(1, std::memory_order_relaxed);
             next_timeline_id_.store(1, std::memory_order_relaxed);
+            if (clear_display_configs) {
+                display_configs_.clear();
+                active_display_config_ = -1;
+            }
         }
 
         pipes_.Reset();
@@ -823,12 +837,16 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
         gfxstream::RendererPtr renderer;
         GoldfishPostCallback on_post;
         GoldfishPostCallback secondary_on_post;
+        std::map<int, DisplayConfigEntry> display_configs;
+        int active_display_config = -1;
         {
             absl::MutexLock lock(&mu_);
             phase_.Enter(SnapshotPhase::kRunning, {SnapshotPhase::kPreLoaded});
             renderer = renderer_;
             on_post = config_.on_post;
             secondary_on_post = config_.secondary_on_post;
+            display_configs = display_configs_;
+            active_display_config = active_display_config_;
         }
         if (!renderer) {
             asgs_.DrainRetired(nullptr);
@@ -837,6 +855,7 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
 
         asgs_.ReloadRingConfigs(*renderer);
         renderer->postLoad();
+        ApplyDisplayConfigs(renderer.get(), display_configs, active_display_config);
         renderer->resumeAll();
         // Blobs retired by CloseAsg() between Load() and here (none are
         // expected, but a guest-close racing the restore is harmless now).
@@ -963,6 +982,113 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
         }
     }
 
+    absl::Status ReadColorBuffer(uint32_t handle, uint32_t width, uint32_t height,
+                                 void* rgba_pixels, size_t pixels_size)
+            ABSL_LOCKS_EXCLUDED(mu_) override {
+        constexpr uint32_t kGlRgba = 0x1908;
+        constexpr uint32_t kGlUnsignedByte = 0x1401;
+        constexpr auto kMaxDim = static_cast<uint32_t>(std::numeric_limits<int>::max());
+        if (handle == 0 || width == 0 || height == 0 || width > kMaxDim || height > kMaxDim ||
+            rgba_pixels == nullptr) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                    "Invalid GoldfishGpu::ReadColorBuffer arguments (handle=", handle, ", ", width,
+                    "x", height, ", pixels=", rgba_pixels != nullptr ? "non-null" : "null", ")"));
+        }
+        const uint64_t required_bytes = uint64_t{width} * uint64_t{height} * 4ULL;
+        if (pixels_size < required_bytes) {
+            return absl::InvalidArgumentError(
+                    absl::StrCat("GoldfishGpu::ReadColorBuffer buffer size ", pixels_size,
+                                 " is smaller than required ", required_bytes, " bytes"));
+        }
+
+        gfxstream::RendererPtr renderer;
+        {
+            absl::MutexLock lock(&mu_);
+            if (!renderer_) {
+                return absl::FailedPreconditionError(
+                        "GoldfishGpu::ReadColorBuffer called when renderer is not started");
+            }
+            if (!phase_.IsRunning()) {
+                return absl::UnavailableError(
+                        "GoldfishGpu::ReadColorBuffer unavailable while renderer is quiesced");
+            }
+            renderer = renderer_;
+        }
+
+        struct AndroidVirtioGpuOps* ops = renderer->getVirtioGpuOps();
+        if (ops == nullptr || ops->read_color_buffer2 == nullptr) {
+            return absl::FailedPreconditionError(
+                    "GoldfishGpu::ReadColorBuffer unavailable: renderer exposes no virtio-gpu ops");
+        }
+        ops->read_color_buffer2(handle, /*x=*/0, /*y=*/0, static_cast<int>(width),
+                                static_cast<int>(height), kGlRgba, kGlUnsignedByte, rgba_pixels,
+                                pixels_size);
+        return absl::OkStatus();
+    }
+
+    void SetDisplayConfigs(int config_id, int w, int h, int dpi_x, int dpi_y)
+            ABSL_LOCKS_EXCLUDED(mu_) override {
+        if (config_id < 0 || w <= 0 || h <= 0) {
+            return;
+        }
+        gfxstream::RendererPtr renderer;
+        {
+            absl::MutexLock lock(&mu_);
+            display_configs_[config_id] = DisplayConfigEntry{
+                .width = w,
+                .height = h,
+                .dpi_x = dpi_x,
+                .dpi_y = dpi_y,
+            };
+            renderer = renderer_;
+        }
+        if (renderer) {
+            renderer->setDisplayConfigs(config_id, w, h, dpi_x, dpi_y);
+        }
+    }
+
+    void SetDisplayActiveConfig(int config_id) ABSL_LOCKS_EXCLUDED(mu_) override {
+        if (config_id < 0) {
+            return;
+        }
+        gfxstream::RendererPtr renderer;
+        {
+            absl::MutexLock lock(&mu_);
+            active_display_config_ = config_id;
+            renderer = renderer_;
+        }
+        if (renderer) {
+            renderer->setDisplayActiveConfig(config_id);
+        }
+    }
+
+    bool GetDisplayConfig(int config_id, int* w, int* h, int* dpi_x, int* dpi_y) const
+            ABSL_LOCKS_EXCLUDED(mu_) override {
+        absl::MutexLock lock(&mu_);
+        auto it = display_configs_.find(config_id);
+        if (it == display_configs_.end()) {
+            return false;
+        }
+        if (w != nullptr) {
+            *w = it->second.width;
+        }
+        if (h != nullptr) {
+            *h = it->second.height;
+        }
+        if (dpi_x != nullptr) {
+            *dpi_x = it->second.dpi_x;
+        }
+        if (dpi_y != nullptr) {
+            *dpi_y = it->second.dpi_y;
+        }
+        return true;
+    }
+
+    int GetDisplayActiveConfig() const ABSL_LOCKS_EXCLUDED(mu_) override {
+        absl::MutexLock lock(&mu_);
+        return active_display_config_;
+    }
+
     absl::StatusOr<uint32_t> CreateOpenglesPipe(OpenglesReadCallback on_host_data,
                                                 OpenglesWritableCallback on_writable)
             ABSL_LOCKS_EXCLUDED(mu_) override {
@@ -991,6 +1117,27 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
     void CloseOpenglesPipe(uint32_t id) override { pipes_.Close(id); }
 
   private:
+    struct DisplayConfigEntry {
+        int width = 0;
+        int height = 0;
+        int dpi_x = 0;
+        int dpi_y = 0;
+    };
+
+    static void ApplyDisplayConfigs(gfxstream::Renderer* renderer,
+                                    const std::map<int, DisplayConfigEntry>& configs,
+                                    int active_config) {
+        if (renderer == nullptr) {
+            return;
+        }
+        for (const auto& [config_id, cfg] : configs) {
+            renderer->setDisplayConfigs(config_id, cfg.width, cfg.height, cfg.dpi_x, cfg.dpi_y);
+        }
+        if (active_config >= 0) {
+            renderer->setDisplayActiveConfig(active_config);
+        }
+    }
+
     // HostCallbacks (reached from gfxstream render threads through RenderLibBridge).
     // Returns false (and logs) when no mapping callback is installed or the
     // BAR 1 mapping fails, so gfxstream can report it instead of silently
@@ -1229,6 +1376,8 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
     // goldfish_pipe GPU service bookkeeping: ColorBuffer handle -> is_active
     // (false while only re-announced by a restored refcount pipe during a load).
     std::unordered_map<uint32_t, bool> color_buffers_ ABSL_GUARDED_BY(mu_);
+    std::map<int, DisplayConfigEntry> display_configs_ ABSL_GUARDED_BY(mu_);
+    int active_display_config_ ABSL_GUARDED_BY(mu_) = -1;
     std::atomic<uint64_t> next_puid_{1};
     std::atomic<uint64_t> next_timeline_id_{1};
     std::atomic<uint32_t> last_posted_display_id_{0};

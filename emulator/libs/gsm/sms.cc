@@ -14,17 +14,22 @@
 #include "goldfish/gsm/sms.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <climits>
 #include <cstring>
+#include <optional>
 #include <utility>
 #include <vector>
 
 #include "absl/base/optimization.h"
 #include "absl/log/check.h"
 #include "absl/strings/str_cat.h"
+#include "absl/time/civil_time.h"
+#include "absl/time/time.h"
 
 #include "goldfish/gsm/alphabet.h"
+#include "utf8proc.h"
 
 namespace goldfish::gsm {
 using parsing::Utf8Iterator;
@@ -41,9 +46,13 @@ constexpr size_t kMaxMultipartPdus = 255;
  */
 constexpr size_t kMaxSeptetsWithHeaderPerPdu = 153;
 constexpr size_t kMaxBytesWithHeaderPerPdu = 134;
+constexpr size_t kMaxUtf16UnitsPerPdu = kMaxBytesPerPdu / sizeof(uint16_t);
+constexpr size_t kMaxUtf16UnitsWithHeaderPerPdu = kMaxBytesWithHeaderPerPdu / sizeof(uint16_t);
 
 constexpr uint8_t kSmsSubmitSingleType = 0x01;
 constexpr uint8_t kSmsSubmitMultipartType = 0x41;
+constexpr uint8_t kSmsDeliverSingleType = 0x24;
+constexpr uint8_t kSmsDeliverMultipartType = 0x64;
 constexpr uint8_t kDcsGsm7 = 0x00;
 constexpr uint8_t kDcsUtf16Be = 0x08;
 constexpr size_t kConcatUdhBytes = 6U;
@@ -94,16 +103,6 @@ std::pair<size_t, size_t> CutOnePduGsm7(Utf8Iterator utf8i, size_t remaining_sep
     }
 
     return {septets_in_this_pdu, chars_in_this_pdu};
-}
-
-size_t CutOnePduUcs2(Utf8Iterator utf8i, size_t remaining_chars) {
-    size_t chars_in_this_pdu = 0;
-
-    for (int32_t unicode; remaining_chars && (unicode = utf8i()) >= 0;
-         --remaining_chars, ++chars_in_this_pdu) {
-    }
-
-    return chars_in_this_pdu;
 }
 
 Utf8Iterator PackGsm7Septets(std::vector<uint8_t>& dst, Utf8Iterator msgi,
@@ -239,78 +238,204 @@ Utf8Iterator EncodeSmsPduGsm7(std::vector<uint8_t>& dst, Utf8Iterator msgi, cons
     return PackGsm7Septets(dst, msgi, msg_chars_in_pdu, pad_bits);
 }
 
-Utf8Iterator EncodeSmsPduUcs2(std::vector<uint8_t>& dst, Utf8Iterator msgi, const size_t num_pdus,
-                              const size_t max_chars_per_pdu, const size_t pdu_index) {
-    size_t chars_in_this_pdu = CutOnePduUcs2(msgi, max_chars_per_pdu);
+struct Utf16Codepoint {
+    uint16_t first;
+    std::optional<uint16_t> second;
 
-    if (num_pdus > 1U) {
-        dst.push_back(static_cast<uint8_t>(kConcatUdhBytes + (chars_in_this_pdu * 2U)));
-        EncodeSmsHeader(dst, 0, static_cast<uint8_t>(num_pdus), static_cast<uint8_t>(pdu_index));
-    } else {
-        dst.push_back(static_cast<uint8_t>(chars_in_this_pdu * 2U));
+    size_t UnitCount() const { return second.has_value() ? 2U : 1U; }
+
+    void AppendTo(std::vector<uint16_t>& dst) const {
+        dst.push_back(first);
+        if (second.has_value()) {
+            dst.push_back(*second);
+        }
+    }
+};
+
+std::optional<std::pair<std::vector<Utf16Codepoint>, size_t>> DecodeUtf8ToUtf16(
+        const std::string_view utf8str) {
+    std::vector<Utf16Codepoint> codepoints;
+    size_t total_units = 0;
+
+    const auto* cursor = reinterpret_cast<const utf8proc_uint8_t*>(utf8str.data());
+    const auto* const end = cursor + utf8str.size();
+    while (cursor < end) {
+        utf8proc_int32_t raw_cp = 0;
+        const utf8proc_ssize_t consumed = ::utf8proc_iterate(cursor, end - cursor, &raw_cp);
+        if (consumed <= 0 || raw_cp < 0) {
+            return std::nullopt;
+        }
+        cursor += consumed;
+
+        const auto unicode = static_cast<uint32_t>(raw_cp);
+        if (IsValidUcs2(unicode)) {
+            codepoints.push_back({static_cast<uint16_t>(unicode), std::nullopt});
+            ++total_units;
+            continue;
+        }
+        if (unicode >= 0x10000U && unicode <= 0x10FFFFU) {
+            const uint32_t adjusted = unicode - 0x10000U;
+            const auto high = static_cast<uint16_t>(0xD800U + (adjusted >> 10U));
+            const auto low = static_cast<uint16_t>(0xDC00U + (adjusted & 0x3FFU));
+            codepoints.push_back({high, low});
+            total_units += 2U;
+            continue;
+        }
+        return std::nullopt;
     }
 
-    for (; chars_in_this_pdu; --chars_in_this_pdu) {
-        const int32_t unicode = msgi();
-        DCHECK(unicode >= 0);
-        DCHECK(IsValidUcs2(static_cast<uint32_t>(unicode)));
-
-        dst.push_back(static_cast<uint8_t>(unicode >> CHAR_BIT));
-        dst.push_back(static_cast<uint8_t>(unicode));
-    }
-
-    return msgi;
+    return std::pair{std::move(codepoints), total_units};
 }
 
-Utf8Iterator EncodeSmsPdu(std::vector<uint8_t>& dst, const uint8_t message_reference,
-                          const SmsAddress& recipient, Utf8Iterator msgi, const size_t num_pdus,
-                          const Encoding encoding, const size_t units_per_pdu,
-                          const size_t pdu_index) {
+std::optional<std::vector<std::vector<uint16_t>>> ChunkUtf16Units(const std::string_view utf8str) {
+    const auto decoded = DecodeUtf8ToUtf16(utf8str);
+    if (!decoded.has_value()) {
+        return std::nullopt;
+    }
+    const auto& [codepoints, total_units] = *decoded;
+
+    if (total_units <= kMaxUtf16UnitsPerPdu) {
+        std::vector<uint16_t> single_chunk;
+        single_chunk.reserve(total_units);
+        for (const Utf16Codepoint& cp : codepoints) {
+            cp.AppendTo(single_chunk);
+        }
+        return std::vector<std::vector<uint16_t>>{std::move(single_chunk)};
+    }
+
+    std::vector<std::vector<uint16_t>> chunks;
+    std::vector<uint16_t> current;
+    current.reserve(kMaxUtf16UnitsWithHeaderPerPdu);
+    for (const Utf16Codepoint& cp : codepoints) {
+        if (current.size() + cp.UnitCount() > kMaxUtf16UnitsWithHeaderPerPdu) {
+            chunks.push_back(std::move(current));
+            current.clear();
+            current.reserve(kMaxUtf16UnitsWithHeaderPerPdu);
+        }
+        cp.AppendTo(current);
+    }
+    if (!current.empty()) {
+        chunks.push_back(std::move(current));
+    }
+    return chunks;
+}
+
+void EncodeUtf16Chunk(std::vector<uint8_t>& dst, const std::vector<uint16_t>& units,
+                      const size_t num_pdus, const size_t pdu_index) {
+    const size_t payload_bytes = units.size() * sizeof(uint16_t);
+    if (num_pdus > 1U) {
+        dst.push_back(static_cast<uint8_t>(kConcatUdhBytes + payload_bytes));
+        EncodeSmsHeader(dst, 0, static_cast<uint8_t>(num_pdus), static_cast<uint8_t>(pdu_index));
+    } else {
+        dst.push_back(static_cast<uint8_t>(payload_bytes));
+    }
+
+    for (const uint16_t unit : units) {
+        dst.push_back(static_cast<uint8_t>(unit >> CHAR_BIT));
+        dst.push_back(static_cast<uint8_t>(unit & 0xFFU));
+    }
+}
+
+uint8_t EncodeBcdByte(const int value) {
+    const int clamped = ((value % 100) + 100) % 100;
+    return static_cast<uint8_t>(((clamped % 10) << 4U) | ((clamped / 10) & 0x0FU));
+}
+
+void EncodeServiceCentreTimestampUtc(std::vector<uint8_t>& dst, const absl::Time timestamp) {
+    const absl::CivilSecond cs = absl::ToCivilSecond(timestamp, absl::UTCTimeZone());
+    dst.push_back(EncodeBcdByte(static_cast<int>(cs.year() % 100)));
+    dst.push_back(EncodeBcdByte(cs.month()));
+    dst.push_back(EncodeBcdByte(cs.day()));
+    dst.push_back(EncodeBcdByte(cs.hour()));
+    dst.push_back(EncodeBcdByte(cs.minute()));
+    dst.push_back(EncodeBcdByte(cs.second()));
+    dst.push_back(0x00);  // UTC timezone offset (0 quarter-hours)
+}
+
+enum class PduDirection : uint8_t {
+    kSubmit,
+    kDeliver,
+};
+
+void EncodePduEnvelope(std::vector<uint8_t>& dst, const PduDirection direction,
+                       const uint8_t message_reference, const SmsAddress& address,
+                       const size_t num_pdus, const Encoding encoding, const absl::Time timestamp) {
     // 1. SCA (Service Center Address): 00 means use default from SIM/Modem.
     dst.push_back(0x00);
 
-    // 2. PDU-Type: 0x01 is SMS-SUBMIT.
-    // Bit 6 (0x40) is the UDHI (User Data Header Indicator) for multipart.
-    dst.push_back((num_pdus > 1U) ? kSmsSubmitMultipartType : kSmsSubmitSingleType);
+    // 2. PDU-Type (with UDHI bit 0x40 when multipart).
+    if (direction == PduDirection::kSubmit) {
+        dst.push_back((num_pdus > 1U) ? kSmsSubmitMultipartType : kSmsSubmitSingleType);
+        dst.push_back(message_reference);
+    } else {
+        dst.push_back((num_pdus > 1U) ? kSmsDeliverMultipartType : kSmsDeliverSingleType);
+    }
 
-    // 3. MR (Message Reference): Typically an incrementing counter.
-    dst.push_back(message_reference);
-
-    // 4. DA (Destination Address): Replaces OA/Sender.
-    EncodeSmsAddress(dst, recipient);
-
-    // 5. PID (Protocol Identifier): 00 is standard.
+    // 3. Address (DA for SUBMIT, OA for DELIVER), PID (0x00), and DCS.
+    EncodeSmsAddress(dst, address);
     dst.push_back(0x00);
-
-    // 6. DCS (Data Coding Scheme): 00 for GSM7, 08 for UCS2.
     dst.push_back((encoding == Encoding::GSM7) ? kDcsGsm7 : kDcsUtf16Be);
 
-    // Note: VP (Validity Period) is omitted here because PDU-Type bits 3-4 are 0.
-
-    // 7 & 8. UDL and UD (handled inside specific encoders).
-    switch (encoding) {
-    case Encoding::GSM7:
-        return EncodeSmsPduGsm7(dst, msgi, num_pdus, units_per_pdu, pdu_index);
-    case Encoding::UCS2:
-        return EncodeSmsPduUcs2(dst, msgi, num_pdus, units_per_pdu, pdu_index);
-    default:
-        ABSL_UNREACHABLE();
+    // 4. SCTS is present on SMS-DELIVER only.
+    if (direction == PduDirection::kDeliver) {
+        EncodeServiceCentreTimestampUtc(dst, timestamp);
     }
 }
 
-absl::StatusOr<std::vector<SmsPdu>> SmsPdusFromUtf8(const uint8_t message_reference,
-                                                    const SmsAddress& sender,
-                                                    const std::string_view message,
-                                                    const size_t num_pdus, const Encoding encoding,
-                                                    const size_t units_per_pdu) {
-    std::vector<SmsPdu> pdus(num_pdus);
-
-    Utf8Iterator msgi(message);
-    for (size_t i = 0; i < num_pdus; ++i) {
-        msgi = EncodeSmsPdu(pdus[i].data, message_reference, sender, msgi, num_pdus, encoding,
-                            units_per_pdu, i);
+absl::StatusOr<std::vector<SmsPdu>> EncodeSmsPdusFromUtf8Impl(const PduDirection direction,
+                                                              const std::string_view sender,
+                                                              const std::string_view message,
+                                                              const absl::Time timestamp) {
+    auto address = ParseSmsAddress(sender);
+    if (!address.ok()) {
+        return address.status();
     }
 
+    if (message.empty() || CalculateGsm7SizeSeptets(message) >= 0) {
+        const int32_t num_septets = message.empty() ? 0 : CalculateGsm7SizeSeptets(message);
+        const size_t septets_per_pdu = (static_cast<size_t>(num_septets) <= kMaxSeptetsPerPdu)
+                                               ? kMaxSeptetsPerPdu
+                                               : kMaxSeptetsWithHeaderPerPdu;
+        const size_t num_pdus = (static_cast<size_t>(num_septets) <= kMaxSeptetsPerPdu)
+                                        ? 1U
+                                        : CalculateGsm7NumPdus(message, septets_per_pdu);
+        if (num_pdus > kMaxMultipartPdus) {
+            return absl::InvalidArgumentError(
+                    absl::StrCat("Failed to encode SMS message: message requires ", num_pdus,
+                                 " concatenated GSM-7 PDUs, exceeding the 3GPP maximum of ",
+                                 kMaxMultipartPdus, ". Shorten the SMS message text."));
+        }
+
+        std::vector<SmsPdu> pdus(num_pdus);
+        Utf8Iterator msgi(message);
+        for (size_t i = 0; i < num_pdus; ++i) {
+            EncodePduEnvelope(pdus[i].data, direction, /*message_reference=*/0, *address, num_pdus,
+                              Encoding::GSM7, timestamp);
+            msgi = EncodeSmsPduGsm7(pdus[i].data, msgi, num_pdus, septets_per_pdu, i);
+        }
+        return pdus;
+    }
+
+    const auto utf16_chunks = ChunkUtf16Units(message);
+    if (!utf16_chunks.has_value()) {
+        return absl::InvalidArgumentError(
+                "Failed to encode SMS message: message contains invalid UTF-8 or unrepresentable "
+                "Unicode codepoints. Provide valid UTF-8 text.");
+    }
+    const size_t num_pdus = utf16_chunks->size();
+    if (num_pdus > kMaxMultipartPdus) {
+        return absl::InvalidArgumentError(
+                absl::StrCat("Failed to encode SMS message: message requires ", num_pdus,
+                             " concatenated UTF-16 PDUs, exceeding the 3GPP maximum of ",
+                             kMaxMultipartPdus, ". Shorten the SMS message text."));
+    }
+
+    std::vector<SmsPdu> pdus(num_pdus);
+    for (size_t i = 0; i < num_pdus; ++i) {
+        EncodePduEnvelope(pdus[i].data, direction, /*message_reference=*/0, *address, num_pdus,
+                          Encoding::UCS2, timestamp);
+        EncodeUtf16Chunk(pdus[i].data, (*utf16_chunks)[i], num_pdus, i);
+    }
     return pdus;
 }
 
@@ -338,52 +463,13 @@ absl::StatusOr<SmsAddress> ParseSmsAddress(const std::string_view str) {
 
 absl::StatusOr<std::vector<SmsPdu>> SmsPdusFromUtf8(const std::string_view sender,
                                                     const std::string_view message) {
-    auto address = ParseSmsAddress(sender);
-    if (!address.ok()) {
-        return address.status();
-    }
+    return EncodeSmsPdusFromUtf8Impl(PduDirection::kSubmit, sender, message, absl::UnixEpoch());
+}
 
-    size_t units_per_pdu = 0;
-    size_t num_pdus = 0;
-    Encoding encoding = Encoding::GSM7;
-
-    if (message.empty()) {
-        units_per_pdu = kMaxSeptetsPerPdu;
-        num_pdus = 1U;
-        encoding = Encoding::GSM7;
-    } else if (const int32_t num_septets = CalculateGsm7SizeSeptets(message); num_septets > 0) {
-        if (static_cast<size_t>(num_septets) <= kMaxSeptetsPerPdu) {
-            units_per_pdu = kMaxSeptetsPerPdu;
-            num_pdus = 1U;
-        } else {
-            units_per_pdu = kMaxSeptetsWithHeaderPerPdu;
-            num_pdus = CalculateGsm7NumPdus(message, units_per_pdu);
-        }
-
-        encoding = Encoding::GSM7;
-    } else if (const int32_t num_symbols = CalculateUcs2SizeSymbols(message); num_symbols > 0) {
-        const size_t num_bytes = sizeof(uint16_t) * static_cast<size_t>(num_symbols);
-
-        const size_t bytes_per_pdu =
-                (num_bytes > kMaxBytesPerPdu) ? kMaxBytesWithHeaderPerPdu : num_bytes;
-
-        units_per_pdu = bytes_per_pdu / sizeof(uint16_t);
-        num_pdus = (num_bytes + bytes_per_pdu - 1U) / bytes_per_pdu;
-        encoding = Encoding::UCS2;
-    } else {
-        return absl::InvalidArgumentError(
-                "Failed to encode SMS message: message contains invalid UTF-8 sequences or "
-                "unrepresentable characters. Provide valid UTF-8 text.");
-    }
-
-    if (num_pdus > kMaxMultipartPdus) {
-        return absl::InvalidArgumentError(
-                absl::StrCat("Failed to encode SMS message: message requires ", num_pdus,
-                             " concatenated PDUs, exceeding the 3GPP maximum of ",
-                             kMaxMultipartPdus, ". Shorten the SMS message text."));
-    }
-
-    return SmsPdusFromUtf8(0, *address, message, num_pdus, encoding, units_per_pdu);
+absl::StatusOr<std::vector<SmsPdu>> SmsDeliverPdusFromUtf8(const std::string_view sender,
+                                                           const std::string_view message,
+                                                           const absl::Time timestamp) {
+    return EncodeSmsPdusFromUtf8Impl(PduDirection::kDeliver, sender, message, timestamp);
 }
 
 absl::StatusOr<std::vector<SmsPdu>> SmsPdusFromBinary(std::vector<uint8_t> binary) {

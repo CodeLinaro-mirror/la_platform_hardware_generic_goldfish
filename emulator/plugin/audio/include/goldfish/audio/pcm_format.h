@@ -195,7 +195,7 @@ void FillGuestSilence(GuestPcmFormat format, bool big_endian, void* dst, size_t 
  * Encodes a single normalized `[-1.0, 1.0]` sample into @p dst in @p format, byte-swapping
  * multi-byte values when @p swap_endian is true.
  */
-void EncodeGuestSample(GuestPcmFormat format, bool swap_endian, double sample, uint8_t* dst);
+void EncodeGuestSample(GuestPcmFormat format, bool swap_endian, float sample, uint8_t* dst);
 
 /**
  * Clamps and encodes @p sample_count normalized interleaved samples into @p dst in the format and

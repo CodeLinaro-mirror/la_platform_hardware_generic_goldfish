@@ -23,10 +23,13 @@
  *    - 16 KiB:  304 ns   (50.3 GiB/s)
  *    - 64 KiB:  2.23 us  (27.4 GiB/s)
  *    - 1 MiB:   75.9 us  (12.9 GiB/s)
- * 2. Multi-Stream O(streams) Scan Overhead (BM_VsockHostToGuestStreamScaling, 16 KiB):
- *    - 0 idle streams:   366 ns   (41.7 GiB/s)
- *    - 32 idle streams:  444 ns   (34.3 GiB/s)
- *    - 128 idle streams: 1,528 ns ( 9.99 GiB/s) -- 4.2x slowdown from std::set scan
+ * 2. Multi-Stream Scaling (BM_VsockHostToGuestStreamScaling, 16 KiB;
+ *    BM_VsockSmallPacketStreamScaling, 64 B):
+ *    - 16 KiB with 0 / 8 / 32 / 128 idle streams: 320-326 ns (~47 GiB/s;
+ *      previously 1,534 ns / 9.95 GiB/s at 128 idle streams from std::set scan,
+ *      4.71x speedup)
+ *    - 64 B with 0 / 8 / 32 / 128 idle streams: 67-70 ns (~911 MiB/s;
+ *      previously 738 ns / 82.7 MiB/s at 128 idle streams, 11.0x speedup)
  * 3. Direct Guest -> Host (BM_VsockGuestToHostDirect, 4 KiB iovec pages):
  *    - 4 KiB:   46.1 ns  ( 82.8 GiB/s)
  *    - 64 KiB:  393 ns   (155.3 GiB/s)
@@ -370,6 +373,33 @@ void BM_VsockHostToGuestStreamScaling(benchmark::State& state) {
                             static_cast<int64_t>(kChunkSize));
 }
 
+// 2b. Host -> Guest small-packet (64-byte control/RPC) scaling with N
+// concurrent idle VSOCK streams in mStreams.
+void BM_VsockSmallPacketStreamScaling(benchmark::State& state) {
+    constexpr size_t kSmallPacketSize = 64;
+    const int num_idle_streams = static_cast<int>(state.range(0));
+    const std::vector<char> payload(kSmallPacketSize, 'C');
+
+    FakeVirtioVsockBackend backend;
+    std::vector<SocketPtr> idle_sockets;
+    idle_sockets.reserve(num_idle_streams);
+    for (int i = 0; i < num_idle_streams; ++i) {
+        idle_sockets.push_back(Connect(kAdbGuestPort + 1 + i, PlugPtr(new NoopPlug())));
+        backend.AcceptLastConnectionRequest(kAdbGuestPort + 1 + i);
+    }
+
+    SocketPtr active_socket = Connect(kAdbGuestPort, PlugPtr(new NoopPlug()));
+    const uint32_t active_host_port = backend.AcceptLastConnectionRequest(kAdbGuestPort);
+
+    for (auto _ : state) {
+        active_socket->SendAsync(payload.data(), payload.size());
+        backend.AcknowledgeGuestRx(active_host_port);
+    }
+
+    state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
+                            static_cast<int64_t>(kSmallPacketSize));
+}
+
 // 3. Direct Guest -> Host (4 KiB virtqueue iovec segments -> IPlug::OnReceive).
 void BM_VsockGuestToHostDirect(benchmark::State& state) {
     const auto payload_size = static_cast<size_t>(state.range(0));
@@ -448,7 +478,7 @@ void BM_VsockGuestToHostHalPlugAdapter(benchmark::State& state) {
             ->PostAndWait([&]() {
                 HalPlugFactory::Connect(
                         kAdbGuestPort, [hal_plug]() { return hal_plug; }, client_loop.get(),
-                        qemu_loop.get(), [](bool) {});
+                        qemu_loop.get(), [](bool) {}, nullptr);
                 host_port = backend.AcceptLastConnectionRequest();
             })
             .IgnoreError();
@@ -493,7 +523,7 @@ void BM_VsockHostToGuestHalPlugMarshalling(benchmark::State& state) {
             ->PostAndWait([&]() {
                 HalPlugFactory::Connect(
                         kAdbGuestPort, [hal_plug]() { return hal_plug; }, client_loop.get(),
-                        qemu_loop.get(), [](bool) {});
+                        qemu_loop.get(), [](bool) {}, nullptr);
                 host_port = backend.AcceptLastConnectionRequest();
             })
             .IgnoreError();
@@ -524,6 +554,8 @@ BENCHMARK(BM_VsockHostToGuestDirect)
         ->Args({1 << 20, 1});
 
 BENCHMARK(BM_VsockHostToGuestStreamScaling)->Arg(0)->Arg(8)->Arg(32)->Arg(128);
+
+BENCHMARK(BM_VsockSmallPacketStreamScaling)->Arg(0)->Arg(8)->Arg(32)->Arg(128);
 
 BENCHMARK(BM_VsockGuestToHostDirect)->RangeMultiplier(4)->Range(4 << 10, 1 << 20);
 

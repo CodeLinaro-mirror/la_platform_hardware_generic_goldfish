@@ -32,6 +32,7 @@ struct DeviceInfo {
     std::string variant;
     std::string arch;
     std::string avd_path;
+    std::string timezone;
 };
 
 // Describes the chip (ChipInfo.chip over gRPC). Only `kind` is required.

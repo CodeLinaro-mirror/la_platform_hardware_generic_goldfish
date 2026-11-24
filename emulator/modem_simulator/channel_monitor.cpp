@@ -28,6 +28,18 @@
 #include "host/commands/modem_simulator/modem_simulator.h"
 
 namespace cuttlefish {
+namespace {
+
+Client* FindClientById(const std::vector<std::unique_ptr<Client>>& clients,
+                       ClientId client_id) {
+  auto it = std::find_if(clients.begin(), clients.end(),
+                         [client_id](const std::unique_ptr<Client>& client) {
+                           return client->Id() == client_id;
+                         });
+  return it != clients.end() ? it->get() : nullptr;
+}
+
+}  // namespace
 
 constexpr int32_t kMaxCommandLength = 4096;
 
@@ -36,13 +48,13 @@ size_t ClientId::GetNextId() {
   return next_id.fetch_add(1) + 1U;
 }
 
-Client::Client(SharedFD fd) : client_read_fd_(fd), client_write_fd_(fd) {}
+Client::Client(SharedFD fd) : Client(fd, fd, RIL) {}
 
 Client::Client(SharedFD read, SharedFD write)
-    : client_read_fd_(std::move(read)), client_write_fd_(std::move(write)) {}
+    : Client(std::move(read), std::move(write), RIL) {}
 
 Client::Client(SharedFD fd, ClientType client_type)
-    : type(client_type), client_read_fd_(fd), client_write_fd_(fd) {}
+    : Client(fd, fd, client_type) {}
 
 Client::Client(SharedFD read, SharedFD write, ClientType client_type)
     : type(client_type),
@@ -192,14 +204,8 @@ void ChannelMonitor::SendUnsolicitedCommand(const std::string& response) {
 
 void ChannelMonitor::SendRemoteCommand(const ClientId clientId, const std::string& response) {
   const absl::MutexLock lock(remote_clients_mutex_);
-  const auto i = std::find_if(
-      remote_clients_.begin(), remote_clients_.end(),
-      [clientId](const std::unique_ptr<Client>& client) {
-          return client->Id() == clientId;
-      });
-
-  if (i != remote_clients_.end()) {
-    (*i)->SendCommandResponse(response);
+  if (auto* client = FindClientById(remote_clients_, clientId)) {
+    client->SendCommandResponse(response);
   } else {
     VLOG(1) << "Remote client has closed.";
   }
@@ -208,18 +214,13 @@ void ChannelMonitor::SendRemoteCommand(const ClientId clientId, const std::strin
 void ChannelMonitor::CloseRemoteConnection(const ClientId clientId) {
   {
     const absl::MutexLock lock(remote_clients_mutex_);
-    const auto i = std::find_if(
-        remote_clients_.begin(), remote_clients_.end(),
-        [clientId](const std::unique_ptr<Client>& client) {
-            return client->Id() == clientId;
-        });
-
-    if (i == remote_clients_.end()) {
+    auto* client = FindClientById(remote_clients_, clientId);
+    if (!client) {
       VLOG(1) << "Remote client has been erased.";
       return;
     }
 
-    (*i)->Close();
+    client->Close();
   }
 
   // Trigger monitor loop
@@ -248,19 +249,17 @@ void ChannelMonitor::MonitorLoop() {
     read_set.Set(server_);
     read_set.Set(read_pipe_);
 
-    for (auto& client : clients_) {
-      if (client->is_valid) {
-        read_set.Set(client->client_read_fd_);
-      }
-    }
-
-    {
-      const absl::MutexLock lock(remote_clients_mutex_);
-      for (auto& client : remote_clients_) {
+    const auto add_valid_clients = [&read_set](const auto& clients) {
+      for (const auto& client : clients) {
         if (client->is_valid) {
           read_set.Set(client->client_read_fd_);
         }
       }
+    };
+    add_valid_clients(clients_);
+    {
+      const absl::MutexLock lock(remote_clients_mutex_);
+      add_valid_clients(remote_clients_);
     }
 
     int num_fds = cuttlefish::Select(&read_set, nullptr, nullptr, nullptr);
@@ -290,22 +289,16 @@ void ChannelMonitor::MonitorLoop() {
         std::erase_if(remote_clients_, is_invalid_client);
       }
 
-      std::erase_if(clients_, [&read_set, this](const std::unique_ptr<Client>& client) {
-        if (read_set.IsSet(client->client_read_fd_)) {
-          return !ReadCommand(*client);
-        } else {
-          return false;  // keep it
-        }
-      });
+      const auto read_or_drop_client =
+          [&read_set, this](const std::unique_ptr<Client>& client) {
+            return read_set.IsSet(client->client_read_fd_) &&
+                   !ReadCommand(*client);
+          };
+
+      std::erase_if(clients_, read_or_drop_client);
 
       const absl::MutexLock lock(remote_clients_mutex_);
-      std::erase_if(remote_clients_, [&read_set, this](const std::unique_ptr<Client>& client) {
-        if (read_set.IsSet(client->client_read_fd_)) {
-          return !ReadCommand(*client);
-        } else {
-          return false;  // keep it
-        }
-      });
+      std::erase_if(remote_clients_, read_or_drop_client);
     } else {
       // Ignore errors here
       LOG(ERROR) << "Select call returned error : " << strerror(errno);

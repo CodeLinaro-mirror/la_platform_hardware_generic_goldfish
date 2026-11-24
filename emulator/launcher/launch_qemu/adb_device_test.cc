@@ -62,6 +62,21 @@ TEST(AdbDeviceTest, CustomPortFromPorts) {
                 ElementsAre(Eq("-device"), Eq("virtio-goldfish-adb,host_port=5581")));
 }
 
+TEST(AdbDeviceTest, OmitsVirtioAdbBelowApi31) {
+    EmulatorPorts ports{.adb_port = 5581};
+    FakeEmulator emu(std::move(ports), {});
+
+    AdbDevice dev;
+    EXPECT_OK(dev.initialize(emu.config()));
+
+    EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(kVirtioVsockMinApiLevel - 1));
+    EXPECT_THAT(dev.getQemuParameters(emu.config()), IsEmpty());
+
+    EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(kVirtioVsockMinApiLevel));
+    EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                ElementsAre(Eq("-device"), Eq("virtio-goldfish-adb,host_port=5581")));
+}
+
 TEST(AdbDeviceTest, InvalidPorts) {
     AndroidOptions opts{.ports = "1234"};
     FakeEmulator emu(std::move(opts));

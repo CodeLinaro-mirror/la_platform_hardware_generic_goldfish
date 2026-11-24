@@ -18,6 +18,7 @@
 
 #include "absl/status/status.h"
 
+#include "goldfish/adb/adb_shell_runner.h"
 #include "goldfish/async/testing/test_event_loop.h"
 #include "goldfish/avd/avd_universe.h"
 #include "goldfish/metrics/metrics_reporter.h"
@@ -51,6 +52,8 @@ class FakeAvdVirtualClockHolder {
 class FakeAvdUniverse : private detail::FakeAvdVirtualClockHolder, public AvdUniverse {
   public:
     FakeAvdUniverse();
+    /** @brief A universe with the given properties (e.g. `avd_api`, `serial_number`). */
+    explicit FakeAvdUniverse(std::unique_ptr<AvdProperties> props);
     ~FakeAvdUniverse() override;
 
     async::EventLoop& GetQemuEventLoop() override;
@@ -60,6 +63,12 @@ class FakeAvdUniverse : private detail::FakeAvdVirtualClockHolder, public AvdUni
     std::shared_ptr<grpc::v2::IInputDispatcher> GetInputDispatcher() override;
     /** @brief Shuts down `GetInputDispatcher()`; there is no QEMU loop to stop. */
     void OnPreGrpcShutdown() override;
+
+    /** @brief Installs the ADB worker returned by `GetAdbShell()` (none by default). */
+    void SetAdbShell(std::shared_ptr<adb::AdbShellRunner> adb_shell) {
+        adb_shell_ = std::move(adb_shell);
+    }
+    adb::AdbShellRunner* GetAdbShell() override { return adb_shell_.get(); }
 
     /** @brief Returns the test event loop driving `GetInputDispatcher()`. */
     async::testing::TestEventLoop& input_loop() { return *input_loop_; }
@@ -72,6 +81,7 @@ class FakeAvdUniverse : private detail::FakeAvdVirtualClockHolder, public AvdUni
 
   private:
     metrics::MetricsReporter metrics_reporter_;
+    std::shared_ptr<adb::AdbShellRunner> adb_shell_;
     // In this order, so the dispatcher is released first; the destructor
     // shuts it down before, for holders that outlive the universe.
     std::unique_ptr<async::testing::TestEventLoop> input_loop_;

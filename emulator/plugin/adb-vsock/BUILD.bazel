@@ -11,7 +11,7 @@ cc_library(
     includes = ["include"],
     visibility = ["//visibility:public"],
     deps = [
-        "//emulator/plugin/adb-vsock/host",
+        "//emulator/libs/adbkey:adb_host_server",
         "//emulator/plugin/adb-vsock/logger",
         "//emulator/plugin/avd:avd_info",
         "//emulator/plugin/vsock_goldfish:goldfish_vsock_hdrs",

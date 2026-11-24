@@ -7,8 +7,9 @@
 ## Integration Guide
 | Class / Interface | Bazel Target | Header Path | Description |
 | :--- | :--- | :--- | :--- |
-| `netsim_netdev_register_types` | `:netsim-netdev` | `.../netsim_netdev.h` | Registers `netsim-netdev` (WiFi). |
-| `netsim_chardev_register_types` | `:netsim-chardev` | `.../netsim_chardev.h` | Registers `chardev-netsim-bt`, `chardev-netsim-uwb`, and `chardev-netsim-nfc`. |
+| `netsim_netdev_register_types` | `:netsim-netdev` | `.../netsim_netdev.h` | Registers `netsim-netdev` (WiFi & Cellular Data). |
+| `netsim_chardev_register_types` | `:netsim-chardev` | `.../netsim_chardev.h` | Registers `chardev-netsim-bt`, `chardev-netsim-uwb`, `chardev-netsim-nfc`, and `chardev-netsim-cellular`. |
+| `NetsimModemClient` | `:netsim_modem_client` | `.../netsim_modem_client.h` | Implements `IModemSimulatorClient` over `netsimd`'s `CellService` and `FrontendService` for the gRPC `Modem` service. |
 
 ## Critical Infrastructure
 * **NetsimTransport:** Handles the gRPC streaming connection to `netsimd`.

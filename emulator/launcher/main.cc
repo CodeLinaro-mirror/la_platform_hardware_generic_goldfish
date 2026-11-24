@@ -26,6 +26,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/debugging/failure_signal_handler.h"
@@ -38,6 +39,7 @@
 #include "absl/strings/substitute.h"
 #include "absl/time/time.h"
 
+#include "android/base/fd_util.h"
 #include "android/base/studio_log_sink.h"
 #include "android/base/system.h"
 #include "android/cmdline_option.h"
@@ -47,7 +49,6 @@
 #include "android/goldfish/input_paths.h"
 #include "android/main_help.h"
 #include "android/status/status_macros.h"
-#include "avd_session_lock.h"
 #include "feature_pattern_downloader.h"
 #include "goldfish/async/libuv_event_loop.h"
 #include "goldfish/async/libuv_process_launcher.h"
@@ -64,14 +65,13 @@
 #include "host_info.h"
 #include "launcher.h"
 #include "logging.h"
+#include "prelaunch.h"
 #include "qemu-version.h"
 #include "trampoline.h"
 #include "uv.h"
 
 namespace {
 namespace fs = std::filesystem;
-
-constexpr int EMULATOR_COMPATIBLE_QEMU_VERSION = 10;
 
 constexpr std::string_view kUpdateRepositoryUrl =
         "https://dl.google.com/android/repository/repository2-3.xml";
@@ -334,6 +334,13 @@ MainResult RunMain(int argc, char** argv) {
     if (android_parse_options(&argc, &argv, &opts) < 0) {
         return {.exit_code = 1};
     }
+    // The parser stops at the first argument it does not recognize. The legacy
+    // emulator accepts command lines that this parser does not (e.g. several
+    // arguments after -qemu), and it gets the original arguments when we
+    // trampoline, so this only becomes an error once we know that this
+    // launcher handles the request.
+    const std::string unparsed_option_error =
+            argc > 1 ? android_describe_unparsed_option(argv[1]) : std::string();
 
 #ifdef _WIN32
     if (!opts.no_boot_anim && !opts.boot_anim) {
@@ -349,6 +356,17 @@ MainResult RunMain(int argc, char** argv) {
 
     configureLogging(opts);
     android_log_parse_warnings();
+
+    if (auto status = android::base::RaiseFileDescriptorLimit(); !status.ok()) {
+        LOG(WARNING) << status;
+    }
+
+    if (opts.read_only && opts.wipe_data) {
+        LOG(ERROR) << "-read-only and -wipe-data cannot be used together. Omit -read-only to "
+                      "reset persistent AVD data with -wipe-data, or omit -wipe-data to launch a "
+                      "temporary -read-only session.";
+        return {.exit_code = 1};
+    }
 
     if (!android::base::System::IsUtf8CodePage()) {
         LOG(ERROR) << "Active system code page is not UTF-8. The Android Emulator requires "
@@ -395,6 +413,11 @@ MainResult RunMain(int argc, char** argv) {
         return {.exit_code = 1};
     }
 
+    if ((opts.list_avds || opts.snapshot_list) && !unparsed_option_error.empty()) {
+        LOG(ERROR) << unparsed_option_error;
+        return {.exit_code = 1};
+    }
+
     if (opts.list_avds) {
         ListAvds(opts, *user_paths, opts.verbose);
         return {.exit_code = 0};
@@ -420,7 +443,7 @@ MainResult RunMain(int argc, char** argv) {
     }
 
     if (auto status = android::crashreport::CrashSystem::Get().Initialize({
-                .handler_path = emulator_paths->crashpad_handler_binary,
+            .handler_path = emulator_paths->crashpad_handler_binary,
         });
         !status.ok()) {
         LOG(WARNING) << "Failed to initialize crashreporting: " << status.message();
@@ -468,7 +491,7 @@ MainResult RunMain(int argc, char** argv) {
     auto crash_consent = metrics_writer_config.user_upload_consent
                                  ? android::crashreport::Consent::ALWAYS
                                  : android::crashreport::Consent::NEVER;
-    android::crashreport::CrashSystem::Get().UploadEntries(crash_consent);
+    android::crashreport::CrashSystem::Get().UploadEntries(crash_consent, {});
 
     // This is needed for gfxstream to be able to load GL libs.
     // TODO: consider moving this to gfxstream itself via the ANDROID_EMULATOR_LIBRARY_DIR env var.
@@ -497,6 +520,10 @@ MainResult RunMain(int argc, char** argv) {
         // TODO also support -sysdir without -avd
     }
     if (avd_name.empty()) {
+        if (!unparsed_option_error.empty()) {
+            // The AVD may have been named after the argument that stopped the parser.
+            LOG(ERROR) << unparsed_option_error;
+        }
         LOG(ERROR) << "No AVD specified. Use '@foo' or '-avd foo' to launch a virtual device named "
                       "'foo'";
         return {.exit_code = 1};
@@ -564,6 +591,11 @@ MainResult RunMain(int argc, char** argv) {
         return {.exit_code = 1};
     }
 
+    if (!unparsed_option_error.empty()) {
+        LOG(ERROR) << unparsed_option_error;
+        return {.exit_code = 1, .studio_fatal_message = unparsed_option_error};
+    }
+
     // We currently expect AVD load failures to trigger trampoline and not reach this point.
     if (!avd.ok()) {
         LOG(ERROR) << "Bug: AVD loading failed: " << avd.status();
@@ -574,73 +606,31 @@ MainResult RunMain(int argc, char** argv) {
         return {.exit_code = 1};
     }
 
-    if (opts.check_snapshot_loadable != nullptr) {
-        LOG(WARNING) << "-check-snapshot-loadable is deprecated and ignored; use "
-                        "-force-snapshot-load or SnapshotService gRPC instead.";
-        return {.exit_code = 0};
-    }
-
-    bool set_qemu_version = true;
-    if (!opts.wipe_data) {
-        auto last_run_qemu_version = (*avd)->GetLastRunQemuVersion();
-        if (!last_run_qemu_version.ok()) {
-            LOG(ERROR) << "Error reading last used QEMU version for AVD " << avd_name << " due to "
-                       << last_run_qemu_version.status().message();
-        } else if (std::optional<int> version = last_run_qemu_version.value()) {
-            if (version.value() != EMULATOR_COMPATIBLE_QEMU_VERSION) {
-                LOG(ERROR) << "AVD " << avd_name
-                           << " is not compatible with this emulator. Last run QEMU version: "
-                           << version.value()
-                           << ", compatible QEMU version: " << EMULATOR_COMPATIBLE_QEMU_VERSION
-                           << ". Use -wipe-data option to reset the AVD data and use this "
-                              "emulator.";
-                return {.exit_code = 1};
-            }
-            VLOG(1) << "AVD last run QEMU version is compatible.";
-            set_qemu_version = false;
-        }
-    }
-
-    auto avd_lock =
-            android::goldfish::AvdSessionLock::Acquire((*avd)->GetContentPath(), (*avd)->Name());
-    if (!avd_lock.ok()) {
-        if (absl::IsUnavailable(avd_lock.status())) {
-            return {
-                .exit_code = 1,
-                .studio_fatal_message = std::string(avd_lock.status().message()),
-            };
-        }
-        LOG(ERROR) << "Failed to acquire AVD session lock: " << avd_lock.status();
-        return {.exit_code = 1};
-    }
-
-    if (auto s = (*avd)->PrepareWritableState(android::goldfish::AvdWritableOptions::From(opts));
-        !s.ok()) {
-        LOG(ERROR) << s;
-        return {.exit_code = 1};
-    }
-
-    if (set_qemu_version) {
-        LOG(INFO) << "Setting AVD last run compatible QEMU version to "
-                  << EMULATOR_COMPATIBLE_QEMU_VERSION;
-        auto s = (*avd)->SetLastRunQemuVersion(EMULATOR_COMPATIBLE_QEMU_VERSION);
-        if (!s.ok()) {
-            LOG(ERROR) << "Could not save last run QEMU version, error: " << s;
-        }
-    }
-
     feature_flags->ApplyHostFeaturePatterns(android::goldfish::QueryHostInfo());
     const fs::path vulkan_libdir = emulator_paths->lib64_directory / "vulkan";
     std::vector<goldfish::gpu::VulkanGpuDeviceInfo> host_gpus =
             goldfish::gpu::ProbeVulkanGpuDevices(vulkan_libdir, goldfish::gpu::GetHostVulkanIcd());
     feature_flags->ApplyGpuFeaturePatterns(goldfish::gpu::ToHostGpuInfos(host_gpus));
-    goldfish::gpu::GpuSelection gpu_selection =
-            goldfish::gpu::SelectGpu(**avd, opts, *feature_flags, std::move(host_gpus));
-    if (gpu_selection.emu_renderer != "host") {
-        gpu_selection.selected_gpu = goldfish::gpu::SelectVulkanGpuDevice(
-                goldfish::gpu::ProbeVulkanGpuDevices(vulkan_libdir, gpu_selection.vulkan_icd));
+    android::goldfish::PrelaunchResult prelaunch = android::goldfish::PreparePrelaunchSession({
+        .avd = **avd,
+        .opts = opts,
+        .feature_flags = *feature_flags,
+        .reporter = *reporter,
+        .lock_options = {.read_only = opts.read_only != 0},
+        .host_gpus = std::move(host_gpus),
+    });
+    if (auto* exit = std::get_if<android::goldfish::PrelaunchExit>(&prelaunch)) {
+        return {
+            .exit_code = exit->exit_code,
+            .studio_fatal_message = std::move(exit->studio_fatal_message),
+        };
     }
-    goldfish::gpu::ApplyVulkanMemoryWorkarounds(gpu_selection, *feature_flags);
+    auto& prelaunch_session = std::get<android::goldfish::PrelaunchSession>(prelaunch);
+    if (prelaunch_session.gpu_selection.emu_renderer != "host") {
+        prelaunch_session.gpu_selection.selected_gpu =
+                goldfish::gpu::SelectVulkanGpuDevice(goldfish::gpu::ProbeVulkanGpuDevices(
+                        vulkan_libdir, prelaunch_session.gpu_selection.vulkan_icd));
+    }
 
     // Runs a one-shot update check and server feature pattern refresh on background
     // threads (throttled via emu-update-last-check.ini and emu-last-feature-flags.protobuf).
@@ -682,11 +672,11 @@ MainResult RunMain(int argc, char** argv) {
         .socket_factory = std::make_unique<::goldfish::async::LibuvAsyncSocketFactory>(),
         .user_paths = *std::move(user_paths),
         .emulator_paths = *std::move(emulator_paths),
-        .avd_session_lock = *std::move(avd_lock),
+        .avd_session_lock = std::move(prelaunch_session.avd_lock),
         .avd = *std::move(avd),
         .opts = std::move(opts),
         .feature_flags = *std::move(feature_flags),
-        .gpu_selection = std::move(gpu_selection),
+        .gpu_selection = std::move(prelaunch_session.gpu_selection),
         .metrics_writer_config = std::move(metrics_writer_config),
     });
     if (!exit_status.ok()) {

@@ -19,6 +19,18 @@ load("@rules_cc//cc:cc_test.bzl", "cc_test")
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "grpc_v2_service_test",
+    testonly = True,
+    hdrs = ["test/grpc_v2_service_test.h"],
+    includes = ["."],
+    local_defines = select({
+        "@platforms//os:windows": ["NOGDI"],
+        "//conditions:default": [],
+    }),
+    deps = ["@grpc//:grpc++"],
+)
+
+cc_library(
     name = "audio_service",
     srcs = ["audio/audio_service_impl.cc"],
     hdrs = ["audio/audio_service_impl.h"],

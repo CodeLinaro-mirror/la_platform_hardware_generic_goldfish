@@ -14,10 +14,9 @@
 
 #include "avd_extended_universe.h"
 
-#include <chrono>
+#include <algorithm>
 #include <string>
 #include <string_view>
-#include <thread>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
@@ -29,22 +28,27 @@
 #include "android/base/system.h"
 #include "android/crashreport/crash_reporter.h"
 #include "android/emulation/control/keyboard/key_code_resolver.h"
+#include "android/goldfish/constants.h"
 #include "android/goldfish/qemu_vm_operations.h"
 #include "android/goldfish/vm_interface.h"
 #include "emulator/plugin/vminterface/vm_lock.h"
-#include "goldfish/adb/adb_host_server.h"
+#include "goldfish/adb/adb_shell_runner.h"
 #include "goldfish/archive/collections/string.h"
 #include "goldfish/archive/reader.h"
 #include "goldfish/archive/writer.h"
 #include "goldfish/async/qemu_event_loop.h"
 #include "goldfish/avd/global_event_loop.h"
 #include "goldfish/avd/gralloc_impl.h"
+#include "goldfish/avd/multidisplay_config.h"
 #include "goldfish/devices/vehicle/vehicle_device.h"
 #include "goldfish/display/abstract_multi_display.h"
+#include "goldfish/legacy/adb_qemud_pipe_plug.h"
+#include "goldfish/legacy/adb_qemud_service.h"
 #include "goldfish/snapshot/snapshot_store.h"
 #include "goldfish/system/qemu_virtual_clock.h"
 #include "goldfish/tools/aemu_version.h"
 #include "goldfish/vsock/clear.h"
+#include "hw_config_snapshot_props.h"
 
 // clang-format off
 // IWYU pragma: begin_keep
@@ -91,21 +95,6 @@ std::string GetCurrentVkIcd() {
     return vk_icd;
 }
 
-// note: when the avd is moved to different location,
-// the path (such as disk_systemPartition_initPath, or disk_systemPartition_path)
-// will change, and that is typical use case
-// and should not invalidate snapshot; firstboot properties
-// are deprecated and not a factor to consider either.
-// in addition, the avd home or sdk root are not valid reason
-// to invalidet snapshot. we will likely add more factors to
-// ignore in the future. after the exclude, most of the properties
-// are important such as all the ones start with hw_, or size related
-bool IsExcludedProp(std::string_view name) {
-    return name.find("path") != std::string_view::npos ||
-           name.find("Path") != std::string_view::npos || name.find("firstboot") == 0 ||
-           name == "android_sdk_root" || name == "android_sdk_home" || name == "android_avd_home";
-}
-
 }  // namespace
 
 absl::StatusOr<std::unique_ptr<AvdExtendedUniverse>> AvdExtendedUniverse::Create(
@@ -118,7 +107,8 @@ absl::StatusOr<std::unique_ptr<AvdExtendedUniverse>> AvdExtendedUniverse::Create
 }
 
 AvdExtendedUniverse::AvdExtendedUniverse(Private, std::unique_ptr<AvdProperties> props)
-        : AvdUniverse(std::move(props), ::goldfish::system::GetQemuVirtualClock()) {}
+        : AvdUniverse(std::move(props), ::goldfish::system::GetQemuVirtualClock())
+        , adb_shell_(std::make_unique<adb::AdbShellRunner>(props_->serial_number)) {}
 
 template <>
 void AvdExtendedUniverse::OnVmStateChanged(void* opaque, bool running, RunState /*state*/) {
@@ -196,6 +186,15 @@ absl::Status AvdExtendedUniverse::Initialize() {
 
     avd_universe.GetGuestStatus().SetGrpcNotificationChannel(
             &avd_universe.GetGrpcNotificationChannel());
+    avd_universe.boot_completed_subscription_ = MakeScopedCallback(
+            static_cast<android::base::eventing::CallbackEventSource<
+                    avd_universe::grpc::GrpcNotification>&>(
+                    avd_universe.GetGrpcNotificationChannel()),
+            [&avd_universe](const avd_universe::grpc::GrpcNotification& notification) {
+                if (notification.has_booted()) {
+                    avd_universe.StartGuestMultiDisplayService();
+                }
+            });
 
     DEVS::sensor::ISensorDevice::RegisterDevice(
             &avd_universe.GetSensorsPhysicalModel(), registry, avd_props.avd_type,
@@ -227,18 +226,8 @@ absl::Status AvdExtendedUniverse::Initialize() {
                                  &emulatedCameraProp, avd_props.hw_config,
                                  avd_props.avd_content_path, []() { return GetGrallocImpl(); });
 
-    using namespace std::string_literals;
-    absl::flat_hash_map<std::string, std::string> boot_properties = {
-        {"qemu.sf.fake_camera"s, emulatedCameraProp},
-        {"qemu.sf.lcd_density"s, absl::StrCat(avd_props.hw_config.hw_lcd_density)},
-        // This is the same value that is passed to the virtio-wifi module.
-        {"net.wifi_mac_prefix"s, absl::StrCat(avd_props.serial_number)},
-    };
-    if (!avd_props.timezone.empty()) {
-        // The guest copies it into persist.sys.timezone.
-        boot_properties.emplace("qemu.timezone"s, avd_props.timezone);
-    }
-    auto props = devices::boot::IBootPropertiesDevice::MakeProperties(boot_properties);
+    auto props = devices::boot::IBootPropertiesDevice::MakeProperties(
+            BuildBootPropertiesMap(avd_props, emulatedCameraProp));
     if (!props.ok()) {
         return props.status();
     }
@@ -247,6 +236,15 @@ absl::Status AvdExtendedUniverse::Initialize() {
 
     DEVS::unix_pipe::IUnixPipe::RegisterDevice(&avd_universe.test_tools_connector_registry,
                                                client_loop, qemu_loop.get());
+
+    if (avd_props.avd_api > 0 && avd_props.avd_api < android::goldfish::kVirtioVsockMinApiLevel &&
+        avd_props.adb_port > 0) {
+        avd_universe.adb_qemud_service_ = legacy::AdbQemudService::Create(
+                client_loop, static_cast<uint16_t>(avd_props.adb_port), avd_props.serial_number,
+                avd_props.monitor_adb);
+        legacy::RegisterAdbQemudService(registry, client_loop, qemu_loop.get(),
+                                        avd_universe.adb_qemud_service_);
+    }
 
     avd_universe.multi_display = display::IMultiDisplay::Create(
             client_loop, qemu_loop.get(),
@@ -283,6 +281,11 @@ absl::Status AvdExtendedUniverse::Initialize() {
 AvdExtendedUniverse::~AvdExtendedUniverse() {
     metrics_ping_timer.reset();
     perf_stat_reporter_task.reset();
+
+    if (adb_qemud_service_) {
+        adb_qemud_service_->Shutdown();
+        adb_qemud_service_.reset();
+    }
 
     goldfish::vsock::clear();
 
@@ -400,6 +403,20 @@ void AvdExtendedUniverse::InstallKeyboard() {
     input_dispatcher_->InstallKeyboardSink(*keyboard_sink_);
 }
 
+void AvdExtendedUniverse::CreateConfiguredSecondaryDisplays() {
+    for (const ConfiguredSecondaryDisplay& cfg : ConfiguredSecondaryDisplays(Props())) {
+        if (absl::Status s =
+                    GetMultiDisplay()
+                            .CreateDisplay(cfg.id, cfg.width, cfg.height, cfg.dpi, cfg.flags)
+                            .status();
+            !s.ok()) {
+            LOG(WARNING) << "Failed to create configured secondary display " << cfg.id << " ("
+                         << cfg.width << "x" << cfg.height << " @" << cfg.dpi
+                         << "dpi, flags=" << cfg.flags << "): " << s;
+        }
+    }
+}
+
 void AvdExtendedUniverse::OnPreSave() {
     quickboot_metrics_.op_start_time = absl::Now();
 }
@@ -453,57 +470,7 @@ void AvdExtendedUniverse::OnSaveProps(archive::IWriter& writer) const {
     writer << platform;
     writer << vk_icd;
 
-    class HwCfgWriterVisitor {
-      public:
-        HwCfgWriterVisitor(archive::IWriter& writer) : mWriter(writer) {}
-
-        void operator()(const char* name, bool val) {
-            if (!IsExcludedProp(name)) {
-                mWriter << val;
-                LOG(INFO) << "Saving HWCFG: " << name << "=" << val;
-            } else {
-                LOG(INFO) << "Not saving HWCFG: " << name << " (excluded)";
-            }
-        }
-        void operator()(const char* name, int32_t val) {
-            if (!IsExcludedProp(name)) {
-                mWriter << val;
-                LOG(INFO) << "Saving HWCFG: " << name << "=" << val;
-            } else {
-                LOG(INFO) << "Not saving HWCFG: " << name << " (excluded)";
-            }
-        }
-        void operator()(const char* name, const std::string& val) {
-            if (!IsExcludedProp(name)) {
-                mWriter << val;
-                LOG(INFO) << "Saving HWCFG: " << name << "=" << val;
-            } else {
-                LOG(INFO) << "Not saving HWCFG: " << name << " (excluded)";
-            }
-        }
-        void operator()(const char* name, double val) {
-            if (!IsExcludedProp(name)) {
-                mWriter << val;
-                LOG(INFO) << "Saving HWCFG: " << name << "=" << val;
-            } else {
-                LOG(INFO) << "Not saving HWCFG: " << name << " (excluded)";
-            }
-        }
-        void operator()(const char* name, const android::goldfish::StorageCapacity& val) {
-            if (!IsExcludedProp(name)) {
-                mWriter << static_cast<uint64_t>(val.Bytes());
-                LOG(INFO) << "Saving HWCFG: " << name << "=" << val.Bytes();
-            } else {
-                LOG(INFO) << "Not saving HWCFG: " << name << " (excluded)";
-            }
-        }
-
-      private:
-        archive::IWriter& mWriter;
-    };
-
-    HwCfgWriterVisitor visitor(writer);
-    p.hw_config.Accept(visitor);
+    SaveHwConfigProps(writer, p.hw_config);
 }
 
 void AvdExtendedUniverse::OnSavePhysicalState(archive::IWriter& writer) const {
@@ -614,101 +581,12 @@ absl::Status AvdExtendedUniverse::OnLoadProps(archive::IReader& reader) {
         }
     }
 
-    class HwCfgReaderVisitor {
-      public:
-        HwCfgReaderVisitor(archive::IReader& reader, bool& ok, bool& stream_ok)
-                : mReader(reader), mOk(ok), mStreamOk(stream_ok) {}
-
-        void operator()(const char* name, bool val) {
-            if (!mStreamOk || IsExcludedProp(name)) return;
-            bool loaded = false;
-            if (const absl::Status s = ReadValue(mReader, loaded); s.ok()) {
-                if (loaded != val) {
-                    LOG(WARNING) << "Property mismatch: " << name << " (loaded: " << loaded
-                                 << ", expected: " << val << ")";
-                    mOk = false;
-                }
-            } else {
-                LOG(WARNING) << "Could not load the '" << name << "' property: " << s;
-                mOk = false;
-                mStreamOk = false;
-            }
+    if (stream_ok) {
+        if (const absl::Status s = VerifyHwConfigProps(reader, p.hw_config); !s.ok()) {
+            ok = false;
+            stream_ok = !absl::IsDataLoss(s);
         }
-        void operator()(const char* name, int32_t val) {
-            if (!mStreamOk || IsExcludedProp(name)) return;
-            int32_t loaded = 0;
-            if (const absl::Status s = ReadValue(mReader, loaded); s.ok()) {
-                if (loaded != val) {
-                    LOG(WARNING) << "Property mismatch: " << name << " (loaded: " << loaded
-                                 << ", expected: " << val << ")";
-                    mOk = false;
-                }
-            } else {
-                LOG(WARNING) << "Could not load the '" << name << "' property: " << s;
-                mOk = false;
-                mStreamOk = false;
-            }
-        }
-        void operator()(const char* name, const std::string& val) {
-            if (!mStreamOk || IsExcludedProp(name)) return;
-            std::string loaded;
-            if (const absl::Status s = ReadValue(mReader, loaded); s.ok()) {
-                // Allow `-id` (`avd_id`) to vary across runs (e.g. Gradle Managed Devices
-                // restoring a shared snapshot under per-instance `-id` values) while still
-                // reading its serialized string so the snapshot stream layout is unchanged.
-                if (std::string_view(name) == "avd_id") {
-                    return;
-                }
-                if (loaded != val) {
-                    LOG(WARNING) << "Property mismatch: " << name << " (loaded: " << loaded
-                                 << ", expected: " << val << ")";
-                    mOk = false;
-                }
-            } else {
-                LOG(WARNING) << "Could not load the '" << name << "' property: " << s;
-                mOk = false;
-                mStreamOk = false;
-            }
-        }
-        void operator()(const char* name, double val) {
-            if (!mStreamOk || IsExcludedProp(name)) return;
-            double loaded = 0;
-            if (const absl::Status s = ReadValue(mReader, loaded); s.ok()) {
-                if (loaded != val) {
-                    LOG(WARNING) << "Property mismatch: " << name << " (loaded: " << loaded
-                                 << ", expected: " << val << ")";
-                    mOk = false;
-                }
-            } else {
-                LOG(WARNING) << "Could not load the '" << name << "' property: " << s;
-                mOk = false;
-                mStreamOk = false;
-            }
-        }
-        void operator()(const char* name, const android::goldfish::StorageCapacity& val) {
-            if (!mStreamOk || IsExcludedProp(name)) return;
-            uint64_t loaded = 0;
-            if (const absl::Status s = ReadValue(mReader, loaded); s.ok()) {
-                if (loaded != val.Bytes()) {
-                    LOG(WARNING) << "Property mismatch: " << name << " (loaded: " << loaded
-                                 << ", expected: " << val.Bytes() << ")";
-                    mOk = false;
-                }
-            } else {
-                LOG(WARNING) << "Could not load the '" << name << "' property: " << s;
-                mOk = false;
-                mStreamOk = false;
-            }
-        }
-
-      private:
-        archive::IReader& mReader;
-        bool& mOk;
-        bool& mStreamOk;
-    };
-
-    HwCfgReaderVisitor visitor(reader, ok, stream_ok);
-    p.hw_config.Accept(visitor);
+    }
 
     if (!stream_ok) {
         return absl::DataLossError("Failed to read AVD properties from snapshot stream");
@@ -724,47 +602,63 @@ absl::Status AvdExtendedUniverse::OnLoadPhysicalState(archive::IReader& reader) 
 }
 
 void AvdExtendedUniverse::SyncGuestTimeToHost() {
-    std::thread([serialNumber = props_->serial_number]() {
-        int clientPort = goldfish::adb::AdbHostServer::getClientPort();
-        auto last_status = absl::OkStatus();
-        for (int retry = 0; retry < 20; ++retry) {
-            // We use 'cmd alarm set-time <epoch_ms>' because:
-            // 1. Android's shell user (UID 2000) holds android.permission.SET_TIME,
-            //    allowing it to work on production user/Play Store images without root
-            //    (unlike 'date' or 'hwclock' which fail with EPERM).
-            // 2. It immediately updates CLOCK_REALTIME without disabling automatic
-            //    time detection (autoDetectionEnabled), so subsequent network (NTP)
-            //    or telephony (NITZ) updates continue to work seamlessly.
-            // 3. It only requires target epoch milliseconds, without needing to coordinate
-            //    with guest elapsedRealtime.
-            //
-            // Why 'cmd time_detector' commands do not work for us:
-            // - 'cmd time_detector suggest_manual_time' is ignored when auto-detection is
-            //   enabled unless 'cmd time_detector set_auto_detection_enabled false' is run
-            //   first, which permanently disables automatic time detection.
-            // - 'suggest_manual_time' and 'suggest_external_time' both require coordinating
-            //   guest elapsedRealtime with epoch time over ADB.
-            // - External time suggestions ('suggest_external_time') are often lower priority
-            //   than network/telephony or disabled by default in device configuration.
-            int64_t now_ms = absl::ToUnixMillis(absl::Now());
-            std::string cmd = absl::StrCat("cmd alarm set-time ", now_ms);
-            auto s = goldfish::adb::AdbHostServer::runShellCommand(cmd, serialNumber, clientPort);
-            if (s.ok()) {
-                LOG(INFO) << "Updated guest system time to " << now_ms
-                          << " via ADB after snapshot restore.";
-                return;
-            }
-            if (absl::IsUnauthenticated(s)) {
-                LOG(WARNING) << "Aborting guest time sync for emulator-" << serialNumber
-                             << ": ADB authentication mismatch (device is unauthorized).";
-                return;
-            }
-            last_status = s;
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    // We use 'cmd alarm set-time <epoch_ms>' because:
+    // 1. Android's shell user (UID 2000) holds android.permission.SET_TIME,
+    //    allowing it to work on production user/Play Store images without root
+    //    (unlike 'date' or 'hwclock' which fail with EPERM).
+    // 2. It immediately updates CLOCK_REALTIME without disabling automatic
+    //    time detection (autoDetectionEnabled), so subsequent network (NTP)
+    //    or telephony (NITZ) updates continue to work seamlessly.
+    // 3. It only requires target epoch milliseconds, without needing to coordinate
+    //    with guest elapsedRealtime.
+    //
+    // Why 'cmd time_detector' commands do not work for us:
+    // - 'cmd time_detector suggest_manual_time' is ignored when auto-detection is
+    //   enabled unless 'cmd time_detector set_auto_detection_enabled false' is run
+    //   first, which permanently disables automatic time detection.
+    // - 'suggest_manual_time' and 'suggest_external_time' both require coordinating
+    //   guest elapsedRealtime with epoch time over ADB.
+    // - External time suggestions ('suggest_external_time') are often lower priority
+    //   than network/telephony or disabled by default in device configuration.
+    //
+    // The time is taken right before each attempt, so retries while adbd comes
+    // back after the snapshot load do not set a stale time.
+    adb_shell_->RunDeferred(
+            std::vector<adb::AdbShellRunner::CommandFn>{[]() {
+                return absl::StrCat("cmd alarm set-time ", absl::ToUnixMillis(absl::Now()));
+            }},
+            adb::AdbShellRunner::kBootRetry, "", [serial = props_->serial_number](const absl::Status& s) {
+                if (s.ok()) {
+                    LOG(INFO) << "Updated guest system time via ADB after snapshot restore.";
+                } else if (absl::IsUnauthenticated(s)) {
+                    LOG(WARNING) << "Aborting guest time sync for emulator-" << serial
+                                 << ": ADB authentication mismatch (device is unauthorized).";
+                } else {
+                    LOG(WARNING) << "Failed to update guest system time via ADB after snapshot "
+                                    "restore: "
+                                 << s;
+                }
+            });
+}
+
+void AvdExtendedUniverse::StartGuestMultiDisplayService() {
+    const std::optional<std::string> cmd = GuestMultiDisplayStartCommand(Props());
+    if (!cmd.has_value()) {
+        return;
+    }
+    // The receiver only starts the service if it is not running yet, so
+    // repeating this after a snapshot load is harmless. ADB only reports that
+    // adbd accepted the command, not the broadcast's result.
+    adb_shell_->Run({*cmd}, adb::AdbShellRunner::kBootRetry, "", [](const absl::Status& s) {
+        if (s.ok()) {
+            LOG(INFO) << "Requested the guest MultiDisplayService start via ADB.";
+        } else {
+            LOG(WARNING) << "Failed to request the guest MultiDisplayService start "
+                            "via ADB; display mode switches and virtual displays "
+                            "will not reach the guest: "
+                         << s;
         }
-        LOG(WARNING) << "Failed to update guest system time via ADB after snapshot restore: "
-                     << last_status;
-    }).detach();
+    });
 }
 
 absl::Status AvdExtendedUniverse::OnPostLoad() {

@@ -67,7 +67,10 @@ namespace goldfish::snapshot {
 //           base bump: snapshots written before the field existed read as
 //           device 0 = legacy rutabaga, so virtio-gpu-gfxstream (device 1)
 //           cold-boots them cleanly.
-inline constexpr int kSnapshotVersionBase = 5;
+//   5 -> 6: virtio-serial-pci max_ports capped from 31 to 8; QEMU's
+//           virtio_serial_load_device rejects snapshots saved with a larger
+//           max_nr_ports.
+inline constexpr int kSnapshotVersionBase = 6;
 static_assert(kSnapshotVersionBase > 0 && kSnapshotVersionBase < (1 << 14),
               "Base snapshot version does not fit in 14 bits.");
 
@@ -82,8 +85,7 @@ inline constexpr int kSnapshotGpuDeviceMask = 0x3 << kSnapshotGpuDeviceShift;
 
 // The full snapshot version for the given gfxstream framebuffer snapshot
 // version (must fit in 15 bits) and virtio-gpu device.
-constexpr int MakeSnapshotVersion(int gfxstream_snapshot_version,
-                                  SnapshotGpuDevice gpu_device = SnapshotGpuDevice::kGfxstream) {
+constexpr int MakeSnapshotVersion(int gfxstream_snapshot_version, SnapshotGpuDevice gpu_device) {
     return (gfxstream_snapshot_version << 16) |
            (static_cast<int>(gpu_device) << kSnapshotGpuDeviceShift) | kSnapshotVersionBase;
 }

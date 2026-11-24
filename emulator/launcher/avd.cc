@@ -14,6 +14,7 @@
 
 #include "android/goldfish/avd.h"
 
+#include <array>
 #include <cctype>
 #include <cstdio>
 #include <filesystem>
@@ -47,8 +48,11 @@
 #include "avd_keys.h"
 #include "goldfish/file/file.h"
 #include "goldfish/file/file_lock.h"
+#include "goldfish/fsimage/qcow2.h"
+#include "goldfish/fsimage/shallow_copy.h"
 #include "goldfish/snapshot/snapshot_store.h"
 #include "host-common/constants.h"
+#include "scoped_temp_dir.h"
 
 /* technical note on how all of this is supposed to work:
  *
@@ -218,7 +222,7 @@ struct BuildProp {
     std::string Abi() const { return build_ini.GetString("ro.product.cpu.abi", "unknown"); }
     Avd::CpuArchitecture Arch() const {
         auto abi = Abi();
-        if (abi == "x86_64") {
+        if (abi == "x86_64" || abi == "x86") {
             return Avd::CpuArchitecture::kX86;
         } else if (abi == "arm64-v8a") {
             return Avd::CpuArchitecture::kArm;
@@ -236,6 +240,7 @@ struct BuildProp {
     }
 
     std::string Sdk() const { return build_ini.GetString("ro.build.version.sdk", "unknown"); }
+    std::string SdkFull() const { return build_ini.GetString("ro.build.version.sdk_full", ""); }
     std::string Number() const {
         return build_ini.GetString("ro.build.version.incremental", "unknown");
     }
@@ -254,6 +259,28 @@ struct BuildProp {
         return ""s;
     }
     int64_t Timestamp() const { return build_ini.GetInt64("ro.build.date.utc", 0); }
+
+    std::string Type() const {
+        using namespace std::literals;
+        for (const auto prop : {"ro.build.type"sv, "ro.system.build.type"sv}) {
+            if (std::string v = build_ini.GetString(prop); !v.empty()) {
+                return v;
+            }
+        }
+        const std::string flavor = build_ini.GetString("ro.build.flavor");
+        for (const auto suffix : {"-userdebug"sv, "-eng"sv, "-user"sv}) {
+            if (absl::EndsWith(flavor, suffix)) {
+                return std::string(suffix.substr(1));
+            }
+        }
+        const std::string fingerprint = Fingerprint();
+        for (const auto token : {":userdebug/"sv, ":eng/"sv, ":user/"sv}) {
+            if (absl::StrContains(fingerprint, token)) {
+                return std::string(token.substr(1, token.size() - 2));
+            }
+        }
+        return "unknown";
+    }
 
     std::string Flavor() const { return build_ini.GetString("ro.build.flavor", "unknown"); }
 
@@ -292,16 +319,127 @@ bool ShouldPreserveOnWipeData(const fs::path& filename) {
     return IsAvdSessionLockFile(filename) || filename == CORE_CONFIG_INI || filename == kSdCardImg;
 }
 
+DeviceType ResolveDeviceType(const BuildProp& build_prop, const IniFile& config_ini) {
+    using namespace std::literals;
+    constexpr auto kFlavorMap = std::array{
+        std::pair{"phone"sv, DeviceType::kPhone},     std::pair{"atv"sv, DeviceType::kTv},
+        std::pair{"wear"sv, DeviceType::kWear},       std::pair{"aw"sv, DeviceType::kWear},
+        std::pair{"car"sv, DeviceType::kAndroidAuto}, std::pair{"pc"sv, DeviceType::kDesktop},
+        std::pair{"desktop"sv, DeviceType::kDesktop}, std::pair{"xr"sv, DeviceType::kXr},
+        std::pair{"glasses"sv, DeviceType::kGlasses}};
+
+    const std::string product_name = build_prop.ProductName();
+    const std::string flavor = build_prop.Flavor();
+    for (const auto& [key, val] : kFlavorMap) {
+        if (product_name.contains(key) || flavor.contains(key)) {
+            return val;
+        }
+    }
+
+    constexpr auto kTagIdMap = std::array{
+        std::pair{"tv"sv, DeviceType::kTv},
+        std::pair{"wear"sv, DeviceType::kWear},
+        std::pair{"automotive"sv, DeviceType::kAndroidAuto},
+        std::pair{"desktop"sv, DeviceType::kDesktop},
+        std::pair{"chromeos"sv, DeviceType::kDesktop},
+        std::pair{"xr"sv, DeviceType::kXr},
+        std::pair{"glasses"sv, DeviceType::kGlasses},
+        std::pair{"google_apis"sv, DeviceType::kPhone},
+        std::pair{"google_atd"sv, DeviceType::kPhone},
+        std::pair{"aosp_atd"sv, DeviceType::kPhone},
+        std::pair{"default"sv, DeviceType::kPhone},
+    };
+
+    const std::string tag_id = config_ini.GetString("tag.id", "");
+    for (const auto& [key, val] : kTagIdMap) {
+        if (tag_id.contains(key)) {
+            return val;
+        }
+    }
+    return DeviceType::kUnknown;
+}
+
+bool ShouldSkipInReadOnlyOverlay(const fs::path& filename, const fs::path& vmstate_filename) {
+    return IsAvdSessionLockFile(filename) || filename == CORE_HARDWARE_INI ||
+           filename == vmstate_filename ||
+           absl::EqualsIgnoreCase(filename.extension().string(), ".lock");
+}
+
+// Populates an ephemeral -read-only directory with stacked QCoW2 overlays and
+// copied configuration files via `ShallowCopyDirectory`, skipping locks,
+// hardware-qemu.ini, and snapshots.
+absl::Status PopulateReadOnlyOverlayDir(const fs::path& src_dir, const fs::path& dst_dir) {
+    auto wrap_error = [&](const absl::Status& s, const fs::path& base_dir) {
+        return absl::Status(
+                s.code(),
+                absl::StrFormat(
+                        "Failed to populate -read-only session directory '%s' from AVD directory "
+                        "'%s': %s. Free disk space in the temporary directory, or launch without "
+                        "-read-only (with -wipe-data if base disk overlays are corrupt).",
+                        dst_dir.string(), base_dir.string(), s.message()));
+    };
+
+    const absl::StatusOr<fs::path> abs_src_dir = base::file::make_absolute(src_dir);
+    if (!abs_src_dir.ok()) {
+        return wrap_error(abs_src_dir.status(), src_dir);
+    }
+    const fs::path norm_src_dir = abs_src_dir->lexically_normal();
+    const fs::path vmstate_filename =
+            ::goldfish::snapshot::FileSnapshotStore({}, /*snapshot_version=*/0)
+                    .VmStateImage()
+                    .filename();
+    if (const absl::Status s = ::goldfish::fsimage::ShallowCopyDirectory(
+                norm_src_dir, dst_dir,
+                [&](const fs::path& src_path, const fs::file_type type) {
+                    return type == fs::file_type::regular &&
+                           !ShouldSkipInReadOnlyOverlay(src_path.filename(), vmstate_filename);
+                });
+        !s.ok()) {
+        return wrap_error(s, norm_src_dir);
+    }
+
+    // ShallowCopyDirectory intentionally skips raw .img files and only stacks
+    // overlays onto existing .qcow2 files. However, a newly created Studio AVD
+    // (e.g., mksdcard-generated sdcard.img before first boot) or an AVD after
+    // Studio's "Wipe Data" action (which deletes .qcow2 overlays while keeping
+    // sdcard.img / userdata.img) legitimately has known mutable disk .img files
+    // with no .qcow2 yet. Wrap any such unwrapped base disk .img in a .qcow2
+    // overlay so configure_drives attaches the base image instead of ignoring
+    // sdcard.img or formatting a fresh 6 GiB userdata.img inside dst_dir.
+    constexpr std::array<Avd::ImageType, 5> kLocalMutableDisks = {
+        Avd::ImageType::USERDATA_OLD, Avd::ImageType::USERDATA, Avd::ImageType::SDCARD,
+        Avd::ImageType::SDCARD_EMU,   Avd::ImageType::CACHE,
+    };
+    for (const Avd::ImageType disk : kLocalMutableDisks) {
+        const fs::path img_name = Avd::GetImageFilename(disk);
+        const fs::path src_img = norm_src_dir / img_name;
+        if (!base::file::is_file(src_img)) {
+            continue;
+        }
+        fs::path qcow2_name = img_name;
+        qcow2_name.concat(".qcow2");
+        const fs::path dst_qcow2 = dst_dir / qcow2_name;
+        if (!base::file::exists(dst_qcow2)) {
+            if (const absl::Status s = ::goldfish::fsimage::CreateQcow2Overlay(dst_qcow2, src_img);
+                !s.ok()) {
+                return wrap_error(s, norm_src_dir);
+            }
+        }
+    }
+    return absl::OkStatus();
+}
+
 }  // namespace
 
 class FileBackedAvd : public Avd {
   public:
-    FileBackedAvd(std::string name, std::string id, CpuArchitecture arch,
+    FileBackedAvd(std::string name, std::string id, CpuArchitecture arch, DeviceType device_type,
                   SystemImagePaths system_image_paths, IniFile config_ini, BuildProp build,
                   HardwareConfig hw_cfg, fs::path content_path)
             : name_(std::move(name))
             , id_(std::move(id))
             , arch_(arch)
+            , device_type_(device_type)
             , system_image_paths_(std::move(system_image_paths))
             , config_ini_(std::move(config_ini))
             , build_ini_(std::move(build))
@@ -314,63 +452,25 @@ class FileBackedAvd : public Avd {
     const HardwareConfig& Hw() const override { return hw_cfg_; }
 
     absl::Status PrepareWritableState(const AvdWritableOptions& options) override {
-        if (!base::file::is_dir(content_path_)) {
-            if (!base::file::exists(content_path_)) {
-                if (auto s = base::file::mkdir_recursive(content_path_, 0755); !s.ok()) {
-                    return absl::InternalError(
-                            absl::StrCat("Could not create the avd path: ", content_path_.string(),
-                                         ", Status: ", s));
-                }
-            } else {
-                return absl::InvalidArgumentError(
-                        absl::StrCat("The AVD content directory exists but is not a directory: ",
-                                     content_path_.string()));
+        if (read_only_temp_dir_.has_value()) {
+            return absl::FailedPreconditionError(absl::StrFormat(
+                    "Read-only session directory '%s' is already initialized for AVD '%s'",
+                    content_path_.string(), name_));
+        }
+
+        if (options.read_only) {
+            ASSIGN_OR_RETURN(ScopedTempDir tmp_dir, ScopedTempDir::Create("android-emu-ro"));
+            fs::path target_dir = tmp_dir.Path();
+            if (base::file::is_dir(content_path_)) {
+                RETURN_IF_ERROR(PopulateReadOnlyOverlayDir(content_path_, target_dir));
             }
+            RETURN_IF_ERROR(PrepareContentDirectory(target_dir, options));
+            content_path_ = std::move(target_dir);
+            read_only_temp_dir_ = std::move(tmp_dir);
+            return absl::OkStatus();
         }
 
-        if (!base::file::can_read(content_path_)) {
-            return absl::PermissionDeniedError(
-                    absl::StrCat("The AVD content directory exists but is not readable: ",
-                                 content_path_.string()));
-        }
-
-        if (!base::file::can_write(content_path_)) {
-            return absl::PermissionDeniedError(
-                    absl::StrCat("The AVD content directory exists but is not writable: ",
-                                 content_path_.string()));
-        }
-
-        if (options.wipe_data) {
-            LOG(WARNING) << "Performing factory reset: clearing AVD for an initial cold boot";
-            for (const auto& entry : base::file::scan_dir(content_path_, /*fullPath=*/true)) {
-                if (ShouldPreserveOnWipeData(entry.filename())) {
-                    continue;
-                }
-                if (auto s = base::file::rm_recursive(entry); !s.ok()) {
-                    LOG(ERROR) << "Factory reset failed: unable to remove AVD file "
-                               << entry.string() << " - " << s;
-                    return absl::InternalError("AVD wipe data failed");
-                }
-            }
-        }
-
-        if (options.verbose) {
-            LOG(INFO) << "Listing avd content directory (" << content_path_ << "):";
-            for (const auto& path : base::file::scan_dir_recursive(content_path_)) {
-                LOG(INFO) << "    " << path.lexically_relative(content_path_).string();
-            }
-        }
-
-        // Save to CORE_HARDWARE_INI as well; embedded UI and tools expect it.
-        const fs::path hw_path = content_path_ / CORE_HARDWARE_INI;
-        IniFile hw_config(hw_path);
-        hw_cfg_.Write(&hw_config);
-        if (!hw_config.WriteDiscardingEmpty()) {
-            return absl::InternalError(
-                    absl::StrCat("Failed to write hardware config: ", hw_path.string()));
-        }
-
-        return absl::OkStatus();
+        return PrepareContentDirectory(content_path_, options);
     }
 
     android_studio::EmulatorAvdInfo::EmulatorAvdImageKind ImageKind() const override {
@@ -419,14 +519,16 @@ class FileBackedAvd : public Avd {
     }
 
     std::string BuildSdk() const override { return build_ini_.Sdk(); }
+    std::string BuildSdkFull() const override { return build_ini_.SdkFull(); }
     std::string BuildId() const override { return build_ini_.Id(); }
     std::string BuildFingerprint() const override { return build_ini_.Fingerprint(); }
     int64_t BuildTimestamp() const override { return build_ini_.Timestamp(); }
+    std::string BuildType() const override { return build_ini_.Type(); }
     std::string BuildFlavor() const override { return build_ini_.Flavor(); }
     std::string BuildProductName() const override { return build_ini_.ProductName(); }
     std::string BuildNumber() const override { return build_ini_.Number(); }
     std::string VendorProperty(std::string_view key,
-                               std::string_view default_value = {}) const override {
+                               std::string_view default_value) const override {
         return build_ini_.VendorProperty(key, default_value);
     }
 
@@ -481,55 +583,16 @@ class FileBackedAvd : public Avd {
         return absl::OkStatus();
     }
 
-    DeviceType GetDeviceType() const override {
-        using namespace std::literals;
-        constexpr auto kFlavorMap = std::array{
-            std::pair{"phone"sv, DeviceType::kPhone},     std::pair{"atv"sv, DeviceType::kTv},
-            std::pair{"wear"sv, DeviceType::kWear},       std::pair{"aw"sv, DeviceType::kWear},
-            std::pair{"car"sv, DeviceType::kAndroidAuto}, std::pair{"pc"sv, DeviceType::kDesktop},
-            std::pair{"desktop"sv, DeviceType::kDesktop}, std::pair{"xr"sv, DeviceType::kXr},
-            std::pair{"glasses"sv, DeviceType::kGlasses}};
+    DeviceType GetDeviceType() const override { return device_type_; }
 
-        auto product_name = BuildProductName();
-        auto flavor = BuildFlavor();
-        for (const auto& [key, val] : kFlavorMap) {
-            if (product_name.contains(key) || flavor.contains(key)) {
-                return val;
-            }
-        }
-
-        constexpr auto kTagIdMap = std::array{
-            std::pair{"tv"sv, DeviceType::kTv},
-            std::pair{"wear"sv, DeviceType::kWear},
-            std::pair{"automotive"sv, DeviceType::kAndroidAuto},
-            std::pair{"desktop"sv, DeviceType::kDesktop},
-            std::pair{"chromeos"sv, DeviceType::kDesktop},
-            std::pair{"xr"sv, DeviceType::kXr},
-            std::pair{"glasses"sv, DeviceType::kGlasses},
-            std::pair{"google_apis"sv, DeviceType::kPhone},
-            std::pair{"google_atd"sv, DeviceType::kPhone},
-            std::pair{"aosp_atd"sv, DeviceType::kPhone},
-            std::pair{"default"sv, DeviceType::kPhone},
-        };
-
-        auto tag_id = config_ini_.GetString("tag.id", "");
-        for (const auto& [key, val] : kTagIdMap) {
-            if (tag_id.contains(key)) {
-                return val;
-            }
-        }
-        return DeviceType::kUnknown;
-    }
-
-    std::vector<Avd::SnapshotInfo> ListSnapshots(
-            ImageInspector inspector = nullptr) const override {
+    std::vector<Avd::SnapshotInfo> ListSnapshots(ImageInspector inspector) const override {
         std::vector<Avd::SnapshotInfo> result;
         fs::path snapshots_dir = GetContentPath() / "snapshots";
         if (!android::base::file::is_dir(snapshots_dir)) {
             return result;
         }
 
-        auto entries = android::base::file::scan_dir(snapshots_dir, /*fullPath=*/true);
+        auto entries = android::base::file::scan_dir(snapshots_dir);
         for (const auto& snap_path : entries) {
             if (!android::base::file::is_dir(snap_path)) {
                 continue;
@@ -574,7 +637,7 @@ class FileBackedAvd : public Avd {
 
             if (inspector) {
                 std::string img_info_accum;
-                auto files_in_snap = android::base::file::scan_dir(snap_path, /*fullPath=*/true);
+                auto files_in_snap = android::base::file::scan_dir(snap_path);
                 for (const auto& f : files_in_snap) {
                     std::string ext = f.extension().string();
                     if (ext == ".qcow2") {
@@ -605,7 +668,7 @@ class FileBackedAvd : public Avd {
                     ::goldfish::snapshot::FileSnapshotStore(content_dir, /*snapshot_version=*/0)
                             .VmStateImage();
             if (android::base::file::is_dir(content_dir)) {
-                auto root_files = android::base::file::scan_dir(content_dir, /*fullPath=*/true);
+                auto root_files = android::base::file::scan_dir(content_dir);
                 for (const auto& f : root_files) {
                     if (f.extension().string() == ".qcow2") {
                         std::string img_info = inspector(f);
@@ -653,16 +716,84 @@ class FileBackedAvd : public Avd {
     }
 
   private:
+    absl::Status PrepareContentDirectory(const fs::path& target_dir,
+                                         const AvdWritableOptions& options) {
+        const absl::string_view dir_label =
+                options.read_only ? "read-only session directory" : "AVD content directory";
+        if (!base::file::is_dir(target_dir)) {
+            if (!base::file::exists(target_dir)) {
+                if (auto s = base::file::mkdir_recursive(target_dir, 0755); !s.ok()) {
+                    return absl::Status(
+                            s.code(),
+                            absl::StrFormat("Could not create %s for AVD '%s' at '%s': %s",
+                                            dir_label, name_, target_dir.string(), s.message()));
+                }
+            } else {
+                return absl::InvalidArgumentError(
+                        absl::StrFormat("The %s for AVD '%s' exists but is not a directory: %s",
+                                        dir_label, name_, target_dir.string()));
+            }
+        }
+
+        if (!base::file::can_read(target_dir)) {
+            return absl::PermissionDeniedError(absl::StrFormat(
+                    "The %s for AVD '%s' exists but is not readable: %s. Check directory "
+                    "permissions.",
+                    dir_label, name_, target_dir.string()));
+        }
+
+        if (!base::file::can_write(target_dir)) {
+            return absl::PermissionDeniedError(absl::StrFormat(
+                    "The %s for AVD '%s' exists but is not writable: %s. Check directory "
+                    "permissions.",
+                    dir_label, name_, target_dir.string()));
+        }
+
+        if (!options.read_only && options.wipe_data) {
+            LOG(WARNING) << "Performing factory reset: clearing AVD for an initial cold boot";
+            for (const auto& entry : base::file::scan_dir(target_dir)) {
+                if (ShouldPreserveOnWipeData(entry.filename())) {
+                    continue;
+                }
+                if (auto s = base::file::rm_recursive(entry); !s.ok()) {
+                    LOG(ERROR) << "Factory reset failed: unable to remove AVD file "
+                               << entry.string() << " - " << s;
+                    return absl::InternalError("AVD wipe data failed");
+                }
+            }
+        }
+
+        if (options.verbose) {
+            LOG(INFO) << "Listing avd content directory (" << target_dir << "):";
+            for (const auto& path : base::file::scan_dir_recursive(target_dir)) {
+                LOG(INFO) << "    " << path.lexically_relative(target_dir).string();
+            }
+        }
+
+        // Save to CORE_HARDWARE_INI as well; embedded UI and tools expect it.
+        const fs::path hw_path = target_dir / CORE_HARDWARE_INI;
+        IniFile hw_config(hw_path);
+        hw_cfg_.Write(&hw_config);
+        if (!hw_config.WriteDiscardingEmpty()) {
+            return absl::InternalError(
+                    absl::StrCat("Failed to write hardware config: ", hw_path.string()));
+        }
+        return absl::OkStatus();
+    }
+
     std::string name_;  // AVD config name (`-avd <name>` / `<name>.ini`), returned by `avd name`.
     std::string id_;    // Per-launch instance ID (`-id <id>`, or `name_`), returned by `avd id`.
     CpuArchitecture arch_;
+    DeviceType device_type_;
 
     SystemImagePaths system_image_paths_;
     IniFile config_ini_;
     BuildProp build_ini_;
     HardwareConfig hw_cfg_;
 
-    fs::path content_path_;  // Usually ~/.android/avd/<name>.avd/
+    std::optional<ScopedTempDir> read_only_temp_dir_;
+    fs::path content_path_;  // Usually ~/.android/avd/<name>.avd/ (or ephemeral -read-only dir in
+                             // read_only_temp_dir_)
 };
 
 namespace {
@@ -1004,6 +1135,95 @@ absl::Status CheckSkinMatchesLcd(const AndroidOptions& opts, const UserPaths& us
             lcd_width, lcd_height, lcd_width, lcd_height, skin_spec->width, skin_spec->height,
             skin_spec->width, skin_spec->height));
 }
+
+absl::Status ApplyMultiDisplayCliOption(std::string_view spec, HardwareConfig& hw_cfg) {
+    constexpr int kMaxCliSecondaryDisplayId = 3;
+    constexpr int kMaxCliDisplayDimension = 8192;
+    const std::vector<std::string_view> tokens =
+            absl::StrSplit(spec, absl::ByAnyChar(", \t"), absl::SkipEmpty());
+    if (tokens.empty() || tokens.size() % 5 != 0) {
+        return absl::InvalidArgumentError(absl::StrFormat(
+                "Invalid -multidisplay value '%s': expected comma-separated 5-tuples "
+                "'id,width,height,dpi,flag'",
+                spec));
+    }
+
+    hw_cfg.hw_display1_width = 0;
+    hw_cfg.hw_display1_height = 0;
+    hw_cfg.hw_display1_density = 0;
+    hw_cfg.hw_display1_flag = 0;
+    hw_cfg.hw_display2_width = 0;
+    hw_cfg.hw_display2_height = 0;
+    hw_cfg.hw_display2_density = 0;
+    hw_cfg.hw_display2_flag = 0;
+    hw_cfg.hw_display3_width = 0;
+    hw_cfg.hw_display3_height = 0;
+    hw_cfg.hw_display3_density = 0;
+    hw_cfg.hw_display3_flag = 0;
+
+    bool seen_ids[kMaxCliSecondaryDisplayId + 1] = {};
+    for (size_t i = 0; i < tokens.size(); i += 5) {
+        int id = 0;
+        int width = 0;
+        int height = 0;
+        int dpi = 0;
+        int flag = 0;
+        if (!absl::SimpleAtoi(tokens[i], &id) || !absl::SimpleAtoi(tokens[i + 1], &width) ||
+            !absl::SimpleAtoi(tokens[i + 2], &height) || !absl::SimpleAtoi(tokens[i + 3], &dpi) ||
+            !absl::SimpleAtoi(tokens[i + 4], &flag)) {
+            return absl::InvalidArgumentError(absl::StrFormat(
+                    "Invalid -multidisplay value '%s': non-integer field in 5-tuple starting at "
+                    "'%s'",
+                    spec, tokens[i]));
+        }
+        if (id < 1 || id > kMaxCliSecondaryDisplayId) {
+            return absl::InvalidArgumentError(
+                    absl::StrFormat("Invalid -multidisplay display id %d in '%s': expected 1..%d",
+                                    id, spec, kMaxCliSecondaryDisplayId));
+        }
+        if (seen_ids[id]) {
+            return absl::InvalidArgumentError(
+                    absl::StrFormat("Duplicate -multidisplay display id %d in '%s'", id, spec));
+        }
+        seen_ids[id] = true;
+        if (width < 1 || width > kMaxCliDisplayDimension || height < 1 ||
+            height > kMaxCliDisplayDimension) {
+            return absl::InvalidArgumentError(absl::StrFormat(
+                    "Invalid -multidisplay dimensions %dx%d for display %d in '%s': expected "
+                    "1..%d",
+                    width, height, id, spec, kMaxCliDisplayDimension));
+        }
+        if (dpi <= 0 || flag < 0) {
+            return absl::InvalidArgumentError(absl::StrFormat(
+                    "Invalid -multidisplay dpi=%d flag=%d for display %d in '%s': dpi must be > 0 "
+                    "and flag must be >= 0",
+                    dpi, flag, id, spec));
+        }
+        switch (id) {
+        case 1:
+            hw_cfg.hw_display1_width = width;
+            hw_cfg.hw_display1_height = height;
+            hw_cfg.hw_display1_density = dpi;
+            hw_cfg.hw_display1_flag = flag;
+            break;
+        case 2:
+            hw_cfg.hw_display2_width = width;
+            hw_cfg.hw_display2_height = height;
+            hw_cfg.hw_display2_density = dpi;
+            hw_cfg.hw_display2_flag = flag;
+            break;
+        case 3:
+            hw_cfg.hw_display3_width = width;
+            hw_cfg.hw_display3_height = height;
+            hw_cfg.hw_display3_density = dpi;
+            hw_cfg.hw_display3_flag = flag;
+            break;
+        default:
+            break;
+        }
+    }
+    return absl::OkStatus();
+}
 }  // namespace
 
 // static
@@ -1075,17 +1295,29 @@ absl::StatusOr<std::unique_ptr<Avd>> Avd::FromSysDirs(
     if (opts.camera_front && *opts.camera_front) {
         hw_cfg.hw_camera_front = opts.camera_front;
     }
+    // `-sdcard <file>` attaches an SD card even when config.ini doesn't set hw.sdCard=yes, like the
+    // classic emulator. Record it in the hardware config so hardware-qemu.ini and the snapshot
+    // compatibility checks (which compare hw_sdCard) agree with the drives that are attached.
+    if (opts.sdcard != nullptr && *opts.sdcard != '\0') {
+        hw_cfg.hw_sdCard = true;
+        hw_cfg.sdcard_path = opts.sdcard;
+    }
+    if (opts.multidisplay && *opts.multidisplay) {
+        RETURN_IF_ERROR(ApplyMultiDisplayCliOption(opts.multidisplay, hw_cfg));
+    }
 
     const std::string id = (opts.id != nullptr && *opts.id != '\0') ? opts.id : name;
     hw_cfg.avd_name = name;
     hw_cfg.avd_id = id;
 
     hw_cfg.ApplyDefaults(user_paths.sdk_directory, user_paths.avd_directory);
-    RETURN_IF_ERROR(MemoryConfig::FinalizeRamAndHeapSize(hw_cfg, build_wrapper.ApiLevel()));
+    const DeviceType device_type = ResolveDeviceType(build_wrapper, config_ini);
+    RETURN_IF_ERROR(
+            MemoryConfig::FinalizeRamAndHeapSize(hw_cfg, build_wrapper.ApiLevel(), device_type));
 
-    return std::make_unique<FileBackedAvd>(name, id, arch, std::move(system_image_paths),
-                                           std::move(config_ini), std::move(build_wrapper),
-                                           std::move(hw_cfg), std::move(content_path));
+    return std::make_unique<FileBackedAvd>(
+            name, id, arch, device_type, std::move(system_image_paths), std::move(config_ini),
+            std::move(build_wrapper), std::move(hw_cfg), std::move(content_path));
 }
 
 // static

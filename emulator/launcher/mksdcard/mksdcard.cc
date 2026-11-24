@@ -37,8 +37,8 @@
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 
-#include "goldfish/file/storage_capacity.h"
 #include "goldfish/fsimage/exfat.h"
+#include "goldfish/storage/storage_capacity.h"
 
 ABSL_FLAG(std::string, l, "", "The volume label of the disk image to create");
 ABSL_FLAG(uint32_t, s, 1, "The volume serial number of the disk image to create");

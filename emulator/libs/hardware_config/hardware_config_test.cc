@@ -17,7 +17,7 @@
 #include <gtest/gtest.h>
 
 #include "android/goldfish/ini_file.h"
-#include "goldfish/file/storage_capacity.h"
+#include "goldfish/storage/storage_capacity.h"
 
 namespace android::goldfish {
 namespace {
@@ -64,7 +64,7 @@ TEST(HardwareConfigTest, DefaultConstructorPopulatesHardwarePropertiesDefaults) 
 }
 
 TEST(HardwareConfigTest, LoadEmptyIniRetainsDefaults) {
-    IniFile empty_ini;
+    IniFile empty_ini(std::filesystem::path{});
     HardwareConfig hw;
     hw.Load(empty_ini);
 

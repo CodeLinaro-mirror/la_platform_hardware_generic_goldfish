@@ -14,6 +14,19 @@ cc_library(
 )
 
 cc_library(
+    name = "multidisplay_config",
+    srcs = ["multidisplay_config.cc"],
+    hdrs = ["include/goldfish/avd/multidisplay_config.h"],
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":avd_properties",
+        "//emulator/launcher:constants",
+        "//emulator/libs/hardware_config:device_type",
+    ],
+)
+
+cc_library(
     name = "avd_universe",
     srcs = ["avd_universe.cc"],
     hdrs = ["include/goldfish/avd/avd_universe.h"],
@@ -21,6 +34,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":avd_properties",
+        "//emulator/launcher:constants",
         "//emulator/libs/async:async_api",
         "//emulator/libs/sensors:physical_model",
         "//emulator/libs/snapshottable",
@@ -33,6 +47,8 @@ cc_library(
         "//emulator/plugin/hal/multidisplay",
         "//emulator/plugin/vminterface",
         "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/synchronization",
         "@abseil-cpp//absl/time",
     ],
@@ -49,8 +65,11 @@ cc_library(
         ":avd_universe",
         ":global_event_loop",
         ":gralloc_impl",
+        ":hw_config_snapshot_props",
+        ":multidisplay_config",
         ":vcpu_event_loop",
         "//emulator/crashreport:crash_reporter",
+        "//emulator/launcher:constants",
         "//emulator/libs/archive",
         "//emulator/libs/archive:collections",
         "//emulator/libs/async:async_api",
@@ -60,7 +79,7 @@ cc_library(
         "//emulator/libs/metrics:snapshot_metrics",
         "//emulator/libs/snapshot:snapshot_store",
         "//emulator/libs/system",
-        "//emulator/plugin/adb-vsock/host",
+        "//emulator/plugin/adb-vsock/host:shell_runner",
         "//emulator/plugin/battery",
         "//emulator/plugin/display",
         "//emulator/plugin/display:abstract_multi_display",
@@ -80,6 +99,7 @@ cc_library(
         "//emulator/plugin/hal/sensors",
         "//emulator/plugin/hal/unix_pipe",
         "//emulator/plugin/hal/vehicle",
+        "//emulator/plugin/legacy/adb_pipe",
         "//emulator/plugin/system:qemu_virtual_clock",
         "//emulator/plugin/vminterface:vm_lock",
         "//emulator/plugin/vminterface:vm_ops",
@@ -165,6 +185,7 @@ cc_library(
         "//emulator/libs/async:async_testing",
         "//emulator/libs/metrics",
         "//emulator/libs/system:test-headers",
+        "//emulator/plugin/adb-vsock/host:shell_runner",
         "//emulator/plugin/grpc/input:contact_table",
         "//emulator/plugin/grpc/input:input_dispatcher",
         "//emulator/plugin/grpc/input:input_dispatcher_interface",
@@ -184,13 +205,17 @@ cc_test(
     size = "small",
     srcs = ["fake_avd_universe_test.cc"],
     deps = [
+        ":avd_properties",
+        ":avd_universe",
         ":fake_avd_universe",
+        ":multidisplay_config",
         "//emulator/libs/async:async_testing",
         "//emulator/libs/test:googletest_main",
         # QOM stubs (qemu_stubs.c) for the gralloc_impl.so that :avd_universe
         # pulls in through //emulator/plugin/hal/multidisplay.
         "//emulator/plugin/display:test-display",
         "//emulator/plugin/grpc/input:input_dispatcher_interface",
+        "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:status_matchers",
         "@aemu//protos/services_v2:input_service_cc_proto",
@@ -251,4 +276,32 @@ cc_library(
         "vcpu_event_loop.h",
     ],
     deps = ["@qemu//:qemu-headers-exported"],
+)
+
+cc_library(
+    name = "hw_config_snapshot_props",
+    srcs = ["hw_config_snapshot_props.cc"],
+    hdrs = ["hw_config_snapshot_props.h"],
+    deps = [
+        "//emulator/libs/archive",
+        "//emulator/libs/archive:collections",
+        "//emulator/libs/hardware_config",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/status",
+    ],
+)
+
+cc_test(
+    name = "hw_config_snapshot_props_test",
+    size = "small",
+    srcs = ["hw_config_snapshot_props_test.cc"],
+    deps = [
+        ":hw_config_snapshot_props",
+        "//emulator/libs/archive:DequeArchive",
+        "//emulator/libs/hardware_config",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_matchers",
+        "@googletest//:gtest",
+    ],
 )

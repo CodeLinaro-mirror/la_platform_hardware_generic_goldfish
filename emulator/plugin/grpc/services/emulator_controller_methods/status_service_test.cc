@@ -22,8 +22,10 @@
 #include "android/cpu/cpu_accelerator.h"
 #include "android/goldfish/fake_hardware_config.h"
 #include "emulator_controller.grpc.pb.h"
+#include "goldfish/async/testing/test_event_loop.h"
 #include "goldfish/avd/avd_info.h"
 #include "goldfish/avd/fake_avd_universe.h"
+#include "goldfish/devices/multidisplay/multidisplay_device.h"
 #include "goldfish/tools/aemu_version.h"
 #include "test/grpc_service_test.h"
 
@@ -63,7 +65,8 @@ class StatusServiceTest : public GrcpServiceTest {
         avd_properties_.avd_api_str = "15.0 (V) - API 35";
         avd_properties_.avd_display_name = "Fake AVD";
         avd_properties_.avd_id = "fake-avd-id";
-        status_service_ = std::make_unique<StatusServiceImpl>(guest_status_, avd_properties_);
+        status_service_ =
+                std::make_unique<StatusServiceImpl>(guest_status_, avd_properties_, nullptr);
         service_wrapper_ = std::make_unique<StatusServiceWrapper>(*status_service_);
 
         GrcpServiceTest::SetUp();
@@ -285,6 +288,40 @@ TEST_F(StatusServiceTest, GetStatusReportsAvdNameNotDisplayNameAndHonorsAvdId) {
     const std::string& details = reply.guestconfig().at("avdDetails");
     EXPECT_NE(details.find("Name: Medium_Phone_2\n"), std::string::npos);
     EXPECT_EQ(details.find("Medium Phone (2)"), std::string::npos);
+}
+
+TEST_F(StatusServiceTest, GetStatusReportsMultiDisplayAvailability) {
+    auto* avd = ::goldfish::avd::GetNullableAvd();
+    ASSERT_NE(avd, nullptr);
+
+    auto client_loop = ::goldfish::async::testing::TestEventLoop::Create("client");
+    auto md_device = std::make_shared<::goldfish::devices::multidisplay::MultiDisplayDevice>(
+            client_loop.get(), nullptr);
+    avd->SetActiveMultiDisplayDevice(md_device);
+
+    StatusServiceImpl service_with_avd(guest_status_, avd_properties_, avd);
+    Empty request;
+    EmulatorStatus reply;
+
+    ASSERT_TRUE(service_with_avd.getStatus(&reply).ok());
+    EXPECT_EQ(reply.guestconfig().at("multidisplay"), "unavailable");
+
+    md_device->OnConnect();
+    reply.Clear();
+    ASSERT_TRUE(service_with_avd.getStatus(&reply).ok());
+    EXPECT_EQ(reply.guestconfig().at("multidisplay"), "available");
+
+    md_device->OnClose();
+    reply.Clear();
+    ASSERT_TRUE(service_with_avd.getStatus(&reply).ok());
+    EXPECT_EQ(reply.guestconfig().at("multidisplay"), "unavailable");
+
+    md_device->OnRestore();
+    reply.Clear();
+    ASSERT_TRUE(service_with_avd.getStatus(&reply).ok());
+    EXPECT_EQ(reply.guestconfig().at("multidisplay"), "available");
+
+    avd->SetActiveMultiDisplayDevice(nullptr);
 }
 
 }  // namespace android::emulation::control

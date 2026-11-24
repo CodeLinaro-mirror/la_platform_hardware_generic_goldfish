@@ -18,6 +18,7 @@
 // IWYU pragma: begin_keep
 #include "qemu/osdep.h"
 #include "hw/core/irq.h"
+#include "hw/core/resettable.h"
 #include "hw/core/sysbus.h"
 #include "monitor/monitor.h"
 #include "migration/vmstate.h"
@@ -348,6 +349,28 @@ static void goldfish_battery_realize(DeviceState* dev, Error** errp) {
     sBatteryIsRealized = 1;
 }
 
+/*
+ * Interrupt state belongs to the running guest driver and must not survive
+ * qemu_system_reset(). During a Quickboot load, if goldfish_battery restores
+ * its state first (re-arming int_enable) and a later device fails to load
+ * (e.g. virtio-gpu-rutabaga / gfxstream), QEMU aborts the load, resets the
+ * machine, and falls back to a cold boot. Without clearing int_enable and
+ * int_status here, RegisterBattery()'s startup update immediately asserts the
+ * IRQ, which then fires as soon as the cold-booting kernel's battery driver
+ * calls devm_request_irq() (before registering its power_supply structs) and
+ * oopses on a NULL pointer in power_supply_changed(). Leave battery readings
+ * intact since they reflect host-controlled battery configuration rather than
+ * guest driver state.
+ */
+static void goldfish_battery_reset_hold(Object* obj, ResetType type) {
+    (void)type;
+    struct goldfish_battery_state* s = GOLDFISH_BATTERY(obj);
+
+    s->int_status = 0;
+    s->int_enable = 0;
+    qemu_irq_lower(s->irq);
+}
+
 /* update this each time you update the battery_state struct */
 #define BATTERY_STATE_SAVE_VERSION 1
 
@@ -361,8 +384,10 @@ static VMStateDescription goldfish_battery_vmsd = {
 
 static void goldfish_battery_class_init(ObjectClass* klass, const void* data) {
     DeviceClass* dc = DEVICE_CLASS(klass);
+    ResettableClass* rc = RESETTABLE_CLASS(klass);
 
     dc->realize = goldfish_battery_realize;
+    rc->phases.hold = goldfish_battery_reset_hold;
     dc->vmsd = &goldfish_battery_vmsd;
     dc->desc = "goldfish battery";
 }

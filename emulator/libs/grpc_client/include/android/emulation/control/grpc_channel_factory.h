@@ -22,6 +22,8 @@
 
 namespace android::emulation::control {
 
+class JwtSigner;
+
 using ::android::emulation::remote::Endpoint;
 using grpc::experimental::ClientInterceptorFactoryInterface;
 using InterceptorFactory = std::unique_ptr<ClientInterceptorFactoryInterface>;
@@ -45,8 +47,11 @@ class GrpcChannelFactory {
      * @param interceptors A list of client interceptor factories to be applied
      *                     to the created channel, allowing for custom logic like
      *                     logging or metrics.
+     * @param jwt_signer Optional local JWT signer used to dynamically mint and
+     *                   inject Bearer JWT authorization headers on every RPC.
      */
-    explicit GrpcChannelFactory(Endpoint endpoint, InterceptorFactories interceptors);
+    explicit GrpcChannelFactory(Endpoint endpoint, InterceptorFactories interceptors,
+                                std::shared_ptr<const JwtSigner> jwt_signer);
     ~GrpcChannelFactory() = default;
 
     /**
@@ -74,6 +79,7 @@ class GrpcChannelFactory {
   private:
     Endpoint endpoint_;
     InterceptorFactories interceptors_;
+    std::shared_ptr<const JwtSigner> jwt_signer_;
     mutable std::shared_ptr<grpc::CallCredentials> credentials_;
 };
 

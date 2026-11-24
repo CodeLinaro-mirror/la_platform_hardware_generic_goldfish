@@ -32,6 +32,7 @@ cc_library(
         "//emulator/libs/host-common",
         "//emulator/libs/ini_file",
         "//emulator/libs/status_macros",
+        "//emulator/libs/storage",
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
@@ -61,8 +62,8 @@ cc_test(
     srcs = ["hardware_config_test.cc"],
     deps = [
         ":hardware_config",
-        "//emulator/libs/file",
         "//emulator/libs/ini_file",
+        "//emulator/libs/storage",
         "//emulator/libs/test:googletest_main",
     ],
 )

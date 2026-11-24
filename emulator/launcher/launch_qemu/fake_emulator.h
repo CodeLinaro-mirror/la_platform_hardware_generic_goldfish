@@ -17,10 +17,11 @@ class FakeEmulator {
                                                                     "goldfish+/emulator/launcher"))
                                                            .make_preferred(),
                                                           }
-            , mMockAvd(std::make_unique<MockAvd>()) {
+            , mMockAvd(std::make_unique<testing::NiceMock<MockAvd>>()) {
         ON_CALL(*mMockAvd, GetSystemImagePaths())
                 .WillByDefault(testing::ReturnRef(mSystemImagePaths));
         ON_CALL(*mMockAvd, ApiLevel()).WillByDefault(testing::Return(kVirtioReadyApiLevel));
+        ON_CALL(*mMockAvd, BuildType()).WillByDefault(testing::Return("userdebug"));
         using S = android_studio::EmulatorFeatureFlagState;
         mFeatureFlags = FeatureFlags::CreateForTesting({
             S::MINIGBM,
@@ -36,7 +37,7 @@ class FakeEmulator {
 
         mEmulatorConfig = std::make_unique<EmulatorConfig>(
                 mPorts, mChardevEndpoints, mMetricsConfig, mUserPaths, mEmulatorPaths, *mMockAvd,
-                mOpts, mFeatureFlags, mGpuSelection);
+                mOpts, mFeatureFlags, mGpuSelection, std::nullopt);
     }
 
     explicit FakeEmulator(AndroidOptions opts) : FakeEmulator(EmulatorPorts{}, std::move(opts)) {}
