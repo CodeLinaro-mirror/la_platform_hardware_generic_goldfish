@@ -41,6 +41,7 @@ cc_test(
     deps = [
         ":aquarium_ui_server",
         "//emulator/libs/http:http_messages",
+        "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
     ],
 )

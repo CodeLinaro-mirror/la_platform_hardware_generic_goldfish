@@ -20,8 +20,8 @@
 
 #include "benchmark/benchmark.h"
 
+#include "android/base/testing/test_temp_dir.h"
 #include "goldfish/display/webm_encoder.h"
-#include "goldfish/file/file.h"
 
 namespace goldfish::display {
 namespace {
@@ -30,11 +30,6 @@ constexpr int kDefaultFps = 24;
 constexpr int kDefaultBitrate = 2000000;
 constexpr int kRgbChannels = 3;
 constexpr size_t kReferenceFrameBatch = 60;
-
-std::filesystem::path GetBenchmarkOutputPath(int width, int height) {
-    return std::filesystem::temp_directory_path() /
-           ("webm_encoder_perf_" + std::to_string(width) + "x" + std::to_string(height) + ".webm");
-}
 
 std::vector<uint8_t> MakeBenchmarkRgbFrame(int width, int height) {
     const size_t total_bytes = static_cast<size_t>(width) * height * kRgbChannels;
@@ -49,8 +44,10 @@ void BmWebMEncoderAddFrame(benchmark::State& state) {
     const int width = static_cast<int>(state.range(0));
     const int height = static_cast<int>(state.range(1));
     const std::vector<uint8_t> rgb_frame = MakeBenchmarkRgbFrame(width, height);
-    const std::filesystem::path output_path = GetBenchmarkOutputPath(width, height);
-    android::base::file::rm(output_path).IgnoreError();
+    android::base::TestTempDir temp_dir("webm_encoder_perf");
+    const std::filesystem::path output_path =
+            temp_dir.Path() /
+            ("webm_encoder_perf_" + std::to_string(width) + "x" + std::to_string(height) + ".webm");
 
     WebMEncoder encoder(output_path.string(), width, height, kDefaultFps, kDefaultBitrate);
     if (!encoder.Init()) {
@@ -75,14 +72,15 @@ void BmWebMEncoderAddFrame(benchmark::State& state) {
             static_cast<double>(static_cast<size_t>(width) * height * 3 / 2);
 
     encoder.Finish();
-    android::base::file::rm(output_path).IgnoreError();
 }
 
 void BmWebMEncoderInitYuvFrame(benchmark::State& state) {
     const int width = static_cast<int>(state.range(0));
     const int height = static_cast<int>(state.range(1));
-    const std::filesystem::path output_path = GetBenchmarkOutputPath(width, height);
-    android::base::file::rm(output_path).IgnoreError();
+    android::base::TestTempDir temp_dir("webm_encoder_perf");
+    const std::filesystem::path output_path =
+            temp_dir.Path() /
+            ("webm_encoder_perf_" + std::to_string(width) + "x" + std::to_string(height) + ".webm");
 
     size_t yuv_frame_bytes = 0;
     for (auto _ : state) {
@@ -99,8 +97,6 @@ void BmWebMEncoderInitYuvFrame(benchmark::State& state) {
     state.counters["yuv_frame_bytes"] = static_cast<double>(yuv_frame_bytes);
     state.counters["unscaled_yuv_bytes"] =
             static_cast<double>(static_cast<size_t>(width) * height * 3 / 2);
-
-    android::base::file::rm(output_path).IgnoreError();
 }
 
 BENCHMARK(BmWebMEncoderAddFrame)

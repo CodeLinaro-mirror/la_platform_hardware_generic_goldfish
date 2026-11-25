@@ -20,7 +20,6 @@
 #include "gfxstream_renderer.h"
 
 #include <glib.h>
-#include <glib/gstdio.h>
 #include <gmodule.h>
 
 #ifndef _WIN32
@@ -34,6 +33,7 @@
 #include "gtest/gtest.h"
 
 #include "android/base/bazel_info.h"
+#include "android/base/testing/test_temp_dir.h"
 #include "fake_gfxstream_backend.h"
 #include "gfxstream/virtio-gpu-gfxstream-renderer.h"
 
@@ -320,32 +320,28 @@ TEST_F(GfxstreamRendererTest, RendererCallbacksAreForwardedAndSurviveFinish) {
 
 TEST_F(GfxstreamRendererTest, SnapshotAndRestoreUseTheGfxstreamSubdirectory) {
     Init();
-    char* dir = g_dir_make_tmp("gfxstream_renderer_test_XXXXXX", nullptr);
-    ASSERT_NE(dir, nullptr);
-    char* subdir = g_build_filename(dir, "gfxstream", nullptr);
+    android::base::TestTempDir scoped_dir("gfxstream_renderer_test");
+    const std::string dir = scoped_dir.PathString();
+    char* subdir = g_build_filename(dir.c_str(), "gfxstream", nullptr);
     EXPECT_FALSE(g_file_test(subdir, G_FILE_TEST_IS_DIR));
 
-    EXPECT_EQ(gfxstream_snapshot(gfx_, dir), 0);
+    EXPECT_EQ(gfxstream_snapshot(gfx_, dir.c_str()), 0);
     EXPECT_EQ(state_->snapshot_calls, 1);
     EXPECT_STREQ(state_->snapshot_dir, subdir);
     EXPECT_TRUE(g_file_test(subdir, G_FILE_TEST_IS_DIR));
 
-    EXPECT_EQ(gfxstream_restore(gfx_, dir), 0);
+    EXPECT_EQ(gfxstream_restore(gfx_, dir.c_str()), 0);
     EXPECT_EQ(state_->restore_calls, 1);
     EXPECT_STREQ(state_->restore_dir, subdir);
 
     // A directory that cannot be created is reported as -errno.
-    char* file = g_build_filename(dir, "file", nullptr);
+    char* file = g_build_filename(dir.c_str(), "file", nullptr);
     ASSERT_TRUE(g_file_set_contents(file, "x", 1, nullptr));
     EXPECT_LT(gfxstream_snapshot(gfx_, file), 0);
     EXPECT_EQ(state_->snapshot_calls, 1);
 
-    g_remove(file);
-    g_rmdir(subdir);
-    g_rmdir(dir);
     g_free(file);
     g_free(subdir);
-    g_free(dir);
 }
 
 }  // namespace

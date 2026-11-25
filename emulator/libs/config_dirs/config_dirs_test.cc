@@ -147,6 +147,9 @@ TEST(ConfigDirs, getNetsimDiscoveryDirectoryMatchesNetsimd) {
 TEST(ConfigDirs, getTempDirectoryHonorsAndroidTmpThenTestTmpdirThenPlatformDefault) {
     TestSystem sys("bin", "myhome");
     const fs::path base = sys.GetTempRoot()->Path();
+    // TestSystem defaults ANDROID_TMP to its per-instance TestTempDir.
+    EXPECT_EQ(ConfigDirs::GetTempDirectory(), base);
+
     const fs::path ascii_android_tmp = base / "android_tmp_custom";
     const fs::path ascii_test_tmpdir = base / "test_tmpdir_custom";
 

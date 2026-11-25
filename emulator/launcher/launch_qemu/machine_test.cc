@@ -14,8 +14,6 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
-#include <filesystem>
-
 #include "absl/status/status_matchers.h"
 #include "gmock/gmock.h"
 
@@ -35,16 +33,7 @@ constexpr std::string_view bazelPostfix = "";
 #endif
 
 TEST(Machine, Basic_x86) {
-    // TODO(b/400639867): Fix this:
-    // Note that the following currently results in flaky tests due to the same tmp dir being used
-    // by every test:
-    //     base::TestSystem sys("");
-    //     base::TestTempDir* tmp = sys.getTempRoot();
-    //     ASSERT_TRUE(tmp->MakeSubFile("qemu-system-x86_64_signed"));
-
-    auto launcher_path = std::filesystem::temp_directory_path();
-
-    base::TestSystem sys(launcher_path);
+    base::TestSystem sys("");
 
     FakeEmulator emu;
     EXPECT_CALL(emu.mock_avd(), Arch())
@@ -58,9 +47,7 @@ TEST(Machine, Basic_x86) {
 }
 
 TEST(Machine, Basic_arm64) {
-    auto launcher_path = std::filesystem::temp_directory_path();
-
-    base::TestSystem sys(launcher_path);
+    base::TestSystem sys("");
 
     FakeEmulator emu;
     EXPECT_CALL(emu.mock_avd(), Arch())
@@ -75,8 +62,7 @@ TEST(Machine, Basic_arm64) {
 
 TEST(Machine, LegacyGoldfishDevicesBelowApi37WithoutMinigbm) {
     using S = android_studio::EmulatorFeatureFlagState;
-    auto launcher_path = std::filesystem::temp_directory_path();
-    base::TestSystem sys(launcher_path);
+    base::TestSystem sys("");
 
     FakeEmulator emu;
     emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
@@ -94,8 +80,7 @@ TEST(Machine, LegacyGoldfishDevicesBelowApi37WithoutMinigbm) {
 
 TEST(Machine, VirtioGpuWithMinigbmBelowApi37OmitsLegacyGoldfishDevices) {
     using S = android_studio::EmulatorFeatureFlagState;
-    auto launcher_path = std::filesystem::temp_directory_path();
-    base::TestSystem sys(launcher_path);
+    base::TestSystem sys("");
 
     // API 34 (e.g. XR) with Minigbm uses virtio-gpu and virtio-vsock, so
     // neither goldfish-pipe nor goldfish-sync should be attached.
@@ -131,8 +116,7 @@ TEST(Machine, VirtioGpuWithMinigbmBelowApi37OmitsLegacyGoldfishDevices) {
 
 TEST(Machine, LegacyGoldfishEventsBelowApi29) {
     using S = android_studio::EmulatorFeatureFlagState;
-    auto launcher_path = std::filesystem::temp_directory_path();
-    base::TestSystem sys(launcher_path);
+    base::TestSystem sys("");
 
     FakeEmulator emu28;
     emu28.feature_flags().SetEnabledOverride(S::MINIGBM, false);

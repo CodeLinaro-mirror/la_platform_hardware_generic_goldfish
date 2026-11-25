@@ -335,6 +335,7 @@ cc_test(
         ":screen_recorder",
         "@goldfish//emulator/libs/async:libuv_event_loop",
         "@goldfish//emulator/libs/async:threaded_event_loop",
+        "@goldfish//emulator/libs/system:test-headers",
         "@goldfish//emulator/libs/test:googletest_main",
         "@goldfish//emulator/plugin/display:test-display",
     ],

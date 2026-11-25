@@ -45,6 +45,7 @@
 
 #include "android/base/system.h"
 #include "android/base/testing/test_system.h"
+#include "android/base/testing/test_temp_dir.h"
 #include "android/cpu/cpu_accelerator.h"
 #include "android/crashreport/crash_annotations.h"
 #include "android/crashreport/crash_reporter.h"
@@ -148,8 +149,7 @@ class MockMetricsWriter : public ::goldfish::metrics::MetricsWriter {
 class LauncherTest : public testing::Test {
   protected:
     void SetUp() override {
-        temp_dir = fs::path(testing::TempDir()) / "launcher_test";
-        fs::remove_all(temp_dir);
+        temp_dir = scoped_temp_dir.Path();
         fs::create_directories(temp_dir / "bin");
         fs::create_directories(temp_dir / "lib");
         fs::create_directories(temp_dir / "lib64");
@@ -233,8 +233,6 @@ class LauncherTest : public testing::Test {
                             std::move(process));
                 });
     }
-
-    void TearDown() override { fs::remove_all(temp_dir); }
 
     absl::StatusOr<int> RunLauncherStatus(
             std::unique_ptr<MockAvd> avd,
@@ -479,6 +477,7 @@ class LauncherTest : public testing::Test {
         EXPECT_THAT(launch_config->args, testing::Contains(std::string(expected_uwb_device)));
     }
 
+    android::base::TestTempDir scoped_temp_dir{"launcher_test"};
     fs::path temp_dir;
     UserPaths user_paths;
     EmulatorPaths emulator_paths;

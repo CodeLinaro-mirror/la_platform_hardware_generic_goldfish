@@ -17,13 +17,13 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_format.h"
 
+#include "android/base/testing/test_temp_dir.h"
 #include "android/process/process.h"
 #include "goldfish/file/file.h"
 
@@ -51,17 +51,11 @@ class TestEmulatorAdvertisement : public EmulatorAdvertisement {
 class EmulatorAdvertisementTest : public ::testing::Test {
   protected:
     void SetUp() override {
-        const char* tmpdir = std::getenv("TEST_TMPDIR");
-        if (tmpdir) {
-            test_dir_ = fs::path(tmpdir) / "discovery_test";
-        } else {
-            test_dir_ = fs::temp_directory_path() / "discovery_test";
-        }
+        test_dir_ = scoped_dir_.Path() / "running";
         fs::create_directories(test_dir_);
     }
 
-    void TearDown() override { fs::remove_all(test_dir_); }
-
+    android::base::TestTempDir scoped_dir_{"discovery_test"};
     fs::path test_dir_;
 };
 

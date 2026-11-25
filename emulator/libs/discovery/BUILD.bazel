@@ -25,6 +25,7 @@ cc_test(
     visibility = ["//visibility:public"],
     deps = [
         ":emulator_advertisement",
+        "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
         "@abseil-cpp//absl/status:status_matchers",
     ],

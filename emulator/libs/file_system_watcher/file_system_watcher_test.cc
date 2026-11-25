@@ -31,12 +31,12 @@
 
 #include "absl/cleanup/cleanup.h"
 #include "absl/log/log.h"
-#include "absl/random/random.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 
+#include "android/base/testing/test_temp_dir.h"
 #include "goldfish/file/file.h"
 
 namespace android::base {
@@ -103,22 +103,6 @@ class TestEventHandler {
 
 class FileSystemWatcherTest : public ::testing::Test {
   public:
-    static std::string RandomSafeString(size_t size) {
-        absl::BitGen bitgen;
-        static constexpr absl::string_view kCharset =
-                "0123456789"
-                "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                "abcdefghijklmnopqrstuvwxyz";
-
-        std::string random_string;
-        random_string.reserve(size);
-
-        for (int i = 0; i < size; ++i) {
-            random_string += kCharset[absl::Uniform(bitgen, 0u, kCharset.size())];
-        }
-        return random_string;
-    }
-
     void SetUp() override {
 #ifdef __APPLE__
         // see:
@@ -141,11 +125,8 @@ class FileSystemWatcherTest : public ::testing::Test {
         });
 
         // Create a unique temporary directory for each test
-        do {
-            mTempDir = std::filesystem::temp_directory_path() / "fs_watcher_test" /
-                       RandomSafeString(15);
-        } while (std::filesystem::exists(mTempDir));
-        android::base::file::mkdir_recursive(mTempDir, 0755).IgnoreError();
+        mScopedTempDir = std::make_unique<TestTempDir>("fs_watcher_test");
+        mTempDir = mScopedTempDir->Path();
         VLOG(1) << "Created temporary directory: " << mTempDir;
     }
 
@@ -160,9 +141,7 @@ class FileSystemWatcherTest : public ::testing::Test {
         if (mWatcher) {
             mWatcher->Stop();
         }
-        if (!mTempDir.empty() && android::base::file::exists(mTempDir)) {
-            android::base::file::rm_recursive(mTempDir).IgnoreError();
-        }
+        mScopedTempDir.reset();
     }
 
     void createDir(const std::string& name) {
@@ -244,6 +223,7 @@ class FileSystemWatcherTest : public ::testing::Test {
     }
 
     std::unique_ptr<FileSystemWatcher> mWatcher;
+    std::unique_ptr<TestTempDir> mScopedTempDir;
     fs::path mTempDir;
     std::unique_ptr<absl::Notification> mTestDone;
     std::thread mWatchdog;

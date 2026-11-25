@@ -27,10 +27,9 @@
 #include <thread>
 #include <vector>
 
-#include "absl/random/random.h"
-#include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
 
+#include "android/base/testing/test_temp_dir.h"
 #include "api/video/video_frame.h"
 #include "api/video/video_sink_interface.h"
 #include "emulator_controller.grpc.pb.h"
@@ -211,10 +210,8 @@ TEST(GrpcVideoSourceTest, GrpcVideoSourceStreamsFramesViaSharedMemory) {
     auto client = std::make_shared<FakeEmulatorClient>(/*is_connected=*/true);
 
     // Setup Shared Memory option path
-    const std::string shm_filename =
-            absl::StrCat("grpc_video_source_test_shm_",
-                         absl::Hex(absl::Uniform<uint64_t>(absl::BitGen()), absl::kSpacePad16));
-    const fs::path shm_path = fs::temp_directory_path() / shm_filename;
+    android::base::TestTempDir shm_dir("grpc_video_source_shm");
+    const fs::path shm_path = shm_dir.Path() / "frame.shm";
 
     GrpcVideoSourceOptions options;
     options.display_id = 1;

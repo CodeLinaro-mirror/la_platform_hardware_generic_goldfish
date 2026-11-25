@@ -23,11 +23,15 @@ cc_test(
     visibility = ["//visibility:public"],
     deps = [
         ":unix_pipe",
-        "//emulator/libs/system:test-headers",
+        "//emulator/libs/file:scoped_temp_dir",
+        "//emulator/libs/status_macros:status_matcher_macros",
+        "//emulator/libs/system",
         "//emulator/libs/test:googletest_main",
         "//emulator/plugin/hal/connector:test-helpers",
         "//emulator/plugin/hal/plug:fake_vsock",
         "@abseil-cpp//absl/status:status_matchers",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings:str_format",
     ],
 )
 

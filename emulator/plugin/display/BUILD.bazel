@@ -271,6 +271,7 @@ cc_test(
     deps = [
         ":video_recorder",
         "//emulator/libs/file",
+        "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
         "@abseil-cpp//absl/time",
     ],
@@ -283,7 +284,7 @@ cc_binary_with_manifest(
     tags = ["benchmark"],
     deps = [
         ":video_recorder",
-        "//emulator/libs/file",
+        "//emulator/libs/system:test-headers",
         "@google_benchmark//:benchmark",
         "@google_benchmark//:benchmark_main",
     ],

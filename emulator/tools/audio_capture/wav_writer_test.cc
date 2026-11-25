@@ -27,6 +27,8 @@
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 
+#include "android/base/testing/test_temp_dir.h"
+
 namespace android::emulation::tools {
 namespace {
 
@@ -56,13 +58,9 @@ static_assert(sizeof(TestWavHeader) == 44, "TestWavHeader must be 44 bytes");
 
 class WavWriterTest : public ::testing::Test {
   protected:
-    void SetUp() override {
-        test_file_ = std::filesystem::temp_directory_path() / "test_capture.wav";
-        std::filesystem::remove(test_file_);
-    }
+    void SetUp() override { test_file_ = scoped_temp_dir_.Path() / "test_capture.wav"; }
 
-    void TearDown() override { std::filesystem::remove(test_file_); }
-
+    android::base::TestTempDir scoped_temp_dir_{"wav_writer_test"};
     std::filesystem::path test_file_;
 };
 
@@ -114,7 +112,7 @@ TEST_F(WavWriterTest, WriteBeforeOpenReturnsFailedPrecondition) {
 TEST_F(WavWriterTest, OpenInNonexistentDirectoryReturnsNotFound) {
     WavWriter writer;
     const auto missing_path =
-            std::filesystem::temp_directory_path() / "nonexistent_wav_writer_dir" / "out.wav";
+            scoped_temp_dir_.Path() / "nonexistent_wav_writer_dir" / "out.wav";
     EXPECT_THAT(writer.Open(missing_path, 48000, 2, 16),
                 StatusIs(absl::StatusCode::kNotFound,
                          AllOf(HasSubstr("nonexistent_wav_writer_dir"),

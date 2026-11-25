@@ -21,6 +21,7 @@
 #include "TestUtils.h"
 #include "aemu/base/files/ScopedStdioFile.h"
 #include "android/base/system.h"
+#include "android/base/testing/test_temp_dir.h"
 #include "raw_image_sources/image_file/raw_image_file_source.h"
 
 using android::base::ScopedStdioFile;
@@ -77,15 +78,7 @@ static void PrintTo(const std::vector<uint8_t>& vec, std::ostream* os) {
 
 class RawImageFileSourceTest : public ::testing::Test {
   protected:
-    void SetUp() override {
-        mTempDir = std::filesystem::path(testing::TempDir()) / "raw_image_file_source_test";
-        std::filesystem::create_directories(mTempDir);
-    }
-
-    void TearDown() override {
-        std::error_code ec;
-        std::filesystem::remove_all(mTempDir, ec);
-    }
+    void SetUp() override { mTempDir = mScopedTempDir.Path(); }
 
     void createTempFile(const std::string& name, const std::vector<uint8_t>& contents,
                         std::string* path) {
@@ -96,6 +89,7 @@ class RawImageFileSourceTest : public ::testing::Test {
         ofs.close();
     }
 
+    android::base::TestTempDir mScopedTempDir{"raw_image_file_source_test"};
     std::filesystem::path mTempDir;
 };
 

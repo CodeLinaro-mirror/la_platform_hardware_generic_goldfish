@@ -24,12 +24,12 @@
 #include <utility>
 #include <vector>
 
-#include "absl/random/random.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 
 #include "android/base/file_system_watcher.h"
+#include "android/base/testing/test_temp_dir.h"
 #include "goldfish/file/file.h"
 
 namespace android::base {
@@ -42,36 +42,16 @@ struct RecordedEvent {
 
 class FileSystemWatcherDarwinTest : public ::testing::Test {
   protected:
-    static std::string RandomSafeString(size_t size) {
-        absl::BitGen bitgen;
-        static constexpr absl::string_view kCharset =
-                "0123456789"
-                "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                "abcdefghijklmnopqrstuvwxyz";
-
-        std::string random_string;
-        random_string.reserve(size);
-        for (size_t i = 0; i < size; ++i) {
-            random_string += kCharset[absl::Uniform(bitgen, 0u, kCharset.size())];
-        }
-        return random_string;
-    }
-
     void SetUp() override {
-        do {
-            temp_dir_ = std::filesystem::temp_directory_path() / "fs_watcher_darwin_test" /
-                        RandomSafeString(15);
-        } while (std::filesystem::exists(temp_dir_));
-        android::base::file::mkdir_recursive(temp_dir_, 0755).IgnoreError();
+        scoped_temp_dir_ = std::make_unique<TestTempDir>("fs_watcher_darwin_test");
+        temp_dir_ = scoped_temp_dir_->Path();
     }
 
     void TearDown() override {
         if (watcher_) {
             watcher_->Stop();
         }
-        if (android::base::file::exists(temp_dir_)) {
-            android::base::file::rm_recursive(temp_dir_).IgnoreError();
-        }
+        scoped_temp_dir_.reset();
     }
 
     bool WriteFile(const std::string& name, const std::string& content) {
@@ -84,6 +64,7 @@ class FileSystemWatcherDarwinTest : public ::testing::Test {
         return ofs.good();
     }
 
+    std::unique_ptr<TestTempDir> scoped_temp_dir_;
     std::filesystem::path temp_dir_;
     std::unique_ptr<FileSystemWatcher> watcher_;
 };

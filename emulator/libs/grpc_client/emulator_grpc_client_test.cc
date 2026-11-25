@@ -29,7 +29,6 @@
 #include <vector>
 
 #include "absl/log/log.h"
-#include "absl/random/random.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
@@ -37,6 +36,7 @@
 #include "absl/time/time.h"
 
 #include "android/base/testing/test_system.h"
+#include "android/base/testing/test_temp_dir.h"
 #include "android/emulation/control/allow_list.h"
 #include "android/emulation/control/jwt_signer.h"
 #include "android/emulation/control/jwt_token_auth.h"
@@ -99,37 +99,19 @@ class EmulatorGrpcClientTest : public ::testing::Test {
     // RAII helper for creating and cleaning up a temporary discovery file.
     class TmpDiscoveryFile {
       public:
-        explicit TmpDiscoveryFile(const std::string& content) {
-            std::string file_name = absl::StrCat(
-                    "grpc_test_",
-                    absl::Hex(absl::Uniform<uint64_t>(absl::BitGen()), absl::kSpacePad16));
-            mPath = fs::temp_directory_path() / file_name;
+        explicit TmpDiscoveryFile(const std::string& content)
+                : mDir("grpc_test"), mPath(mDir.Path() / "discovery.ini") {
             std::ofstream out(mPath);
             out << content;
         }
 
-        TmpDiscoveryFile() {
-            std::string dir_name = absl::StrCat(
-                    "grpc_test_dir_",
-                    absl::Hex(absl::Uniform<uint64_t>(absl::BitGen()), absl::kSpacePad16));
-            mPath = fs::temp_directory_path() / dir_name;
-            fs::create_directories(mPath);
-            mIsDirectory = true;
-        }
+        TmpDiscoveryFile() : mDir("grpc_test_dir"), mPath(mDir.Path()) {}
 
-        ~TmpDiscoveryFile() {
-            std::error_code ec;
-            if (mIsDirectory) {
-                fs::remove_all(mPath, ec);
-            } else {
-                fs::remove(mPath, ec);
-            }
-        }
         const fs::path& path() const { return mPath; }
 
       private:
+        android::base::TestTempDir mDir;
         fs::path mPath;
-        bool mIsDirectory = false;
     };
 
     MockEmulatorController service;

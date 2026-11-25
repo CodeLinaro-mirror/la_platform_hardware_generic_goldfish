@@ -30,6 +30,10 @@
 #include "android/base/eintr_wrapper.h"
 #include "android/base/testing/test_system.h"
 #include "android/base/testing/test_temp_dir.h"
+#include "goldfish/file/file.h"
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 #ifndef _MSC_VER
 #include <unistd.h>
 #endif
@@ -260,5 +264,48 @@ TEST(System, getUnixTime) {
     ASSERT_GE(time2, time1);
 }
 
+TEST(System, TestTempDirSanitizesPrefixEnforcesPrivateLifecycleAndIgnoresFakeEnv) {
+    TestSystem test_sys("");
+    ASSERT_NE(test_sys.GetTempRoot(), nullptr);
+    EXPECT_EQ(test_sys.EnvGet("ANDROID_TMP"), test_sys.GetTempRoot()->PathString());
+
+    // Fake TEST_TMPDIR/TMPDIR in TestSystem must not redirect host TestTempDir creation.
+    const std::filesystem::path fake_test_tmpdir =
+            test_sys.GetTempRoot()->Path() / "nonexistent_fake_test_tmpdir";
+    test_sys.EnvSet("TEST_TMPDIR", fake_test_tmpdir.string());
+    test_sys.EnvSet("TMPDIR", fake_test_tmpdir.string());
+
+    for (std::string_view raw_prefix :
+         {std::string_view(""), std::string_view("."), std::string_view(".."),
+          std::string_view("slash/prefix"), std::string_view("back\\slash")}) {
+        std::filesystem::path created_path;
+        {
+            TestTempDir dir(raw_prefix);
+            created_path = dir.Path();
+            EXPECT_TRUE(file::is_dir(created_path));
+            EXPECT_EQ(created_path.string(),
+                      std::filesystem::path(created_path).make_preferred().string());
+            EXPECT_NE(created_path.parent_path(), fake_test_tmpdir);
+#ifndef _WIN32
+            struct stat st{};
+            ASSERT_EQ(::lstat(created_path.c_str(), &st), 0);
+            EXPECT_EQ(st.st_mode & 07777, 0700U);
+#endif
+        }
+        EXPECT_FALSE(file::exists(created_path));
+    }
+    EXPECT_FALSE(file::exists(fake_test_tmpdir));
+
+    if (!System::IsUtf8CodePage()) {
+        GTEST_SKIP() << "Requires active UTF-8 code page for non-ASCII paths";
+    }
+    std::filesystem::path utf8_path;
+    {
+        TestTempDir utf8_dir("prefix_测试_🚀_é");
+        utf8_path = utf8_dir.Path();
+        EXPECT_TRUE(file::is_dir(utf8_path));
+    }
+    EXPECT_FALSE(file::exists(utf8_path));
+}
 }  // namespace base
 }  // namespace android
