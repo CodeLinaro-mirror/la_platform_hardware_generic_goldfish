@@ -48,10 +48,13 @@ using android::ver::VerWebcamHandle;
  * @param resourceBasePaths A vector of filesystem paths to search for
  * resources.
  * @param vulkanBasePath The base path for Vulkan drivers.
+ * @param tempDir Pre-resolved temporary directory for debug artifacts (may be
+ * empty when debug artifact saving is unused).
  * @return true if successful, false otherwise.
  */
 VER_EXPORT bool ver_initialize(const std::vector<std::filesystem::path>& resourceBasePaths,
-                               const std::filesystem::path& vulkanBasePath);
+                               const std::filesystem::path& vulkanBasePath,
+                               const std::filesystem::path& tempDir);
 
 /**
  * @brief Legacy overload retained for source compatibility; eglDispatch and
@@ -59,7 +62,8 @@ VER_EXPORT bool ver_initialize(const std::vector<std::filesystem::path>& resourc
  */
 VER_EXPORT bool ver_initialize(const std::vector<std::filesystem::path>& resourceBasePaths,
                                const void* eglDispatch, const void* gles2Dispatch,
-                               const std::filesystem::path& vulkanBasePath);
+                               const std::filesystem::path& vulkanBasePath,
+                               const std::filesystem::path& tempDir);
 
 /**
  * @brief Removes all virtual scenes and cleans up the renderer resources.

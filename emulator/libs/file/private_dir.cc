@@ -602,7 +602,7 @@ absl::Status EnsurePosixPrivateDir(const fs::path& clean) {
 class Win32PrivateDirSecurity {
   public:
     absl::Status Init() {
-        auto pacl = android::base::Win32Security::SetPrivateDacl(&sd_);
+        auto pacl = android::base::Win32Security::SetPrivateDirectoryDacl(&sd_);
         if (!pacl.ok()) {
             return pacl.status();
         }

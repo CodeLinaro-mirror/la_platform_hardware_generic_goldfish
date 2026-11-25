@@ -36,6 +36,7 @@
 #include "absl/time/simulated_clock.h"
 #include "absl/time/time.h"
 
+#include "android/base/testing/test_system.h"
 #include "android/emulation/control/allow_list.h"
 #include "android/emulation/control/jwt_signer.h"
 #include "android/emulation/control/jwt_token_auth.h"
@@ -228,7 +229,8 @@ TEST_F(EmulatorGrpcClientTest, Builder_ForDiscoveredEmulator_Succeeds) {
 
     auto checker = [](fs::path my_file, fs::path discovery_file) { return true; };
 
-    goldfish::discovery::EmulatorAdvertisement ad(tmpDir.path(), checker);
+    auto ad = goldfish::discovery::EmulatorAdvertisement::Create(tmpDir.path(), checker);
+    ASSERT_THAT(ad, IsOk());
 
     // Write fake advertisement manually with random PID to avoid self-filtering
     fs::path fake_ad_file = tmpDir.path() / absl::StrFormat("pid_%d.ini", std::rand());
@@ -237,7 +239,7 @@ TEST_F(EmulatorGrpcClientTest, Builder_ForDiscoveredEmulator_Succeeds) {
                 IsOk());
 
     auto clientOrStatus = EmulatorGrpcClientBuilder()
-                                  .ForDiscoveredEmulator({{"name", "test-emu"}}, ad)
+                                  .ForDiscoveredEmulator({{"name", "test-emu"}}, *ad)
                                   .BuildBlocking();
     ASSERT_THAT(clientOrStatus, IsOk());
     auto client = std::move(*clientOrStatus);
@@ -250,7 +252,8 @@ TEST_F(EmulatorGrpcClientTest, Builder_ForDiscoveredEmulator_NoMatch_Fails) {
 
     auto checker = [](fs::path my_file, fs::path discovery_file) { return true; };
 
-    goldfish::discovery::EmulatorAdvertisement ad(tmpDir.path(), checker);
+    auto ad = goldfish::discovery::EmulatorAdvertisement::Create(tmpDir.path(), checker);
+    ASSERT_THAT(ad, IsOk());
 
     // Write fake advertisement manually with random PID to avoid self-filtering
     fs::path fake_ad_file = tmpDir.path() / absl::StrFormat("pid_%d.ini", std::rand());
@@ -259,10 +262,25 @@ TEST_F(EmulatorGrpcClientTest, Builder_ForDiscoveredEmulator_NoMatch_Fails) {
                 IsOk());
 
     auto clientOrStatus = EmulatorGrpcClientBuilder()
-                                  .ForDiscoveredEmulator({{"name", "other-emu"}}, ad)
+                                  .ForDiscoveredEmulator({{"name", "other-emu"}}, *ad)
                                   .BuildBlocking();
 
     EXPECT_FALSE(clientOrStatus.ok());
+}
+
+TEST_F(EmulatorGrpcClientTest, Builder_WithTargetOrDiscovery_MissingDiscoveryDirReturnsNotFound) {
+    TmpDiscoveryFile tmp;
+    const fs::path missing_root = tmp.path() / "never_created";
+
+    android::base::TestSystem sys("bin", "");
+    sys.EnvSet("XDG_RUNTIME_DIR", missing_root.string());
+    sys.EnvSet("HOME", missing_root.string());
+    sys.EnvSet("LOCALAPPDATA", missing_root.string());
+
+    auto client =
+            EmulatorGrpcClientBuilder().WithTargetOrDiscovery("", "", {}).BuildBlocking();
+    EXPECT_THAT(client, StatusIs(absl::StatusCode::kNotFound, HasSubstr(missing_root.string())));
+    EXPECT_FALSE(android::base::file::exists(missing_root));
 }
 
 // --- Blocking Client Tests ---
@@ -329,8 +347,8 @@ TEST_F(BlockingClientTest, Rpc_WithJwtSignerAndJwtProtectedServer_Succeeds) {
     auto signer = JwtSigner::Create();
     ASSERT_THAT(signer, IsOk());
 
-    ASSERT_THAT(android::base::file::CreatePrivateFileExclusive(
-                        jwk_dir.path() / "custom_key_0.jwk", (*signer)->PublicJwkSet()),
+    ASSERT_THAT(android::base::file::CreatePrivateFileExclusive(jwk_dir.path() / "custom_key_0.jwk",
+                                                                (*signer)->PublicJwkSet()),
                 IsOk());
 
     auto allow_list = AllowList::FromJson(R"#({

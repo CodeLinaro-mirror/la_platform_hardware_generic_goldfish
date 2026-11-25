@@ -56,6 +56,12 @@ class Win32Security {
      * @return A ScopedLocalMem containing the PACL which must outlive the usage of pSd.
      */
     static absl::StatusOr<ScopedLocalMem> SetPrivateDacl(PSECURITY_DESCRIPTOR pSd);
+
+    // Configures a Security Descriptor with a protected private DACL for a
+    // directory, granting GENERIC_ALL to the current user and Local System
+    // with SUB_CONTAINERS_AND_OBJECTS_INHERIT so existing and future child
+    // files and subdirectories inherit the same owner-only permissions.
+    static absl::StatusOr<ScopedLocalMem> SetPrivateDirectoryDacl(PSECURITY_DESCRIPTOR pSd);
 };
 
 }  // namespace android::base

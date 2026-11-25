@@ -48,6 +48,7 @@ TEST(EnvPassthroughDeviceTest, PassesThroughAllowedVarsAndIgnoresDisallowedVars)
     sys.EnvSet("TMPDIR", "/host/tmpdir");
     sys.EnvSet("TEMP", "/host/temp");
     sys.EnvSet("TMP", "/host/tmp");
+    sys.EnvSet("USER", "should_not_be_passed");
     sys.EnvSet("UNALLOWED_SECRET_VAR", "should_not_be_passed");
 
     FakeEmulator emu;

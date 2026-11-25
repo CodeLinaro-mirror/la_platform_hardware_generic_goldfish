@@ -224,7 +224,7 @@ PlugPtr CreateCameraDevicePlug(SocketPtr socket, const std::string_view params,
 void RegisterDevice(const sensors::PhysicalModel* physicalModel, IConnectorRegistry* registry,
                     std::string* emulatedCameraProp, const android::goldfish::HardwareConfig& hw,
                     const std::filesystem::path& avdContentPath, const int avdApi,
-                    GrallocProvider grallocProvider) {
+                    GrallocProvider grallocProvider, const std::filesystem::path& avdTmpDir) {
     if (const std::string launcherDir =
                 android::base::System::Get()->EnvGet("ANDROID_EMULATOR_LAUNCHER_DIR");
         !launcherDir.empty()) {
@@ -239,7 +239,7 @@ void RegisterDevice(const sensors::PhysicalModel* physicalModel, IConnectorRegis
             baseDir,
         };
 
-        ver_initialize(resourceBasePaths, baseDir / "lib64" / "vulkan");
+        ver_initialize(resourceBasePaths, baseDir / "lib64" / "vulkan", avdTmpDir);
     }
 
     const auto [frontCameraId, frontCameraParams] = Split2(hw.hw_camera_front, ':');

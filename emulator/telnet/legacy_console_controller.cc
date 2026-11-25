@@ -28,8 +28,12 @@ namespace goldfish::telnet {
 
 LegacyConsoleController::LegacyConsoleController(
         goldfish::async::AsyncSocketFactory& factory, goldfish::async::EventLoop* main_loop,
-        goldfish::metrics::MetricsReporter& metrics_reporter)
-        : factory_(factory), main_loop_(main_loop), metrics_reporter_(metrics_reporter) {}
+        goldfish::metrics::MetricsReporter& metrics_reporter,
+        std::filesystem::path discovery_directory)
+        : factory_(factory)
+        , main_loop_(main_loop)
+        , metrics_reporter_(metrics_reporter)
+        , discovery_directory_(std::move(discovery_directory)) {}
 
 absl::Status LegacyConsoleController::Start(int port, LoopbackRequirement requirement) {
     using ::goldfish::network::Endpoint;
@@ -47,8 +51,9 @@ absl::Status LegacyConsoleController::Start(int port, LoopbackRequirement requir
 
     servers_.clear();
     bool any_success = false;
-    auto handler = std::make_shared<LegacyConsoleBridge>(port, TelnetAuth::GetTokenPath(),
-                                                         metrics_reporter_);
+    auto handler = std::make_shared<LegacyConsoleBridge>(
+            port, TelnetAuth::GetTokenPath(), metrics_reporter_,
+            /*client_provider=*/ConsoleContext::ClientProvider{}, discovery_directory_);
 
     for (const auto& config : configs) {
         ServerInstance inst;

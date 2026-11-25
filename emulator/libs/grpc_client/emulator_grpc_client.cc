@@ -28,6 +28,7 @@
 #include "android/emulation/control/basic_token_auth.h"
 #include "android/emulation/control/grpc_channel_factory.h"
 #include "android/emulation/control/jwt_signer.h"
+#include "android/goldfish/config_dirs.h"
 #include "android/goldfish/ini_file.h"
 #include "android/status/status_macros.h"
 #include "goldfish/eventing/event_sources.h"
@@ -270,6 +271,7 @@ EmulatorGrpcClientBuilder& EmulatorGrpcClientBuilder::WithDiscoveryFile(
 
 EmulatorGrpcClientBuilder& EmulatorGrpcClientBuilder::ForDiscoveredEmulator(
         EmulatorProperties properties, const EmulatorAdvertisement& advertisement) {
+    if (!status_.ok()) return *this;
     auto path = advertisement.DiscoverEmulatorWithProperties(properties);
     if (!path.ok()) {
         status_ = path.status();
@@ -300,7 +302,13 @@ EmulatorGrpcClientBuilder& EmulatorGrpcClientBuilder::WithTargetOrDiscovery(
     if (!discovery_file.empty()) {
         return WithDiscoveryFile(discovery_file);
     }
-    return ForDiscoveredEmulator({});
+    auto advertisement = EmulatorAdvertisement::Create(
+            android::goldfish::ConfigDirs::GetDiscoveryDirectory());
+    if (!advertisement.ok()) {
+        status_ = advertisement.status();
+        return *this;
+    }
+    return ForDiscoveredEmulator({}, *advertisement);
 }
 
 EmulatorGrpcClientBuilder& EmulatorGrpcClientBuilder::WithInterceptor(

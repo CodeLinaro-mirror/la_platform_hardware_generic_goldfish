@@ -33,6 +33,7 @@
 #include "android/emulation/control/emulator_grpc_client.h"
 #include "android/status/status_macros.h"
 #include "emulator_controller.grpc.pb.h"
+#include "goldfish/discovery/emulator_advertisement.h"
 #include "hypervisor_service.grpc.pb.h"
 #include "line_command_handler.h"
 #include "screen_recording_service.grpc.pb.h"
@@ -52,11 +53,14 @@ struct ConsoleContext : public LineCommandHandler::Context {
     using ClientProvider = std::function<absl::StatusOr<
             std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient>>()>;
 
-    explicit ConsoleContext(int port, ClientProvider client_provider)
-            : port_(port), client_provider_(std::move(client_provider)) {}
+    explicit ConsoleContext(int port, ClientProvider client_provider,
+                            std::filesystem::path discovery_directory)
+            : port_(port)
+            , client_provider_(std::move(client_provider))
+            , discovery_directory_(std::move(discovery_directory)) {}
 
     static absl::StatusOr<std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient>>
-    CreateClient(int port);
+    CreateClient(int port, const discovery::EmulatorAdvertisement& advertisement);
 
     absl::StatusOr<std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient>>
     Client();
@@ -173,6 +177,7 @@ struct ConsoleContext : public LineCommandHandler::Context {
   private:
     int port_;
     ClientProvider client_provider_;
+    std::filesystem::path discovery_directory_;
     std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient> client_
             ABSL_GUARDED_BY(mutex_);
     absl::Mutex mutex_;

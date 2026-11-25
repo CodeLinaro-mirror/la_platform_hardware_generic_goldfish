@@ -3106,10 +3106,10 @@ TEST_F(LauncherTest, ShutdownFallsBackToKillWhenDiscoveryDirectoryIsNotADirector
     ExpectEmulatorLaunch(emulator_launched, emulator_exit_cb, &mock_emulator_ptr);
 
     absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
-    EXPECT_CALL(log,
-                Log(absl::LogSeverity::kWarning, _,
-                    testing::HasSubstr("Emulator discovery directory does not exist or is not a "
-                                       "directory")))
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                         testing::AllOf(
+                                 testing::HasSubstr("Emulator discovery directory"),
+                                 testing::HasSubstr("does not exist or is not a directory"))))
             .Times(1);
     log.StartCapturingLogs();
 

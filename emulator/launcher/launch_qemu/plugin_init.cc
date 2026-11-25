@@ -35,7 +35,6 @@ constexpr std::string_view kPassthroughLoggingAndCrashVars[] = {
     android::crashreport::kEnableCrashReportingEnvVar,
     android::crashreport::kUploadConsentEnvVar,
     "ANDROID_EMU_PERFETTO_TRACE",
-    "ANDROID_TMP",
 };
 
 }  // namespace

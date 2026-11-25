@@ -272,11 +272,13 @@ absl::StatusOr<EnumType> ParseBatteryEnum(const BatteryEnumMapping<EnumType> (&t
 
 LegacyConsoleBridge::LegacyConsoleBridge(int port, std::filesystem::path token_path,
                                          goldfish::metrics::MetricsReporter& metrics_reporter,
-                                         ConsoleContext::ClientProvider client_provider)
+                                         ConsoleContext::ClientProvider client_provider,
+                                         std::filesystem::path discovery_directory)
         : port_(port)
         , token_path_(std::move(token_path))
         , metrics_reporter_(metrics_reporter)
-        , client_provider_(std::move(client_provider)) {
+        , client_provider_(std::move(client_provider))
+        , discovery_directory_(std::move(discovery_directory)) {
     if (auto status = TelnetAuth::LoadOrCreateToken(16, token_path_); !status.ok()) {
         LOG(WARNING) << "Failed to load or create telnet auth token at " << token_path_ << ": "
                      << status.status();
@@ -1285,7 +1287,8 @@ std::string LegacyConsoleBridge::WelcomeMessage(const Context& ctx) const {
 }
 
 std::unique_ptr<LineCommandHandler::Context> LegacyConsoleBridge::CreateContext() const {
-    auto ctx = std::make_unique<ConsoleContext>(port_, [this]() { return SharedClient(); });
+    auto ctx = std::make_unique<ConsoleContext>(
+            port_, [this]() { return SharedClient(); }, discovery_directory_);
     if (TelnetAuth::GetStatus(token_path_) == AuthStatus::kDisabled) {
         ctx->authenticated = true;
     }
@@ -1299,8 +1302,13 @@ LegacyConsoleBridge::SharedClient() const {
         return client_;
     }
 
-    ASSIGN_OR_RETURN(client_,
-                     client_provider_ ? client_provider_() : ConsoleContext::CreateClient(port_));
+    if (client_provider_) {
+        ASSIGN_OR_RETURN(client_, client_provider_());
+        return client_;
+    }
+    ASSIGN_OR_RETURN(const auto advertisement,
+                     discovery::EmulatorAdvertisement::Create(discovery_directory_));
+    ASSIGN_OR_RETURN(client_, ConsoleContext::CreateClient(port_, advertisement));
     return client_;
 }
 

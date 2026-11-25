@@ -119,6 +119,20 @@ struct ConfigDirs {
     static fs::path GetTempDirectory();
 
     /**
+     * @brief Returns the path to the Android Studio emulator discovery directory
+     *        (`<root>/avd/running`) without touching the filesystem. Callers
+     *        that create or advertise into this directory (such as
+     *        `ResolveUserPaths()`) are responsible for preparing it with
+     *        `EnsurePrivateDir()`.
+     *
+     * @details Preference order for `<root>`:
+     *   - **Linux:** `$XDG_RUNTIME_DIR` -> `/run/user/$UID` -> `GetUserDirectory()`
+     *   - **macOS:** `$HOME/Library/Caches/TemporaryItems` -> `GetUserDirectory()`
+     *   - **Windows:** `%LOCALAPPDATA%/Temp` -> `GetUserDirectory()`
+     */
+    static fs::path GetDiscoveryDirectory();
+
+    /**
      * @brief Returns the discovery directory where `netsimd` writes `netsim.ini`
      *        (matching `netsimd`'s `src/common/src/util/os_utils.rs`).
      */

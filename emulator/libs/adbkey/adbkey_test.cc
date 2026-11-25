@@ -94,7 +94,9 @@ TEST_F(AdbKeyTest, EmptyUserDirReturnsEmpty) {
 
 TEST_F(AdbKeyTest, EmptyHomeDirDoesNotFallbackToTempDir) {
     test_system_.SetHomeDirectory("");
-    const fs::path temp_android = test_system_.GetTempDir() / ".android";
+    const fs::path temp_dir = test_dir_->Path() / "tmp";
+    test_system_.EnvSet("ANDROID_TMP", temp_dir.string());
+    const fs::path temp_android = temp_dir / ".android";
     ASSERT_OK(android::base::file::mkdir_recursive(temp_android, 0750));
     ASSERT_TRUE(GenerateTestAdbPrivateKey(temp_android / "adbkey"));
 

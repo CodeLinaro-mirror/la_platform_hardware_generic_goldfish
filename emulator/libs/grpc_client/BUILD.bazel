@@ -15,6 +15,9 @@ cc_library(
         "include/android/emulation/control/emulator_grpc_client.h",
         "include/android/emulation/control/grpc_channel_factory.h",
     ],
+    implementation_deps = [
+        "//emulator/libs/config_dirs",
+    ],
     includes = ["include"],
     deps = [
         "//emulator/libs/discovery:emulator_advertisement",
@@ -43,6 +46,7 @@ cc_test(
         "//emulator/libs/file",
         "//emulator/libs/grpc_security",
         "//emulator/libs/sockets",
+        "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/random",

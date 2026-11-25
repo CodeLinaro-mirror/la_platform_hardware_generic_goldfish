@@ -23,11 +23,13 @@
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "aemu/base/files/ScopedStdioFile.h"
 #include "android/base/bazel_info.h"
 #include "android/base/system.h"
+#include "android/base/testing/test_temp_dir.h"
 #include "ver/virtual_environment_renderer.h"
 
 namespace android {
@@ -307,10 +309,29 @@ inline void verifyOrCompareWithGolden(const uint8_t* fbData, int width, int heig
             (std::filesystem::path(getTestProgramDirectory()) / "testdata" / goldenFilename)
                     .string();
 
+    // Prefer Bazel's undeclared test outputs directory so golden failure PNGs
+    // are archived in test.outputs/outputs.zip; otherwise use ANDROID_TMP,
+    // TEST_TMPDIR, or the current working directory so failure artifacts remain
+    // inspectable after process exit without static non-trivial destructors.
+    const auto verTempRoot = []() -> std::filesystem::path {
+        if (std::string dir = System::GetEnvironmentVariable("TEST_UNDECLARED_OUTPUTS_DIR");
+            !dir.empty()) {
+            return std::filesystem::path(std::move(dir));
+        }
+        if (std::string dir = System::Get()->EnvGet("ANDROID_TMP"); !dir.empty()) {
+            return std::filesystem::path(std::move(dir));
+        }
+        if (std::string dir = System::Get()->EnvGet("TEST_TMPDIR"); !dir.empty()) {
+            return std::filesystem::path(std::move(dir));
+        }
+        std::error_code ec;
+        std::filesystem::path cwd = std::filesystem::current_path(ec);
+        return ec ? std::filesystem::path(".") : cwd;
+    };
+
     if (!std::filesystem::exists(goldenPath)) {
         std::string outputPath =
-                (System::Get()->GetTempDir() / "ver_test_outputs" / (testLabel + "_output.png"))
-                        .string();
+                (verTempRoot() / "ver_test_outputs" / (testLabel + "_output.png")).string();
         std::filesystem::create_directories(std::filesystem::path(outputPath).parent_path());
         saveRgbaPng(outputPath.c_str(), width, height, fbData);
         FAIL() << "Golden image not found at: " << goldenPath
@@ -322,8 +343,7 @@ inline void verifyOrCompareWithGolden(const uint8_t* fbData, int width, int heig
 
     if (!match) {
         std::string outputPath =
-                (System::Get()->GetTempDir() / "ver_test_outputs" / (testLabel + "_failed.png"))
-                        .string();
+                (verTempRoot() / "ver_test_outputs" / (testLabel + "_failed.png")).string();
         std::filesystem::create_directories(std::filesystem::path(outputPath).parent_path());
         saveRgbaPng(outputPath.c_str(), width, height, fbData);
         FAIL() << "Golden image comparison failed for: " << testLabel

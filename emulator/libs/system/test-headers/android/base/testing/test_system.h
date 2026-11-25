@@ -180,9 +180,6 @@ class TestSystem : public System {
 
     void SetCpuTime(const CpuTime& cpu_time) { cpu_time_ = cpu_time; }
 
-    // TODO remove.
-    fs::path GetTempDir() const override { return "/tmp"; }
-
     bool GetEnableCrashReporting() const override { return true; }
 
     time_t GetUnixTime() const override { return GetUnixTimeUs() / 1000000; }

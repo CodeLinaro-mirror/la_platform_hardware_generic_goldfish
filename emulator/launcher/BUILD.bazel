@@ -136,7 +136,6 @@ cc_library(
         "//emulator/launcher/cmdline",
         "//emulator/libs/async:uv_to_absl",
         "//emulator/libs/config_dirs",
-        "//emulator/libs/discovery:emulator_advertisement",
         "//emulator/libs/file",
         "//emulator/libs/file:private_dir",
         "//emulator/libs/system",

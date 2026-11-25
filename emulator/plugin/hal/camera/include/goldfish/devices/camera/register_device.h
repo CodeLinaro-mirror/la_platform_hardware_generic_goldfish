@@ -34,6 +34,6 @@ using GrallocProvider = std::function<GrallocDetailsPtr()>;
 void RegisterDevice(const sensors::PhysicalModel* physicalModel, IConnectorRegistry* registry,
                     std::string* emulatedCameraProp, const android::goldfish::HardwareConfig& hw,
                     const std::filesystem::path& avdContentPath, int avdApi,
-                    GrallocProvider grallocProvider);
+                    GrallocProvider grallocProvider, const std::filesystem::path& avdTmpDir);
 
 }  // namespace goldfish::devices::camera

@@ -498,7 +498,14 @@ void grpc_realize(DeviceState* dev, Error** errp) {
         config->allow_list = loadAllowlist(config->allow_list_path);
     }
 
-    config->advertiser = std::make_unique<EmulatorAdvertisement>(config->discovery_path);
+    auto advertiser = EmulatorAdvertisement::Create(config->discovery_path);
+    if (!advertiser.ok()) {
+        LOG(ERROR) << "Failed to initialize emulator advertiser: " << advertiser.status();
+        error_setg(errp, "failed to initialize emulator advertiser: %s",
+                   std::string(advertiser.status().message()).c_str());
+        return;
+    }
+    config->advertiser = std::make_unique<EmulatorAdvertisement>(*std::move(advertiser));
     auto cred_conf = GetCredConf(*config);
     if (!cred_conf.ok()) {
         LOG(ERROR) << "failed to load grpc credentials config: " << cred_conf.status();

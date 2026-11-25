@@ -121,10 +121,10 @@ TEST(PluginInitTest, PassthroughVarsAndIgnoresExistingAemuLoggingEnv) {
                          Pair("AEMU_UPLOAD_CONSENT", "never"),
                          Pair("ANDROID_EMU_PERFETTO_TRACE", "1"),
                          Pair("AEMU_CRASHPAD_HANDLER", "/path/to/crashpad_handler"),
-                         Pair("ANDROID_TMP", "/tmp/android-custom"),
                          Pair("ANDROID_EMULATOR_LIBRARY_DIR", "/path/to/lib/qemu"),
                      }));
     EXPECT_THAT(env, Not(Contains(Key("AEMU_VMODULE"))));
+    EXPECT_THAT(env, Not(Contains(Key("ANDROID_TMP"))));
 }
 
 TEST(PluginInitTest, EmitsMetricsSessionAndSessionCrashAnnotationVarsToQemu) {

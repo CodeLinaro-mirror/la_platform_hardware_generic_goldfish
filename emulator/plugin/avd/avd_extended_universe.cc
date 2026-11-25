@@ -306,7 +306,7 @@ absl::Status AvdExtendedUniverse::Initialize() {
     DEVS::camera::RegisterDevice(&avd_universe.GetSensorsPhysicalModel(), registry,
                                  &emulatedCameraProp, avd_props.hw_config,
                                  avd_props.avd_content_path, avd_props.avd_api,
-                                 []() { return GetGrallocImpl(); });
+                                 []() { return GetGrallocImpl(); }, avd_props.tmp_dir);
 
     auto props = devices::boot::IBootPropertiesDevice::MakeProperties(
             BuildBootPropertiesMap(avd_props, emulatedCameraProp));

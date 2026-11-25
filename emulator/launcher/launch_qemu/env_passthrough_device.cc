@@ -32,10 +32,6 @@ constexpr std::string_view kAllowedEnvVars[] = {
     "HOMEDRIVE",
     "HOMEPATH",
 
-    // Used by System::GetTempDir() in the plugin (/tmp/android-$USER for
-    // CrashSystem and StreetViewUtils).
-    "USER",
-
     // Used by System::AddLibrarySearchDir() (e.g., RendererVulkan) and the OS
     // dynamic linker when loading shared libraries and Vulkan ICDs.
     "PATH",

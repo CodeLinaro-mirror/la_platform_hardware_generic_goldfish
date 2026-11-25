@@ -121,6 +121,49 @@ TEST(PrivateDirTest, EnsurePrivateDirCreatesNestedDirectoryWithPrivatePermission
     ExpectPrivateDirectoryPermissions(nested);
 }
 
+TEST(PrivateDirTest, EnsurePrivateDirPreservesAccessToExistingChildren) {
+    TestTempDir temp_dir("ensure_private_dir_children");
+
+    const std::filesystem::path parent = temp_dir.Path() / "existing_parent";
+    const std::filesystem::path child_dir = parent / "existing_child";
+    const std::filesystem::path readonly_child = parent / "readonly_child";
+    ASSERT_OK(mkdir_recursive(child_dir, 0755));
+    ASSERT_OK(mkdir_recursive(readonly_child, 0755));
+
+    const std::filesystem::path child_file = child_dir / "existing.txt";
+    {
+        std::ofstream out(child_file);
+        ASSERT_TRUE(out.is_open());
+        out << "keep";
+    }
+    ASSERT_OK(chmod(readonly_child, 0055));
+
+    // Hardening an existing parent must preserve owner access on existing
+    // children (on Windows, SetSecurityInfo propagates inheritable ACEs to
+    // unprotected children; non-inheritable ACEs would leave them with an
+    // empty DACL and break subsequent access).
+    ASSERT_OK(EnsurePrivateDir(parent));
+    ExpectPrivateDirectoryPermissions(parent);
+
+    EXPECT_THAT(read_whole_file(child_file, /*binary=*/false), IsOkAndHolds("keep"));
+    const std::filesystem::path new_child_file = child_dir / "after.txt";
+    {
+        std::ofstream out(new_child_file);
+        ASSERT_TRUE(out.is_open());
+        out << "updated";
+    }
+    EXPECT_THAT(read_whole_file(new_child_file, /*binary=*/false), IsOkAndHolds("updated"));
+
+    ASSERT_OK(EnsurePrivateDir(readonly_child));
+    ExpectPrivateDirectoryPermissions(readonly_child);
+    EXPECT_THAT(mode(readonly_child),
+                IsOkAndHolds(::testing::Truly([](unsigned m) { return (m & 0700U) == 0700U; })));
+
+    ASSERT_OK(EnsurePrivateDir(child_dir));
+    ExpectPrivateDirectoryPermissions(child_dir);
+    EXPECT_THAT(read_whole_file(child_file, /*binary=*/false), IsOkAndHolds("keep"));
+}
+
 #ifndef _WIN32
 TEST(PrivateDirTest, EnsurePrivateDirRejectsSymlinkAndTightensPermissiveOwnedDirOnPosix) {
     TestTempDir temp_dir("ensure_private_dir_posix");

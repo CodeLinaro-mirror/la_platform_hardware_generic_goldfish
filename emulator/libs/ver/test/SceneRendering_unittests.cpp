@@ -34,6 +34,7 @@
 #include "Renderer.h"
 #include "TestUtils.h"
 #include "android/base/system.h"
+#include "android/base/testing/test_temp_dir.h"
 
 using namespace android::base;
 using namespace android::ver;
@@ -62,7 +63,7 @@ class SceneRenderingTest : public ::testing::TestWithParam<std::tuple<std::strin
         // internet connection
         System::Get()->EnvSet("ANDROID_EMU_STREETVIEW_IMAGE_PATH", "testdata/streetview.jpg");
 
-        bool success = ver_initialize(resourcePaths, vulkanDir);
+        bool success = ver_initialize(resourcePaths, vulkanDir, mTempDir.Path());
         ASSERT_TRUE(success) << "Failed to initialize VER with backend: " << backend;
     }
 
@@ -70,6 +71,8 @@ class SceneRenderingTest : public ::testing::TestWithParam<std::tuple<std::strin
         ver_cleanup();
         System::Get()->EnvSet("VER_RENDERER_BACKEND", "");
     }
+
+    TestTempDir mTempDir{"ver_scene"};
 };
 
 TEST_P(SceneRenderingTest, RenderSceneMode) {
@@ -186,12 +189,12 @@ TEST(SceneRenderingTestSimple, BackendSelectionEnvVar) {
 
     // Test Vulkan forcing
     android::base::System::Get()->EnvSet("VER_RENDERER_BACKEND", "vulkan");
-    EXPECT_TRUE(ver_initialize(resourcePaths, vulkanDir));
+    EXPECT_TRUE(ver_initialize(resourcePaths, vulkanDir, {}));
     ver_cleanup();
 
     // Test Auto mode
     android::base::System::Get()->EnvSet("VER_RENDERER_BACKEND", "auto");
-    EXPECT_TRUE(ver_initialize(resourcePaths, vulkanDir));
+    EXPECT_TRUE(ver_initialize(resourcePaths, vulkanDir, {}));
     ver_cleanup();
 
     android::base::System::Get()->EnvSet("VER_RENDERER_BACKEND", "");
@@ -223,7 +226,7 @@ TEST_P(PosterSideBySideTest, PosterSideBySide) {
 
     std::filesystem::path vulkanDir = testProgDir / "lib64" / "vulkan";
 
-    bool success = ver_initialize(resourcePaths, vulkanDir);
+    bool success = ver_initialize(resourcePaths, vulkanDir, {});
     ASSERT_TRUE(success) << "Failed to initialize VER with backend: " << backend;
     VerSceneConfig config(VerSceneConfig::Mode::Mesh3D, "poster_test.obj");
     VerSceneHandle scene = ver_create_scene(config);
@@ -394,15 +397,9 @@ class PosterUpdateTest : public ::testing::Test {
 
         const std::filesystem::path testProgDir(getTestProgramDirectory());
         const std::filesystem::path testdataDir = testProgDir / "testdata";
+        mTempDir = mScopedTempDir.Path();
         ASSERT_TRUE(ver_initialize({testProgDir / "resources", testdataDir},
-                                   testProgDir / "lib64" / "vulkan"));
-
-        mTempDir = System::Get()->GetTempDir() /
-                   (std::string("ver_poster_update_") +
-                    ::testing::UnitTest::GetInstance()->current_test_info()->name());
-        std::error_code ec;
-        std::filesystem::create_directories(mTempDir, ec);
-        ASSERT_FALSE(ec) << ec.message();
+                                   testProgDir / "lib64" / "vulkan", mTempDir));
 
         mScene = ver_create_scene(VerSceneConfig(VerSceneConfig::Mode::Mesh3D, "poster_test.obj"));
         ASSERT_NE(mScene, (VerSceneHandle)VER_INVALID_HANDLE);
@@ -442,9 +439,6 @@ class PosterUpdateTest : public ::testing::Test {
         }
         ver_cleanup();
         System::Get()->EnvSet("VER_RENDERER_BACKEND", "");
-
-        std::error_code ec;
-        std::filesystem::remove_all(mTempDir, ec);
     }
 
     // Updates and renders the scene without advancing the scene time, until
@@ -476,6 +470,7 @@ class PosterUpdateTest : public ::testing::Test {
         return findColorRegion(fbData, kWidth, kHeight, color);
     }
 
+    TestTempDir mScopedTempDir{"ver_poster_update"};
     std::filesystem::path mTempDir;
     VerSceneHandle mScene = VER_INVALID_HANDLE;
     VerRenderViewHandle mView = VER_INVALID_HANDLE;
