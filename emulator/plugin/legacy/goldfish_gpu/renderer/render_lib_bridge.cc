@@ -33,7 +33,9 @@ namespace {
 
 std::atomic<HostCallbacks*> g_target{nullptr};
 
-HostCallbacks* Target() { return g_target.load(std::memory_order_acquire); }
+HostCallbacks* Target() {
+    return g_target.load(std::memory_order_acquire);
+}
 
 bool TryMapUserMemory(uint64_t gpa, void* hva, uint64_t size) {
     HostCallbacks* target = Target();
@@ -60,13 +62,31 @@ void* DmaGetHostAddr(uint64_t gpa) {
     return target != nullptr ? target->ResolveDmaHostAddr(gpa) : nullptr;
 }
 
+uint64_t AddressSpaceGetPhysAddrStart() {
+    HostCallbacks* target = Target();
+    return target != nullptr ? target->GetAddressSpacePhysAddrStart() : 0ULL;
+}
+
+void AddressSpaceRegisterDeallocationCallback(
+        void* context, uint64_t gpa, address_space_device_deallocation_callback_t callback) {
+    if (HostCallbacks* target = Target()) {
+        target->RegisterDeallocationCallback(context, gpa, callback);
+    }
+}
+
+void AddressSpaceRunDeallocationCallbacks(uint64_t gpa) {
+    if (HostCallbacks* target = Target()) {
+        target->RunDeallocationCallbacks(gpa);
+    }
+}
+
 const AddressSpaceHwFuncs kHwFuncs = {
     .allocSharedHostRegion = [](uint64_t, uint64_t*) { return -1; },
     .freeSharedHostRegion = [](uint64_t) { return 0; },
     .allocSharedHostRegionLocked = [](uint64_t, uint64_t*) { return -1; },
     .freeSharedHostRegionLocked = [](uint64_t) { return 0; },
-    .getPhysAddrStart = []() -> uint64_t { return 0; },
-    .getPhysAddrStartLocked = []() -> uint64_t { return 0; },
+    .getPhysAddrStart = &AddressSpaceGetPhysAddrStart,
+    .getPhysAddrStartLocked = &AddressSpaceGetPhysAddrStart,
     .getGuestPageSize = []() -> uint32_t { return 4096; },
     .allocSharedHostRegionFixedLocked = [](uint64_t, uint64_t) { return -1; },
 };
@@ -89,9 +109,8 @@ address_space_device_control_ops MakeAddressSpaceOps() {
     ops.hostmem_register = [](const struct MemEntry*) -> uint64_t { return 0; };
     ops.hostmem_unregister = [](uint64_t) {};
     ops.ping_at_hva = [](uint32_t, void*) {};
-    ops.register_deallocation_callback = [](void*, uint64_t,
-                                            address_space_device_deallocation_callback_t) {};
-    ops.run_deallocation_callbacks = [](uint64_t) {};
+    ops.register_deallocation_callback = &AddressSpaceRegisterDeallocationCallback;
+    ops.run_deallocation_callbacks = &AddressSpaceRunDeallocationCallbacks;
     ops.control_get_hw_funcs = []() -> const AddressSpaceHwFuncs* { return &kHwFuncs; };
     ops.create_instance = [](const struct AddressSpaceCreateInfo&) {};
     return ops;
@@ -414,7 +433,9 @@ void RenderLibBridge::Install(HostCallbacks* target) {
     g_target.store(target, std::memory_order_release);
 }
 
-HostCallbacks* RenderLibBridge::Current() { return Target(); }
+HostCallbacks* RenderLibBridge::Current() {
+    return Target();
+}
 
 gfxstream_dma_ops RenderLibBridge::DmaOps() {
     return gfxstream_dma_ops{
@@ -496,7 +517,9 @@ uint64_t RenderLibBridge::SyncCreateTimeline() {
     return target != nullptr ? target->CreateSyncTimeline() : 0;
 }
 
-int RenderLibBridge::SyncCreateFence(uint64_t /*timeline*/, uint32_t /*pt*/) { return 0; }
+int RenderLibBridge::SyncCreateFence(uint64_t /*timeline*/, uint32_t /*pt*/) {
+    return 0;
+}
 
 void RenderLibBridge::SyncTimelineInc(uint64_t timeline, uint32_t count) {
     if (HostCallbacks* target = Target()) {

@@ -48,6 +48,7 @@
 #include "goldfish/legacy/common/fake_guest_memory.h"
 #include "goldfish/legacy/common/fake_qemu_file.h"
 #include "goldfish/legacy/goldfish_gpu/fake_goldfish_gpu.h"
+#include "goldfish/legacy/goldfish_gpu/transport/deallocation_callback_table.h"
 #include "goldfish/media/GoldfishMediaDefs.h"
 #include "goldfish/media/media_codec_core.h"
 #include "goldfish/media/media_test_helpers.h"
@@ -120,6 +121,12 @@ class TestGoldfishGpu : public FakeGoldfishGpu {
 
     void CloseAsg(const AsgBlob& /*blob*/) override { destroy_asg_calls++; }
 
+    void RunDeallocationCallbacksInRange(uint64_t gpa, uint64_t size) override {
+        dealloc_callbacks.RunInRange(gpa, size);
+    }
+
+    void DrainDeallocationCallbacks() override { dealloc_callbacks.Drain(); }
+
     // The GPU's own VMState sections drive its snapshot; the device must never call these.
     absl::Status Quiesce(std::string_view /*snapshot_name*/) override {
         gpu_snapshot_calls++;
@@ -165,6 +172,7 @@ class TestGoldfishGpu : public FakeGoldfishGpu {
     ResolveDmaHostAddrCallback resolve_dma_cb;
     IsBar1MappingValidCallback is_bar1_valid_cb;
     WriteBar1MappingCallback write_bar1_cb;
+    DeallocationCallbackTable dealloc_callbacks;
     absl::Mutex gpu_mu;
     bool lock_gpu_on_upload = false;
     std::function<void()> on_before_yuv_upload;
@@ -1374,11 +1382,11 @@ TEST(GoldfishAddressSpaceTest, LoadStateRejectsHostBlocksThatAreNotHostRegions) 
     ParsedSnapshot bad_asg = snap;
     bad_asg.handles[0].asg_bar_offset = 0ULL;
     archive::DequeArchive ar = bad_asg.ToArchive();
-    EXPECT_THAT(target->dev->LoadState(ar),
-                StatusIs(absl::StatusCode::kDataLoss,
-                         HasSubstr("asg bar_offset 0 size " +
-                                   std::to_string(kAsgTotalAllocationSize) +
-                                   " is not a host region")));
+    EXPECT_THAT(
+            target->dev->LoadState(ar),
+            StatusIs(absl::StatusCode::kDataLoss,
+                     HasSubstr("asg bar_offset 0 size " + std::to_string(kAsgTotalAllocationSize) +
+                               " is not a host region")));
     // Rejected before the GPU was asked for a blob, and the device is back in reset state.
     EXPECT_EQ(target->gpu.destroy_asg_calls, 0);
     EXPECT_TRUE(target->bar1_state->mappings.empty());
@@ -3056,6 +3064,217 @@ TEST(GoldfishAddressSpaceTest,
     dev.Write(kAsRegPing, handle);
     EXPECT_EQ(mem_ptr->Get<AddressSpacePing>(kPingGpa).metadata, 0ULL);
     EXPECT_TRUE(bar1_state->mappings.contains(block_offset + 32768ULL));
+}
+
+TEST(GoldfishAddressSpaceTest,
+     DeallocateBlockRunsCallbacksBeforeBar1SweepAllowingImmediateGpaReuse) {
+    auto mem = std::make_unique<FakeGuestMemory>(0x10000);
+    auto bar1_state = std::make_shared<FakeBar1State>();
+    auto bar1 = std::make_unique<FakeBar1Mapper>(bar1_state);
+    TestGoldfishGpu gpu;
+
+    GoldfishAddressSpaceDevice dev(std::move(mem), std::move(bar1), [](bool /*high*/) {}, gpu);
+
+    dev.Write(kAsRegBlockSizeLow, 0x4000);
+    dev.Write(kAsRegBlockSizeHigh, 0);
+    dev.Write(kAsRegCommand, kAsCmdAllocateBlock);
+    ASSERT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+    const uint64_t offset1 = (static_cast<uint64_t>(dev.Read(kAsRegBlockOffsetHigh)) << 32) |
+                             dev.Read(kAsRegBlockOffsetLow);
+    const uint64_t gpa1 = bar1_state->guest_phys_base + offset1;
+
+    alignas(4096) uint8_t host_buf1[16384]{};
+    alignas(4096) uint8_t host_buf2[16384]{};
+    ASSERT_TRUE(gpu.map_user_memory_cb(gpa1, host_buf1, sizeof(host_buf1)));
+
+    // Simulate VkDecoderGlobalState's DirectMapState: callback must run on
+    // kAsCmdDeallocateBlock BEFORE UnmapUserMappingsInRange erases the BAR 1
+    // mapping, so unmap_user_memory_cb succeeds cleanly and retires the GPA for
+    // immediate reuse before late vkFreeMemory runs.
+    struct DirectMapSim {
+        TestGoldfishGpu* gpu;
+        uint64_t size;
+        std::atomic<bool> retired{false};
+        bool unmap_succeeded = false;
+        int callback_runs = 0;
+    } sim{&gpu, sizeof(host_buf1)};
+
+    gpu.dealloc_callbacks.Register(&sim, gpa1, [](void* raw, uint64_t gpa) {
+        auto* s = static_cast<DirectMapSim*>(raw);
+        ++s->callback_runs;
+        s->unmap_succeeded = s->gpu->unmap_user_memory_cb(gpa, s->size);
+        s->retired.store(true, std::memory_order_release);
+    });
+
+    bar1_state->RunUnderBql([&]() {
+        dev.Write(kAsRegBlockOffsetLow, static_cast<uint32_t>(offset1));
+        dev.Write(kAsRegBlockOffsetHigh, static_cast<uint32_t>(offset1 >> 32));
+        dev.Write(kAsRegCommand, kAsCmdDeallocateBlock);
+        ASSERT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+    });
+
+    EXPECT_EQ(sim.callback_runs, 1);
+    EXPECT_TRUE(sim.unmap_succeeded);
+    EXPECT_TRUE(sim.retired.load(std::memory_order_acquire));
+    EXPECT_EQ(gpu.resolve_dma_cb(gpa1), nullptr);
+
+    // First-fit Bar1Allocator immediately re-issues offset1; because the first
+    // mapping's callback already retired, mapping host_buf2 at the reused GPA
+    // succeeds cleanly.
+    dev.Write(kAsRegBlockSizeLow, 0x4000);
+    dev.Write(kAsRegBlockSizeHigh, 0);
+    dev.Write(kAsRegCommand, kAsCmdAllocateBlock);
+    ASSERT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+    const uint64_t offset2 = (static_cast<uint64_t>(dev.Read(kAsRegBlockOffsetHigh)) << 32) |
+                             dev.Read(kAsRegBlockOffsetLow);
+    EXPECT_EQ(offset2, offset1);
+    const uint64_t gpa2 = bar1_state->guest_phys_base + offset2;
+    ASSERT_TRUE(gpu.map_user_memory_cb(gpa2, host_buf2, sizeof(host_buf2)));
+    EXPECT_EQ(gpu.resolve_dma_cb(gpa2), host_buf2);
+
+    // Late vkFreeMemory on the first allocation calls Run(gpa1) which is now a
+    // one-shot no-op and does NOT disturb host_buf2's BAR 1 mapping!
+    gpu.dealloc_callbacks.Run(gpa1);
+    EXPECT_EQ(sim.callback_runs, 1);
+    EXPECT_EQ(gpu.resolve_dma_cb(gpa2), host_buf2);
+}
+
+TEST(GoldfishAddressSpaceTest, ResetAndDestructorDrainDeallocationCallbacksWhileUnmapIsActive) {
+    auto bar1_state = std::make_shared<FakeBar1State>();
+    TestGoldfishGpu gpu;
+    alignas(4096) uint8_t host_buf[16384]{};
+
+    struct DrainRecord {
+        TestGoldfishGpu* gpu;
+        uint64_t size;
+        int runs = 0;
+        int clean_unmaps = 0;
+    } rec{&gpu, sizeof(host_buf)};
+
+    {
+        auto mem = std::make_unique<FakeGuestMemory>(0x10000);
+        auto bar1 = std::make_unique<FakeBar1Mapper>(bar1_state);
+        GoldfishAddressSpaceDevice dev(std::move(mem), std::move(bar1), [](bool /*high*/) {}, gpu);
+
+        // 1. Reset() drains pending callbacks while unmap_user_memory_cb is active.
+        dev.Write(kAsRegBlockSizeLow, 0x4000);
+        dev.Write(kAsRegBlockSizeHigh, 0);
+        dev.Write(kAsRegCommand, kAsCmdAllocateBlock);
+        const uint64_t gpa_reset = bar1_state->guest_phys_base;
+        ASSERT_TRUE(gpu.map_user_memory_cb(gpa_reset, host_buf, sizeof(host_buf)));
+        auto* ctx1 = new DrainRecord*(&rec);
+        gpu.dealloc_callbacks.Register(ctx1, gpa_reset, [](void* raw, uint64_t gpa) {
+            std::unique_ptr<DrainRecord*> owned(static_cast<DrainRecord**>(raw));
+            DrainRecord* r = *owned;
+            ++r->runs;
+            if (r->gpu->unmap_user_memory_cb(gpa, r->size)) {
+                ++r->clean_unmaps;
+            }
+        });
+
+        bar1_state->RunUnderBql([&]() { dev.Reset(); });
+        EXPECT_EQ(rec.runs, 1);
+        EXPECT_EQ(rec.clean_unmaps, 1);
+        EXPECT_EQ(gpu.dealloc_callbacks.PendingGpaCount(), 0U);
+
+        // 2. ~GoldfishAddressSpaceDevice() drains pending callbacks BEFORE
+        // disconnecting user_memory_link_ / unmap_user_memory_cb.
+        dev.Write(kAsRegBlockSizeLow, 0x4000);
+        dev.Write(kAsRegBlockSizeHigh, 0);
+        dev.Write(kAsRegCommand, kAsCmdAllocateBlock);
+        const uint64_t gpa_dtor = bar1_state->guest_phys_base;
+        ASSERT_TRUE(gpu.map_user_memory_cb(gpa_dtor, host_buf, sizeof(host_buf)));
+        auto* ctx2 = new DrainRecord*(&rec);
+        gpu.dealloc_callbacks.Register(ctx2, gpa_dtor, [](void* raw, uint64_t gpa) {
+            std::unique_ptr<DrainRecord*> owned(static_cast<DrainRecord**>(raw));
+            DrainRecord* r = *owned;
+            ++r->runs;
+            if (r->gpu->unmap_user_memory_cb(gpa, r->size)) {
+                ++r->clean_unmaps;
+            }
+        });
+    }
+
+    EXPECT_EQ(rec.runs, 2);
+    EXPECT_EQ(rec.clean_unmaps, 2);
+    EXPECT_EQ(gpu.dealloc_callbacks.PendingGpaCount(), 0U);
+}
+
+TEST(GoldfishAddressSpaceTest, ConcurrentDeallocateBlockAndRenderThreadFreeNeverDeadlock) {
+    auto mem = std::make_unique<FakeGuestMemory>(0x10000);
+    auto bar1_state = std::make_shared<FakeBar1State>();
+    auto bar1 = std::make_unique<FakeBar1Mapper>(bar1_state);
+    TestGoldfishGpu gpu;
+    GoldfishAddressSpaceDevice dev(std::move(mem), std::move(bar1), [](bool /*high*/) {}, gpu);
+
+    alignas(4096) uint8_t host_buf[4096]{};
+    constexpr int kIterations = 200;
+    std::atomic<int> callbacks_executed{0};
+
+    struct SharedSlot {
+        TestGoldfishGpu* gpu;
+        std::atomic<int>* counter;
+        std::atomic<uint8_t> unmap_state{0};  // 0 = mapped, 1 = unmapped
+    };
+
+    for (int iter = 0; iter < kIterations; ++iter) {
+        uint64_t offset = 0;
+        uint64_t gpa = 0;
+        auto slot = std::make_shared<SharedSlot>();
+        slot->gpu = &gpu;
+        slot->counter = &callbacks_executed;
+
+        bar1_state->RunUnderBql([&]() {
+            dev.Write(kAsRegBlockSizeLow, sizeof(host_buf));
+            dev.Write(kAsRegBlockSizeHigh, 0);
+            dev.Write(kAsRegCommand, kAsCmdAllocateBlock);
+            ASSERT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+            offset = (static_cast<uint64_t>(dev.Read(kAsRegBlockOffsetHigh)) << 32) |
+                     dev.Read(kAsRegBlockOffsetLow);
+            gpa = bar1_state->guest_phys_base + offset;
+        });
+
+        ASSERT_TRUE(gpu.map_user_memory_cb(gpa, host_buf, sizeof(host_buf)));
+        auto* cb_ctx = new std::shared_ptr<SharedSlot>(slot);
+        gpu.dealloc_callbacks.Register(cb_ctx, gpa, [](void* raw, uint64_t cb_gpa) {
+            std::unique_ptr<std::shared_ptr<SharedSlot>> ptr(
+                    static_cast<std::shared_ptr<SharedSlot>*>(raw));
+            SharedSlot& s = **ptr;
+            uint8_t expected = 0;
+            if (s.unmap_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+                (void)s.gpu->unmap_user_memory_cb(cb_gpa, 4096);
+            }
+            s.counter->fetch_add(1, std::memory_order_relaxed);
+        });
+
+        std::atomic<bool> start{false};
+        std::thread render_free([&]() {
+            while (!start.load(std::memory_order_acquire)) {
+            }
+            gpu.dealloc_callbacks.Run(gpa);
+            uint8_t expected = 0;
+            if (slot->unmap_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+                (void)gpu.unmap_user_memory_cb(gpa, sizeof(host_buf));
+            }
+        });
+        std::thread vcpu_dealloc([&]() {
+            while (!start.load(std::memory_order_acquire)) {
+            }
+            bar1_state->RunUnderBql([&]() {
+                dev.Write(kAsRegBlockOffsetLow, static_cast<uint32_t>(offset));
+                dev.Write(kAsRegBlockOffsetHigh, static_cast<uint32_t>(offset >> 32));
+                dev.Write(kAsRegCommand, kAsCmdDeallocateBlock);
+                EXPECT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+            });
+        });
+
+        start.store(true, std::memory_order_release);
+        render_free.join();
+        vcpu_dealloc.join();
+    }
+
+    EXPECT_EQ(callbacks_executed.load(std::memory_order_relaxed), kIterations);
+    EXPECT_EQ(gpu.dealloc_callbacks.PendingGpaCount(), 0U);
 }
 
 }  // namespace

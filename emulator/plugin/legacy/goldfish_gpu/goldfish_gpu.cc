@@ -28,6 +28,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -61,6 +62,7 @@
 #include "goldfish/legacy/goldfish_gpu/snapshot/snapshot_phase_tracker.h"
 #include "goldfish/legacy/goldfish_gpu/snapshot/snapshot_streams.h"
 #include "goldfish/legacy/goldfish_gpu/transport/asg_blob_table.h"
+#include "goldfish/legacy/goldfish_gpu/transport/deallocation_callback_table.h"
 #include "goldfish/legacy/goldfish_gpu/transport/opengles_pipe_table.h"
 #include "goldfish/legacy/goldfish_gpu/verify/goldfish_gpu_verifier.h"
 #include "render-utils/RenderLib.h"
@@ -460,6 +462,7 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
             // longer block on them; finish them before the renderer goes away.
             FlushProcessCleanupLoop();
         }
+        dealloc_callbacks_.Drain();
 
         {
             absl::MutexLock lock(&pipe_dma_mu_);
@@ -795,6 +798,7 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
 
         renderer->preLoad();
         FlushProcessCleanupLoop();
+        dealloc_callbacks_.Drain();
         if (absl::Status st = VerifyState(VerifyPhase::kPreLoad, snapshot_name); !st.ok()) {
             ResumeAfterSnapshot();
             return st;
@@ -1050,6 +1054,12 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
                     .IgnoreError();
         }
     }
+
+    void RunDeallocationCallbacksInRange(uint64_t gpa, uint64_t size) override {
+        dealloc_callbacks_.RunInRange(gpa, size);
+    }
+
+    void DrainDeallocationCallbacks() override { dealloc_callbacks_.Drain(); }
 
     void SetTimelineIncCallback(TimelineIncCallback callback) ABSL_LOCKS_EXCLUDED(mu_) override {
         absl::MutexLock lock(&mu_);
@@ -1543,6 +1553,24 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
         pipe_dma_regions_.erase(gpa);
     }
 
+    void RegisterDeallocationCallback(
+            void* context, uint64_t gpa,
+            address_space_device_deallocation_callback_t callback) override {
+        static_assert(std::is_same_v<DeallocationCallbackTable::Callback,
+                                     address_space_device_deallocation_callback_t>);
+        dealloc_callbacks_.Register(context, gpa, callback);
+    }
+
+    void RunDeallocationCallbacks(uint64_t gpa) override { dealloc_callbacks_.Run(gpa); }
+
+    uint64_t GetAddressSpacePhysAddrStart() const override {
+        // Constant non-zero sentinel (matching QEMU PCI_BAR_UNMAPPED, ~0ULL):
+        // VkDecoderGlobalState checks != 0 to select callback-coordinated
+        // direct-map cleanup; the live BAR 1 base comes from
+        // GoldfishAddressSpaceDevice::EffectivePhysStart().
+        return std::numeric_limits<uint64_t>::max();
+    }
+
     // Verifies state invariants across the component tables and the snapshot
     // artifacts (mirroring virtio_gpu_gfxstream_verify); see goldfish_gpu_verifier.h.
     absl::Status VerifyState(VerifyPhase phase, std::string_view snapshot_name = "")
@@ -1719,6 +1747,7 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
 
     // Components with their own locks (see the file comment).
     AsgBlobTable asgs_;
+    DeallocationCallbackTable dealloc_callbacks_;
     OpenglesPipeTable pipes_;
     PostedFrameCache frame_cache_;
     PostedFrameCache secondary_frame_cache_;

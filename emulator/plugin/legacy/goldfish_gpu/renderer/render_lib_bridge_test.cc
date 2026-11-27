@@ -27,8 +27,8 @@
 namespace goldfish::legacy {
 namespace {
 
-using ::goldfish::legacy::testing::MockRenderLib;
 using ::goldfish::legacy::testing::MockRenderer;
+using ::goldfish::legacy::testing::MockRenderLib;
 
 class FakeHost final : public HostCallbacks {
   public:
@@ -42,6 +42,13 @@ class FakeHost final : public HostCallbacks {
     }
     void* ResolveDmaHostAddr(uint64_t gpa) override { return reinterpret_cast<void*>(gpa + 1); }
     void UnlockDmaHostAddr(uint64_t gpa) override { unlocked_gpa = gpa; }
+    void RegisterDeallocationCallback(
+            void* context, uint64_t gpa,
+            address_space_device_deallocation_callback_t callback) override {
+        registered_deallocs.push_back({context, gpa, callback});
+    }
+    void RunDeallocationCallbacks(uint64_t gpa) override { ran_dealloc_gpas.push_back(gpa); }
+    uint64_t GetAddressSpacePhysAddrStart() const override { return phys_addr_start; }
     uint64_t CreateSyncTimeline() override { return ++timelines; }
     void SyncTimelineInc(uint64_t timeline, uint32_t count) override {
         last_inc_timeline = timeline;
@@ -55,8 +62,16 @@ class FakeHost final : public HostCallbacks {
         void* hva;
         uint64_t size;
     };
+    struct DeallocReg {
+        void* context;
+        uint64_t gpa;
+        address_space_device_deallocation_callback_t callback;
+    };
     std::vector<Call> maps;
     std::vector<Call> unmaps;
+    std::vector<DeallocReg> registered_deallocs;
+    std::vector<uint64_t> ran_dealloc_gpas;
+    uint64_t phys_addr_start = 0xFFFFFFFFFFFFFFFFULL;
     bool map_result = true;
     uint64_t timelines = 0;
     uint64_t unlocked_gpa = 0;
@@ -76,8 +91,13 @@ class RenderLibBridgeTest : public ::testing::Test {
 TEST_F(RenderLibBridgeTest, WithoutTargetEverythingFailsSafely) {
     RenderLibBridge::Install(nullptr);
     EXPECT_EQ(RenderLibBridge::Current(), nullptr);
-    EXPECT_EQ(RenderLibBridge::AddressSpaceOps()->add_memory_mapping(0x1000, &hva_, 4096), 0);
-    EXPECT_EQ(RenderLibBridge::AddressSpaceOps()->remove_memory_mapping(0x1000, &hva_, 4096), 0);
+    auto* ops = RenderLibBridge::AddressSpaceOps();
+    EXPECT_EQ(ops->add_memory_mapping(0x1000, &hva_, 4096), 0);
+    EXPECT_EQ(ops->remove_memory_mapping(0x1000, &hva_, 4096), 0);
+    ops->register_deallocation_callback(&hva_, 0x1000, [](void*, uint64_t) {});
+    ops->run_deallocation_callbacks(0x1000);
+    EXPECT_EQ(ops->control_get_hw_funcs()->getPhysAddrStart(), 0U);
+    EXPECT_EQ(ops->control_get_hw_funcs()->getPhysAddrStartLocked(), 0U);
     EXPECT_EQ(RenderLibBridge::DmaOps().get_host_addr(0x1000), nullptr);
     EXPECT_EQ(RenderLibBridge::VmOps().lookup_user_memory(0x1000), nullptr);
     RenderLibBridge::VmOps().map_user_memory(0x1000, &hva_, 4096);  // must not crash
@@ -116,6 +136,19 @@ TEST_F(RenderLibBridgeTest, MemoryOpsForwardAndReportFailure) {
     EXPECT_EQ(ops->get_host_ptr(0x20), reinterpret_cast<void*>(0x21));
     EXPECT_EQ(vm.lookup_user_memory(0x30), reinterpret_cast<void*>(0x31));
     EXPECT_EQ(ops->control_get_hw_funcs()->getGuestPageSize(), 4096U);
+    host_.phys_addr_start = 0x80000000ULL;
+    EXPECT_EQ(ops->control_get_hw_funcs()->getPhysAddrStart(), 0x80000000ULL);
+    EXPECT_EQ(ops->control_get_hw_funcs()->getPhysAddrStartLocked(), 0x80000000ULL);
+
+    address_space_device_deallocation_callback_t cb = [](void*, uint64_t) {};
+    ops->register_deallocation_callback(&hva_, 0x4000, cb);
+    ops->run_deallocation_callbacks(0x4000);
+    ASSERT_EQ(host_.registered_deallocs.size(), 1U);
+    EXPECT_EQ(host_.registered_deallocs[0].context, &hva_);
+    EXPECT_EQ(host_.registered_deallocs[0].gpa, 0x4000U);
+    EXPECT_EQ(host_.registered_deallocs[0].callback, cb);
+    ASSERT_EQ(host_.ran_dealloc_gpas.size(), 1U);
+    EXPECT_EQ(host_.ran_dealloc_gpas[0], 0x4000U);
 }
 
 TEST_F(RenderLibBridgeTest, ConfigureInstallsEverythingOnTheRenderLib) {

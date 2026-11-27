@@ -179,6 +179,13 @@ class IGoldfishGpu {
     virtual absl::Status PingAsg(const AsgBlob& blob) = 0;
     // Never blocks (runs with the BQL held from an RCU-deferred teardown).
     virtual void CloseAsg(const AsgBlob& blob) = 0;
+    /// Pops and runs all gfxstream GPA deallocation callbacks registered in
+    /// `[gpa, gpa + size)` after dropping the callback-table lock. Safe to call
+    /// with the QEMU BQL held during `kAsCmdDeallocateBlock`.
+    virtual void RunDeallocationCallbacksInRange(uint64_t gpa, uint64_t size) = 0;
+    /// Pops and runs every remaining gfxstream GPA deallocation callback after
+    /// dropping the callback-table lock (device reset, snapshot load, teardown).
+    virtual void DrainDeallocationCallbacks() = 0;
 
     // Goldfish Sync operations.
     virtual void SetTimelineIncCallback(TimelineIncCallback callback) = 0;
@@ -213,8 +220,7 @@ class IGoldfishGpu {
     // forwarded immediately while running, and re-applied after a snapshot load.
     virtual void SetDisplayConfigs(int config_id, int w, int h, int dpi_x, int dpi_y) = 0;
     virtual void SetDisplayActiveConfig(int config_id) = 0;
-    virtual bool GetDisplayConfig(int config_id, int* w, int* h, int* dpi_x,
-                                  int* dpi_y) const = 0;
+    virtual bool GetDisplayConfig(int config_id, int* w, int* h, int* dpi_x, int* dpi_y) const = 0;
     // -1 until SetDisplayActiveConfig() was called.
     virtual int GetDisplayActiveConfig() const = 0;
     // Host video decoding (goldfish_address_space kMedia subdevice): uploads an
