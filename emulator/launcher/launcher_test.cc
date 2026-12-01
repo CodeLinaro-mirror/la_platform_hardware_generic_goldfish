@@ -145,19 +145,6 @@ class MockMetricsWriter : public ::goldfish::metrics::MetricsWriter {
     std::atomic<bool>* destroyed_flag_;
 };
 
-class MockCrashSystem : public android::crashreport::CrashSystem {
-  public:
-    MOCK_METHOD(bool, Active, (), (const, override));
-    MOCK_METHOD(absl::Status, Initialize, (const Config& config), (override));
-    MOCK_METHOD((absl::flat_hash_map<std::string, android::crashreport::CrashReportInfo>),
-                GetReportsBySession, (), (override));
-    MOCK_METHOD(void, SetUploadConsent, (android::crashreport::Consent consent), (override));
-    MOCK_METHOD(void, UploadEntries,
-                (android::crashreport::Consent consent,
-                 const absl::flat_hash_set<std::string>& retain_session_ids),
-                (override));
-};
-
 class LauncherTest : public testing::Test {
   protected:
     void SetUp() override {
@@ -252,7 +239,7 @@ class LauncherTest : public testing::Test {
     absl::StatusOr<int> RunLauncherStatus(
             std::unique_ptr<MockAvd> avd,
             std::unique_ptr<::goldfish::metrics::MetricsReporter> reporter = nullptr,
-            android::crashreport::CrashSystem* crash_system = nullptr,
+            LauncherConfig::GetCrashReportsFn get_crash_reports = nullptr,
             std::optional<AvdSessionLock> avd_session_lock = std::nullopt) {
         if (!reporter) {
             reporter = std::make_unique<::goldfish::metrics::MetricsReporter>();
@@ -265,12 +252,17 @@ class LauncherTest : public testing::Test {
             }
             avd_session_lock.emplace(*std::move(acquired));
         }
+        if (!get_crash_reports) {
+            get_crash_reports = []() {
+                return absl::flat_hash_map<std::string, android::crashreport::CrashReportInfo>{};
+            };
+        }
         return android::goldfish::RunLauncher({
             .event_loop = *event_loop,
             .process_launcher = std::move(owned_launcher),
             .signal_handlers = std::move(owned_signal_handlers),
             .metrics_reporter = std::move(reporter),
-            .crash_system = crash_system != nullptr ? crash_system : &default_crash_system,
+            .get_crash_reports = std::move(get_crash_reports),
             .socket_factory = std::move(owned_socket_factory),
             .user_paths = std::move(user_paths),
             .emulator_paths = std::move(emulator_paths),
@@ -288,10 +280,10 @@ class LauncherTest : public testing::Test {
 
     int RunLauncher(std::unique_ptr<MockAvd> avd,
                     std::unique_ptr<::goldfish::metrics::MetricsReporter> reporter = nullptr,
-                    android::crashreport::CrashSystem* crash_system = nullptr,
+                    LauncherConfig::GetCrashReportsFn get_crash_reports = nullptr,
                     std::optional<AvdSessionLock> avd_session_lock = std::nullopt) {
-        auto status = RunLauncherStatus(std::move(avd), std::move(reporter), crash_system,
-                                        std::move(avd_session_lock));
+        auto status = RunLauncherStatus(std::move(avd), std::move(reporter),
+                                        std::move(get_crash_reports), std::move(avd_session_lock));
         EXPECT_TRUE(status.ok()) << status.status();
         return status.value_or(1);
     }
@@ -504,7 +496,6 @@ class LauncherTest : public testing::Test {
     absl::Duration qemu_shutdown_timeout = absl::Seconds(60);
     absl::Duration device_hub_discovery_timeout = absl::Seconds(60);
     bool create_discovery_on_launch = true;
-    testing::NiceMock<MockCrashSystem> default_crash_system;
     std::unique_ptr<::goldfish::async::LibuvEventLoop> event_loop;
     std::unique_ptr<MockProcessLauncher> owned_launcher;
     MockProcessLauncher* mock_launcher;
@@ -2496,7 +2487,7 @@ TEST_F(LauncherTest, AcquiresShutdownSnapshotLockOnGracefulQuickbootShutdown) {
             },
             &callback_set);
 
-    EXPECT_EQ(RunLauncher(std::move(avd), /*reporter=*/nullptr, /*crash_system=*/nullptr,
+    EXPECT_EQ(RunLauncher(std::move(avd), /*reporter=*/nullptr, /*get_crash_reports=*/nullptr,
                           std::move(session_lock)),
               0);
     trigger.join();
@@ -2546,7 +2537,7 @@ TEST_F(LauncherTest, DoesNotAcquireShutdownSnapshotLockWhenNoSnapshotSaveSet) {
             },
             &callback_set);
 
-    EXPECT_EQ(RunLauncher(std::move(avd), /*reporter=*/nullptr, /*crash_system=*/nullptr,
+    EXPECT_EQ(RunLauncher(std::move(avd), /*reporter=*/nullptr, /*get_crash_reports=*/nullptr,
                           std::move(session_lock)),
               0);
     trigger.join();
@@ -3345,7 +3336,6 @@ TEST_P(LauncherExitClassificationTest, ClassifiesCrashVsNonCrashExitsCorrectly) 
             });
     reporter->SetWriter(std::move(mock_writer));
 
-    testing::NiceMock<MockCrashSystem> crash_system;
     absl::flat_hash_map<std::string, android::crashreport::CrashReportInfo> reports;
     if (tc.has_minidump) {
         reports.emplace(session_id, android::crashreport::CrashReportInfo{
@@ -3353,9 +3343,8 @@ TEST_P(LauncherExitClassificationTest, ClassifiesCrashVsNonCrashExitsCorrectly) 
                                         .process_type = tc.minidump_process_type,
                                     });
     }
-    ON_CALL(crash_system, GetReportsBySession()).WillByDefault(Return(reports));
 
-    RunLauncher(std::move(avd), std::move(reporter), &crash_system);
+    RunLauncher(std::move(avd), std::move(reporter), [reports]() { return reports; });
     trigger.join();
     EXPECT_EQ(final_crashes, tc.expected_crashes);
 }
@@ -3407,6 +3396,34 @@ INSTANTIATE_TEST_SUITE_P(
                     .expected_crashes = kMetricsCrashesNone,
                 }),
         [](const testing::TestParamInfo<ExitClassificationCase>& info) { return info.param.name; });
+
+TEST_F(LauncherTest, ReturnsInvalidArgumentWhenGetCrashReportsIsNull) {
+    auto avd = CreateMockAvd();
+    ASSERT_OK_AND_ASSIGN(AvdSessionLock avd_session_lock,
+                         AvdSessionLock::Acquire(avd->GetContentPath(), avd->Name(),
+                                                 {.read_only = opts.read_only != 0}));
+    const absl::StatusOr<int> status = android::goldfish::RunLauncher({
+        .event_loop = *event_loop,
+        .process_launcher = std::move(owned_launcher),
+        .signal_handlers = std::move(owned_signal_handlers),
+        .metrics_reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(),
+        .get_crash_reports = nullptr,
+        .socket_factory = std::move(owned_socket_factory),
+        .user_paths = std::move(user_paths),
+        .emulator_paths = std::move(emulator_paths),
+        .avd_session_lock = std::move(avd_session_lock),
+        .avd = std::move(avd),
+        .opts = std::move(opts),
+        .feature_flags = std::move(feature_flags),
+        .gpu_selection = std::move(gpu_selection),
+        .crash_annotations = std::move(crash_annotations),
+        .metrics_writer_config = metrics_writer_config,
+        .qemu_shutdown_timeout = qemu_shutdown_timeout,
+        .device_hub_discovery_timeout = device_hub_discovery_timeout,
+    });
+    EXPECT_THAT(status, absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                               testing::HasSubstr("get_crash_reports")));
+}
 
 }  // namespace
 }  // namespace android::goldfish

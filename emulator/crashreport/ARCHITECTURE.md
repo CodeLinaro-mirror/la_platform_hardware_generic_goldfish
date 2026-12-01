@@ -8,7 +8,7 @@
 ## Integration Guide
 | Class / Interface | Bazel Target | Header Path | Description |
 | :--- | :--- | :--- | :--- |
-| `CrashSystem` | `:crash_system` | `include/android/crashreport/crash_system.h` | Initializes out-of-process Crashpad reporting (`Initialize(const Config&)` / `Config::FromEnv`), inspects local reports (`GetReportsBySession`), and manages consent-gated report uploads (`UploadEntries`). |
+| `crash_system` | `:crash_system` | `include/android/crashreport/crash_system.h` | Single-action Crashpad handler startup (`StartCrashHandler` / `StartCrashHandlerFromEnv`), read-only local report inspection (`GetCrashReportsBySession`), and consent-gated report uploads/pruning (`UploadCrashReports`). |
 | `CrashReporter` | `:crash_reporter` | `include/android/crashreport/crash_reporter.h` | Singleton for adding or updating annotations (`SetAnnotation`, `AddMessage`) or triggering a crash (`Die`). |
 | `BreadcrumbTracker` | `:breadcrumb` | `include/android/crashreport/breadcrumb.h` | Tracker for leaving "breadcrumbs" in circular buffers within crash reports. |
 | `HangDetector` | `:hang_detector` | `include/android/crashreport/hang_detector.h` | Service to monitor event loops for hangs. |
@@ -26,7 +26,7 @@
 * **Internal:** `//emulator/libs/async` (For loop monitoring), `//emulator/libs/system`.
 
 ## Threading Model
-* **CrashSystem:** Initialization happens on the main thread. Uploads are spawned in detached threads.
+* **crash_system:** Handler startup happens on the main thread. Uploads are spawned in detached threads.
 * **HangDetector:** Runs a dedicated worker thread that periodically polls watched loopers and evaluates predicates.
 * **CrashReporter:** Annotations are thread-safe (guarded by Crashpad's internal mechanics).
 

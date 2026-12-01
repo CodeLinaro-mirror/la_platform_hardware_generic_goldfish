@@ -46,8 +46,8 @@ ABSL_FLAG(std::string, dll, "", "Path to the DLL to load.");         // Default:
 ABSL_FLAG(bool, nocrash, false, "Disable crash handling.");          // Default: false
 ABSL_FLAG(int, delay_ms, 0, "Delay in milliseconds.");               // Default: 0
 ABSL_FLAG(std::string, process_type, "", "Crashpad process_type.");  // Default: empty string
-ABSL_FLAG(std::string, session_id, "", "Explicit CrashSystem::Config::session_id.");
-ABSL_FLAG(std::string, upload_consent, "", "Explicit CrashSystem::Config::upload_consent.");
+ABSL_FLAG(std::string, session_id, "", "Explicit CrashHandlerConfig::session_id.");
+ABSL_FLAG(std::string, upload_consent, "", "Explicit crash report upload consent.");
 ABSL_FLAG(bool, attach_test_annotations, false,
           "Attach and replace test annotations before crashing.");
 ABSL_FLAG(std::string, plant_log_pii, "",
@@ -105,7 +105,7 @@ int main(int argc, char** argv) {
         parsed_process_type = android::crashreport::ProcessType::kQemu;
     }
 
-    auto config = android::crashreport::CrashSystem::Config::FromEnv(parsed_process_type);
+    auto config = android::crashreport::CrashHandlerConfig::FromEnv(parsed_process_type);
     if (!config.ok()) {
         // Callers such as command_test invoke crash-me without crash reporting
         // env vars; CrashReporter::Get() remains safe without an active handler.
@@ -118,8 +118,7 @@ int main(int argc, char** argv) {
             !upload_consent.empty()) {
             config->upload_consent = android::crashreport::ParseConsent(upload_consent);
         }
-        if (auto status = android::crashreport::CrashSystem::Get().Initialize(*config);
-            !status.ok()) {
+        if (const auto status = android::crashreport::StartCrashHandler(*config); !status.ok()) {
             LOG(WARNING) << "Failed to initialize crash reporting: " << status.message();
         }
     }

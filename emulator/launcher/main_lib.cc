@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "absl/cleanup/cleanup.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/debugging/failure_signal_handler.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -475,13 +476,15 @@ MainResult RunMain(int argc, char** argv) {
     const auto crash_consent = metrics_writer_config.user_upload_consent
                                        ? android::crashreport::Consent::ALWAYS
                                        : android::crashreport::Consent::NEVER;
+    android::base::System::Get()->EnvSet(
+            std::string(android::crashreport::kUploadConsentEnvVar),
+            std::string(android::crashreport::ConsentToString(crash_consent)));
     const fs::path crash_db_dir =
-            android::crashreport::CrashSystem::ResolveDatabaseDirectory(user_paths->tmp_directory);
-    bool crash_db_ready = true;
+            android::crashreport::ResolveDatabaseDirectory(user_paths->tmp_directory);
+    bool crash_db_ready = false;
     if (android::base::System::Get()->GetEnableCrashReporting()) {
         if (const absl::Status dir_status = android::base::file::EnsurePrivateDir(crash_db_dir);
             !dir_status.ok()) {
-            crash_db_ready = false;
             android::base::System::Get()->EnvSet(
                     std::string(android::crashreport::kEnableCrashReportingEnvVar), "0");
             LOG(WARNING) << "Failed to prepare crash report database directory '"
@@ -489,21 +492,19 @@ MainResult RunMain(int argc, char** argv) {
                          << ". Disabling crash reporting; set "
                          << android::crashreport::kCrashDatabaseEnvVar
                          << " to a writable private directory.";
+        } else {
+            crash_db_ready = true;
+            if (const absl::Status status = android::crashreport::StartCrashHandler({
+                    .database_directory = crash_db_dir,
+                    .handler_path = emulator_paths->crashpad_handler_binary,
+                    .process_type = android::crashreport::ProcessType::kLauncher,
+                    .session_id = session_id.ToString(),
+                    .upload_consent = crash_consent,
+                });
+                !status.ok()) {
+                LOG(WARNING) << "Failed to initialize crashreporting: " << status.message();
+            }
         }
-    }
-    if (crash_db_ready) {
-        if (auto status = android::crashreport::CrashSystem::Get().Initialize({
-                .handler_path = emulator_paths->crashpad_handler_binary,
-                .database_directory = crash_db_dir,
-                .process_type = android::crashreport::ProcessType::kLauncher,
-                .session_id = session_id.ToString(),
-                .upload_consent = crash_consent,
-            });
-            !status.ok()) {
-            LOG(WARNING) << "Failed to initialize crashreporting: " << status.message();
-        }
-    } else {
-        android::crashreport::CrashSystem::Get().SetUploadConsent(crash_consent);
     }
 
     android::crashreport::SessionCrashAnnotations crash_annotations;
@@ -561,7 +562,13 @@ MainResult RunMain(int argc, char** argv) {
         });
     }
 
-    android::crashreport::CrashSystem::Get().UploadEntries(crash_consent, {});
+    if (crash_db_ready) {
+        if (const absl::Status status =
+                    android::crashreport::UploadCrashReports(crash_db_dir, crash_consent);
+            !status.ok()) {
+            LOG(WARNING) << "Failed to upload crash reports: " << status.message();
+        }
+    }
 
     // This is needed for gfxstream to be able to load GL libs.
     // TODO: consider moving this to gfxstream itself via the ANDROID_EMULATOR_LIBRARY_DIR env var.
@@ -736,9 +743,21 @@ MainResult RunMain(int argc, char** argv) {
         .process_launcher = std::make_unique<::goldfish::async::UvProcessLauncher>(*event_loop),
         .signal_handlers = std::make_unique<::goldfish::async::UvSignalHandlers>(*event_loop),
         .metrics_reporter = std::move(reporter),
-        .crash_system = android::base::System::Get()->GetEnableCrashReporting()
-                                ? &android::crashreport::CrashSystem::Get()
-                                : nullptr,
+        .get_crash_reports =
+                [crash_db_ready, crash_db_dir]() {
+                    if (!crash_db_ready) {
+                        return absl::flat_hash_map<std::string,
+                                                   android::crashreport::CrashReportInfo>{};
+                    }
+                    auto reports = android::crashreport::GetCrashReportsBySession(crash_db_dir);
+                    if (!reports.ok()) {
+                        LOG(WARNING) << "Failed to inspect crash reports: "
+                                     << reports.status().message();
+                        return absl::flat_hash_map<std::string,
+                                                   android::crashreport::CrashReportInfo>{};
+                    }
+                    return *std::move(reports);
+                },
         .socket_factory = std::make_unique<::goldfish::async::LibuvAsyncSocketFactory>(),
         .user_paths = *std::move(user_paths),
         .emulator_paths = *std::move(emulator_paths),

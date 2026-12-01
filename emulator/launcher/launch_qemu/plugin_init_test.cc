@@ -207,8 +207,7 @@ TEST(PluginInitTest, DerivesCrashDatabaseFromUserPathsTmpDirectoryUnlessOverridd
     EXPECT_OK(dev.initialize(emu.config()));
     const std::string expected_tmp = emu.user_paths().tmp_directory.string();
     const std::string expected_db =
-            crashreport::CrashSystem::ResolveDatabaseDirectory(emu.user_paths().tmp_directory)
-                    .string();
+            crashreport::ResolveDatabaseDirectory(emu.user_paths().tmp_directory).string();
     EXPECT_THAT(dev.getQemuEnv(emu.config()),
                 IsSupersetOf({
                     Pair("ANDROID_EMU_CRASH_REPORTING_DATABASE", expected_db),

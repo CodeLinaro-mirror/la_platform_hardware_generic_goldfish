@@ -645,10 +645,10 @@ class Launcher {
     }
 
     bool has_qemu_minidump() const {
-        if (!config_.metrics_reporter || config_.crash_system == nullptr) {
+        if (!config_.metrics_reporter) {
             return false;
         }
-        const auto reports = config_.crash_system->GetReportsBySession();
+        const auto reports = config_.get_crash_reports();
         const auto it = reports.find(config_.metrics_reporter->session_id());
         return it != reports.end() &&
                it->second.process_type != android::crashreport::ProcessType::kLauncher;
@@ -845,6 +845,9 @@ class Launcher {
 }  // namespace
 
 absl::StatusOr<int> RunLauncher(LauncherConfig config) {
+    if (!config.get_crash_reports) {
+        return absl::InvalidArgumentError("LauncherConfig::get_crash_reports must not be null.");
+    }
     auto& event_loop = config.event_loop;
 
     Launcher l(std::move(config));

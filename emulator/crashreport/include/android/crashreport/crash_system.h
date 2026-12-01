@@ -17,15 +17,22 @@
 #include <cstddef>
 #include <ctime>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+
+namespace crashpad {
+class CrashReportDatabase;
+class CrashpadClient;
+}  // namespace crashpad
 
 namespace android::crashreport {
 
@@ -46,8 +53,10 @@ enum class Consent {
     // Defer upload and retain unuploaded local reports until expiration (unused
     // by the launcher until undecided Studio metrics consent maps to ASK).
     ASK,
-    ALWAYS,  ///< Upload eligible local reports and remove uploaded entries.
-    NEVER    ///< Retain local reports for debugging without uploading (pruned on expiration).
+    // Upload eligible local reports and remove uploaded entries.
+    ALWAYS,
+    // Retain local reports for debugging without uploading (pruned on expiration).
+    NEVER,
 };
 
 std::string_view ConsentToString(Consent consent);
@@ -66,101 +75,129 @@ struct CrashReportInfo {
     std::filesystem::path minidump_path;
 };
 
-class CrashSystem {
-  public:
-    struct Config {
-        // Path to the `crashpad_handler` executable. Required when crash
-        // reporting is enabled.
-        std::filesystem::path handler_path;
-        // Local Crashpad database directory. Required when crash reporting is
-        // enabled; callers must create it beforehand (e.g. via
-        // `android::base::file::EnsurePrivateDir()`).
-        std::filesystem::path database_directory;
-        // Optional process role recorded as the `process_type` Crashpad
-        // annotation (`"launcher"` or `"qemu"`).
-        ProcessType process_type = ProcessType::kUnknown;
-        // Optional metrics session UUID recorded as the `session_id` Crashpad
-        // annotation.
-        std::string session_id;
-        // Optional upload consent recorded as the `upload_consent` Crashpad
-        // annotation (`"always"`, `"ask"`, or `"never"`).
-        std::optional<Consent> upload_consent;
+struct CrashHandlerConfig {
+    // Existing local Crashpad database directory. Empty when crash reporting is
+    // disabled and `ANDROID_EMU_CRASH_REPORTING_DATABASE` is unset.
+    std::filesystem::path database_directory;
+    // Path to the `crashpad_handler` executable. Required when crash reporting
+    // is enabled.
+    std::filesystem::path handler_path;
+    // Optional process role recorded as the `process_type` Crashpad annotation
+    // (`"launcher"` or `"qemu"`).
+    ProcessType process_type = ProcessType::kUnknown;
+    // Optional metrics session UUID recorded as the `session_id` Crashpad
+    // annotation.
+    std::string session_id;
+    // Upload consent recorded as both the process's `upload_consent` Crashpad
+    // annotation and `AEMU_UPLOAD_CONSENT` env var for child processes (clears
+    // any stale value when `std::nullopt`, failing closed so dumps are not
+    // uploaded).
+    std::optional<Consent> upload_consent;
 
-        // Builds a `Config` for child processes (such as QEMU or `:crash-me`)
-        // whose `handler_path`, `database_directory`, `session_id`, and
-        // `upload_consent` are passed via environment variables. Fails with
-        // `FailedPreconditionError` when crash reporting is enabled and
-        // `ANDROID_EMU_CRASH_REPORTING_DATABASE` is unset or empty.
-        static absl::StatusOr<Config> FromEnv(ProcessType process_type = ProcessType::kUnknown);
-    };
-
-    virtual ~CrashSystem() = default;
-
-    virtual bool Active() const = 0;
-
-    /**
-     * @brief Initializes out-of-process Crashpad crash reporting.
-     *
-     * Starts `config.handler_path`, validates that `config.database_directory`
-     * already exists as a directory via `CheckDatabaseDirectory()`, and
-     * attaches `process_type`, `session_id`, and `upload_consent` when present
-     * in `config`.
-     *
-     * Crash reporting is enabled by default unless
-     * `ANDROID_EMU_ENABLE_CRASH_REPORTING` is set to `"0"` or `"false"`.
-     *
-     * @return OK if crash reporting is active or intentionally disabled via
-     *     `ANDROID_EMU_ENABLE_CRASH_REPORTING`, otherwise an error describing
-     *     why initialization failed, for the caller to log (Crashpad's own
-     *     logging is not shown on Windows).
-     */
-    virtual absl::Status Initialize(const Config& config) = 0;
-
-    /**
-     * @brief Inspects pending and completed local minidump reports and returns
-     *     metadata keyed by their `session_id` annotation, or an empty map if
-     *     crash reporting is not `Active()`.
-     *
-     * Call this before `UploadEntries()`, which deletes already-uploaded
-     * reports and prunes expired local reports.
-     */
-    virtual absl::flat_hash_map<std::string, CrashReportInfo> GetReportsBySession() = 0;
-
-    /**
-     * @brief Records the current process's `upload_consent` Crashpad annotation
-     *     and sets `AEMU_UPLOAD_CONSENT` in the environment for child processes.
-     *
-     * Automatically invoked by `Initialize()` when `config.upload_consent` is
-     * populated; call explicitly before spawning child processes if consent is
-     * resolved or updated after `Initialize()`.
-     */
-    virtual void SetUploadConsent(Consent consent) = 0;
-
-    virtual void UploadEntries(Consent consent,
-                               const absl::flat_hash_set<std::string>& retain_session_ids) = 0;
-
-    // Resolves the local Crashpad database directory from
-    // `ANDROID_EMU_CRASH_REPORTING_DATABASE`, `<temp_directory>/emu-dev-crash-<ver>.db`
-    // when unset, or an empty path if both are empty.
-    static std::filesystem::path ResolveDatabaseDirectory(
-            const std::filesystem::path& temp_directory);
-
-    // Verifies that `database_path` is a non-empty, existing non-symlink
-    // directory without creating it, returning its absolute path.
-    static absl::StatusOr<std::filesystem::path> CheckDatabaseDirectory(
-            const std::filesystem::path& database_path);
-
-    /**
-     * @brief Reads key-value Crashpad annotations from a local minidump file.
-     */
-    static absl::StatusOr<absl::flat_hash_map<std::string, std::string>> ReadMinidumpAnnotations(
-            const std::filesystem::path& minidump_path);
-
-    // Creates an isolated `CrashSystem` instance (useful in unit tests).
-    static std::unique_ptr<CrashSystem> Create();
-
-    // Returns the process-wide `CrashSystem` singleton.
-    static CrashSystem& Get();
+    // Builds a `CrashHandlerConfig` for child processes (such as QEMU or
+    // `:crash-me`) whose `database_directory`, `handler_path`, `session_id`,
+    // and `upload_consent` are passed via environment variables. Fails with
+    // `FailedPreconditionError` when crash reporting is enabled and
+    // `ANDROID_EMU_CRASH_REPORTING_DATABASE` is unset or empty.
+    static absl::StatusOr<CrashHandlerConfig> FromEnv(
+            ProcessType process_type = ProcessType::kUnknown);
 };
+
+// Starts out-of-process Crashpad crash handling for the current process
+// (one-shot; retains `CrashpadClient` internally for the lifetime of the
+// process so the Windows heap-corruption VEH stays registered without LIFO
+// teardown).
+//
+// Returns OK as a no-op if crash reporting is disabled via
+// `ANDROID_EMU_ENABLE_CRASH_REPORTING`. Otherwise validates
+// `config.database_directory` without creating it, verifies
+// `config.handler_path` is an existing regular file, disables Crashpad's
+// built-in automatic uploads, records `config.upload_consent` (or clears stale
+// values when `std::nullopt`) as both the `upload_consent` annotation and
+// `AEMU_UPLOAD_CONSENT`, and launches `crashpad_handler`. Once Crashpad startup
+// is attempted, subsequent calls fail with `FailedPreconditionError` because
+// retrying mutates process-global Crashpad handlers unsafely on Windows.
+// Returns an error on failure for the caller to log (Crashpad's own logging is
+// not shown on Windows).
+absl::Status StartCrashHandler(const CrashHandlerConfig& config);
+
+// Resolves `CrashHandlerConfig::FromEnv(process_type)` and calls
+// `StartCrashHandler()`.
+absl::Status StartCrashHandlerFromEnv(ProcessType process_type);
+
+// Uploads eligible pending reports (when `upload_consent == Consent::ALWAYS`),
+// settles ineligible/unreadable pending reports, deletes already-uploaded
+// entries, and prunes expired reports while protecting `retain_session_ids`.
+// Returns OK as a no-op when crash reporting is disabled via
+// `ANDROID_EMU_ENABLE_CRASH_REPORTING`, and returns an error status if opening
+// the database or querying reports fails. Opens `database_directory` without
+// creating it and keeps Crashpad's built-in automatic uploads disabled.
+//
+// Under `Consent::ALWAYS`, pending report uploads run on detached background
+// threads that retain a shared handle to the database.
+absl::Status UploadCrashReports(const std::filesystem::path& database_directory,
+                                Consent upload_consent,
+                                const absl::flat_hash_set<std::string>& retain_session_ids = {});
+
+// Opens an existing local Crashpad database directory in read-only mode (never
+// creates the outermost directory or writes `settings.dat`) and returns local
+// pending and completed minidump metadata keyed by `session_id` (preferring
+// `kQemu` over `kLauncher`, breaking ties by newest `creation_time`).
+//
+// Call this before `UploadCrashReports()`, which deletes already-uploaded
+// reports and prunes expired local reports.
+//
+// Note: Crashpad's underlying `CrashReportDatabase` still requires write access
+// to the database directory for inner subdirectories, lock files, macOS xattr
+// initialization, and Windows metadata locking.
+absl::StatusOr<absl::flat_hash_map<std::string, CrashReportInfo>> GetCrashReportsBySession(
+        const std::filesystem::path& database_directory);
+
+// Resolves the local Crashpad database directory from
+// `ANDROID_EMU_CRASH_REPORTING_DATABASE`, `<temp_directory>/emu-dev-crash-<ver>.db`
+// when unset, or an empty path if both are empty.
+std::filesystem::path ResolveDatabaseDirectory(const std::filesystem::path& temp_directory);
+
+// Verifies that `database_path` is a non-empty, existing non-symlink directory
+// without creating it, returning its absolute path.
+absl::StatusOr<std::filesystem::path> CheckDatabaseDirectory(
+        const std::filesystem::path& database_path);
+
+// Reads key-value Crashpad annotations from a local minidump file.
+absl::StatusOr<absl::flat_hash_map<std::string, std::string>> ReadMinidumpAnnotations(
+        const std::filesystem::path& minidump_path);
+
+namespace internal {
+
+class CrashHandler {
+  public:
+    // Defined out-of-line so crashpad::CrashpadClient stays forward-declared.
+    CrashHandler();
+    virtual ~CrashHandler();
+
+    CrashHandler(const CrashHandler&) = delete;
+    CrashHandler& operator=(const CrashHandler&) = delete;
+
+    bool Active() const;
+    absl::Status Start(const CrashHandlerConfig& config);
+
+  protected:
+    virtual bool LaunchCrashpadHandler(crashpad::CrashpadClient& client,
+                                       const std::filesystem::path& handler_path,
+                                       const std::filesystem::path& database_path,
+                                       const std::map<std::string, std::string>& annotations,
+                                       std::vector<std::string> args);
+
+  private:
+    std::unique_ptr<crashpad::CrashpadClient> client_;
+    bool handler_start_attempted_ = false;
+};
+
+absl::Status UploadCrashReportsFromDatabase(
+        std::shared_ptr<crashpad::CrashReportDatabase> database,
+        const std::filesystem::path& database_path, Consent upload_consent,
+        const absl::flat_hash_set<std::string>& retain_session_ids = {});
+
+}  // namespace internal
 
 }  // namespace android::crashreport

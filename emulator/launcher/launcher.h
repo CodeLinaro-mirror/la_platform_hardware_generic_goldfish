@@ -14,8 +14,11 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
+#include <string>
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/statusor.h"
 #include "absl/time/time.h"
 
@@ -38,14 +41,17 @@
 namespace android::goldfish {
 
 struct LauncherConfig {
-    // Owns every member except event_loop and optional crash_system.
+    using GetCrashReportsFn = std::function<
+            absl::flat_hash_map<std::string, android::crashreport::CrashReportInfo>()>;
+
+    // Owns every member except event_loop.
     ::goldfish::async::LibuvEventLoop& event_loop;
 
     std::unique_ptr<::goldfish::async::ProcessLauncher> process_launcher;
     std::unique_ptr<::goldfish::async::SignalHandlers> signal_handlers;
     std::unique_ptr<::goldfish::metrics::MetricsReporter> metrics_reporter;
-    // Non-null when crash reporting is enabled; nullptr skips minidump checks.
-    android::crashreport::CrashSystem* crash_system = nullptr;
+    // Required callback returning local crash reports keyed by session ID.
+    GetCrashReportsFn get_crash_reports;
     std::unique_ptr<::goldfish::async::AsyncSocketFactory> socket_factory;
 
     UserPaths user_paths;

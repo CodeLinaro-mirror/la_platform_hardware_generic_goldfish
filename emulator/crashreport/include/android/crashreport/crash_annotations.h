@@ -26,7 +26,7 @@ namespace android::crashreport {
 
 // Shared Crashpad annotation key names attached by the Launcher and QEMU plugin
 // processes. (`kAnnotationProcessType` and `kAnnotationSessionId` are defined
-// in `crash_system.h` alongside `CrashSystem::Config`.)
+// in `crash_system.h` alongside `CrashHandlerConfig`.)
 inline constexpr std::string_view kAnnotationCoreVersion = "core_version";
 inline constexpr std::string_view kAnnotationUpdateChannel = "update_channel";
 inline constexpr std::string_view kAnnotationHostArch = "host_arch";
