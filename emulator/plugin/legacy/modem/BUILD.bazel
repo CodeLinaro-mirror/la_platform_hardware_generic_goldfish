@@ -1,0 +1,67 @@
+load("@aemu//tools/clang_tidy:defs.bzl", "clang_tidy_test")
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "modem",
+    srcs = [
+        "at_framer.cc",
+        "legacy_modem.cc",
+    ],
+    hdrs = [
+        "include/goldfish/legacy/at_framer.h",
+        "include/goldfish/legacy/legacy_modem.h",
+    ],
+    includes = [
+        "include",
+    ],
+    deps = [
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/functional:any_invocable",
+        "@abseil-cpp//absl/functional:function_ref",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
+        "@abseil-cpp//absl/time:clock_interface",
+    ],
+)
+
+cc_test(
+    name = "modem_test",
+    size = "small",
+    srcs = [
+        "at_framer_test.cc",
+        "legacy_modem_test.cc",
+    ],
+    deps = [
+        ":modem",
+        "//emulator/libs/system",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/base:log_severity",
+        "@abseil-cpp//absl/log:scoped_mock_log",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
+        "@abseil-cpp//absl/time:clock_interface",
+        "@abseil-cpp//absl/time:simulated_clock",
+        "@googletest//:gtest",
+    ],
+)
+
+clang_tidy_test(
+    name = "tidy",
+    targets = [
+        ":modem",
+    ],
+    tidy_config_file = "//:clang_tidy_config",
+)
+
+clang_tidy_test(
+    name = "tidy_tests",
+    targets = [
+        ":modem_test",
+    ],
+    tidy_config_file = "//:clang_tidy_config",
+)
