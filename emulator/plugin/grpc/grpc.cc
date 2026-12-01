@@ -42,6 +42,7 @@
 #include "android/emulation/control/service_forwarder_impl.h"
 #include "android/emulation/control/snapshot_service_impl.h"
 #include "android/emulation/control/ui_controller_forwarder.h"
+#include "android/goldfish/constants.h"
 #include "android/sockets/scoped_socket.h"
 #include "android/sockets/socket_utils.h"
 #include "android/status/status_macros.h"
@@ -171,6 +172,11 @@ std::vector<std::shared_ptr<::grpc::Service>> CreateServices(avd::AvdUniverse& a
                      << avd_universe.Props().avd_display_name
                      << "': netsim_modem=true, but no netsimd endpoint is available. Verify that "
                         "netsimd started successfully and '-no-netsim' is not set.";
+    } else if (::android::goldfish::UsesLegacyGsmPipe(avd_universe.Props().avd_api)) {
+        LOG(INFO) << "Skipping gRPC ModemService registration on API "
+                  << avd_universe.Props().avd_api
+                  << ": guest telephony uses the in-process LegacyModem over pipe:qemud:gsm "
+                     "(gRPC ModemService is not yet wired to LegacyModem).";
     } else {
         LOG(WARNING) << "Skipping gRPC ModemService registration: modem_simulator_port="
                      << modem_simulator_port

@@ -303,8 +303,10 @@ class Launcher {
                             }
                         });
                     }
-                    if (!use_netsim_ ||
-                        !UseNetsimModem(config_.opts.no_netsim_modem, config_.avd->ApiLevel())) {
+                    const int api_level = config_.avd->ApiLevel();
+                    if (!UsesLegacyGsmPipe(api_level) &&
+                        (!use_netsim_ ||
+                         !UseNetsimModem(config_.opts.no_netsim_modem, api_level))) {
                         config_.event_loop
                                 .Post([this, chardevs]() { init_modem_simulator(chardevs); })
                                 .IgnoreError();

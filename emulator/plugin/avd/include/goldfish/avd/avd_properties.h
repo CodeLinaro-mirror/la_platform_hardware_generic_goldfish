@@ -43,6 +43,8 @@ struct AvdProperties {
     // be saved or loaded in this session.
     bool snapshots_enabled{true};
     bool monitor_adb{false};
+    // True when legacy guest WiFi (qemu.wifi=1) is active without VirtioWifi.
+    bool legacy_wifi{false};
     // The snapshot version this emulator writes and accepts, composed by the
     // launcher (see goldfish/snapshot/snapshot_store.h). 0 if not provided.
     int32_t snapshot_version{0};

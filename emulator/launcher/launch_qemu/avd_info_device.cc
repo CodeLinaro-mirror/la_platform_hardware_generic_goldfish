@@ -210,6 +210,12 @@ absl::Status AvdInfoDevice::initialize(const EmulatorConfig& emulator) {
         params.emplace_back("monitor_adb", "true");
     }
 
+    using S = android_studio::EmulatorFeatureFlagState;
+    if (!emulator.opts().no_wifi && !emulator.feature_flags().IsEnabled(S::VIRTIO_WIFI) &&
+        emulator.feature_flags().IsEnabled(S::WIFI)) {
+        params.emplace_back("legacy_wifi", "true");
+    }
+
     // The plugin sets it as the timezone of the guest.
     if (const std::optional<std::string> timezone = GetTimezoneToSet(emulator, factory_boot_);
         timezone.has_value()) {

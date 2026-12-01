@@ -51,3 +51,20 @@ data-call state are those of the running process, not of the saved guest, and
 the guest has no service until the RIL has initialized again. The QEMU-based
 emulator saved and restored its modem state (`amodem_state_save()`,
 `amodem_state_load()`).
+
+## Activation (API 24 to 30)
+
+`UsesLegacyGsmPipe(api_level)` in `//emulator/launcher:constants` selects this
+path for API 24 to 30 (`api_level > 0 && api_level < 31`):
+
+1. `AvdExtendedUniverse` creates one `LegacyModem` configured from
+   `AvdProperties` (`timezone`/`host_timezone`, `serial_number`, `legacy_wifi`,
+   `snapshot_update_time`) and registers `"gsm"` via `RegisterGsmPipeService()`.
+   `OnPostLoad()` calls `LegacyModem::OnSnapshotLoaded()`: with
+   `-no-snapshot-update-time`, the initialization that the RIL repeats after
+   the load (see Snapshots) gets no `%CTZV:` time update.
+2. `Launcher` skips starting the Cuttlefish `ModemSimulatorService` for API 24
+   to 30.
+3. `LaunchQemu` keeps the `modem` virtio-serial port attached to a `null`
+   chardev (`-chardev null,id=modem -device virtserialport,chardev=modem,name=modem`)
+   so QEMU's virtio-serial port map stays identical for snapshot loading.

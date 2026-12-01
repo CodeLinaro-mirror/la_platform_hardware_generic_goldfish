@@ -255,6 +255,9 @@ absl::Status LaunchQemu::addDevices() {
                 "-device",
                 "virtserialport,chardev=modem,name=modem",
             });
+        } else if (UsesLegacyGsmPipe(a.ApiLevel())) {
+            ABSL_LOG(INFO) << "API " << a.ApiLevel()
+                           << " guest RIL opens pipe:qemud:gsm; using the in-process legacy modem";
         } else if (!o.no_netsim_modem) {
             ABSL_LOG(INFO) << "API " << a.ApiLevel() << " guest radio HAL predates netsim modem "
                            << "support (API " << kNetsimModemMinApiLevel
@@ -268,7 +271,17 @@ absl::Status LaunchQemu::addDevices() {
     // TODO TV ethernet addDevice<NetworkDevice>("eth1", "0d.0", /*cellular=*/false,
     // /*netsim_backend=*/false);
 
-    if (!netsim_cellular && !config_.chardev_endpoints().modem_simulator.empty()) {
+    if (!netsim_cellular && UsesLegacyGsmPipe(a.ApiLevel())) {
+        // Keep the "modem" virtio-serial port attached to a null chardev so
+        // QEMU's virtio-serial port map stays unchanged for snapshot loading,
+        // while the plugin serves "pipe:qemud:gsm" in-process with LegacyModem.
+        addDevice<ParameterList>(std::initializer_list<std::string>{
+            "-chardev",
+            "null,id=modem",
+            "-device",
+            "virtserialport,chardev=modem,name=modem",
+        });
+    } else if (!netsim_cellular && !config_.chardev_endpoints().modem_simulator.empty()) {
         addDevice<ParameterList>(std::initializer_list<std::string>{
             "-chardev",
             absl::StrCat("socket,id=modem,nodelay=on,reconnect-ms=100,",
