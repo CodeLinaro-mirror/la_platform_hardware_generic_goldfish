@@ -15,7 +15,10 @@
 
 #include "host/commands/modem_simulator/sms_service.h"
 
+#include <string_view>
+
 #include "absl/log/log.h"
+#include "absl/strings/numbers.h"
 
 #include "host/commands/modem_simulator/pdu_parser.h"
 
@@ -279,11 +282,17 @@ void SmsService::HandleSendSMSPDU(const Client& client, std::string& command) {
 
   std::string phone_number = sms_pdu.GetPhoneNumberFromAddress();
 
+  // The address comes from the guest and can hold any character: '*' and '#'
+  // are valid in an address and arrive as the BCD digits A and B. An address
+  // that does not end in a number names no remote port.
+  const std::string_view number = phone_number;
   int port = 0;
-  if (phone_number.length() == 11) {
-    port = std::stoi(phone_number.substr(7));
-  } else if (phone_number.length() == 4) {
-    port = std::stoi(phone_number);
+  int parsed_port = 0;
+  if (number.length() == 11 &&
+      absl::SimpleAtoi(number.substr(7), &parsed_port)) {
+    port = parsed_port;
+  } else if (number.length() == 4 && absl::SimpleAtoi(number, &parsed_port)) {
+    port = parsed_port;
   }
 
   bool is_remote_port =

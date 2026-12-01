@@ -16,9 +16,11 @@
 #include "host/commands/modem_simulator/sim_service.h"
 
 #include <cstdio>
+#include <string_view>
 #include <tinyxml2.h>
 
 #include "absl/log/log.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 
 #include "common/libs/utils/files.h"
@@ -829,8 +831,22 @@ std::string SimService::GetSimOperator() {
     return "";
   }
 
-  std::string length = sim_io->GetText();
-  int mnc_size = std::stoi(length.substr(length.size() -2));
+  // EF_AD ends in the length of the MNC, two digits. The guest can rewrite
+  // the file (AT+CRSM), so the profile may hold anything here.
+  const char* text = sim_io->GetText();
+  const std::string_view ef_ad = text != nullptr ? text : "";
+  unsigned mnc_size = 0;
+  if (ef_ad.size() < 2 ||
+      !absl::SimpleAtoi(ef_ad.substr(ef_ad.size() - 2), &mnc_size)) {
+    LOG(WARNING) << "Cannot determine SIM operator from EF_AD (6FAD) in "
+                 << sim_file_system_.file_path
+                 << ": expected value ending in two decimal digits for MNC "
+                    "length, got '"
+                 << ef_ad
+                 << "'. Falling back to the default operator list; check or "
+                    "reset EF_AD in the SIM profile.";
+    return "";
+  }
 
   return imsi.substr(0, 3 + mnc_size);
 }
@@ -939,7 +955,14 @@ void SimService::HandleSIM_IO(const Client& client,
     return;
   }
 
-  SimFileSystem::EFId fileid = (SimFileSystem::EFId)std::stoi(id, nullptr, 16);
+  // GetNextStrDeciToHex() returns "" for a missing, non-numeric, or -1
+  // <fileid>, and eight hex digits (overflowing int) for values <= -2.
+  int parsed_id = 0;
+  if (!absl::SimpleHexAtoi(id, &parsed_id)) {
+    client.SendCommandResponse(kCmeErrorInCorrectParameters);
+    return;
+  }
+  SimFileSystem::EFId fileid = static_cast<SimFileSystem::EFId>(parsed_id);
   if (path == "") {
     path = SimFileSystem::GetUsimEFPath(fileid);
   }

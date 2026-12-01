@@ -13,20 +13,31 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "absl/base/log_severity.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/log/log.h"
+#include "absl/log/scoped_mock_log.h"
+#include "absl/status/status.h"
 #include "absl/strings/str_replace.h"
 
 #include "android/base/bazel_info.h"
 #include "android/base/testing/test_temp_dir.h"
 
 #include "goldfish/file/file.h"
+#include "goldfish/file/file_atomic.h"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <stdlib.h>
 
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
+#include "common/libs/fs/shared_fd.h"
 #include "common/libs/fs/shared_select.h"
 #include "common/libs/utils/files.h"
 #include "host/commands/modem_simulator/channel_monitor.h"
@@ -81,20 +92,91 @@ class ModemServiceTest : public ::testing::Test {
     modem_simulator_->DispatchCommand(*modem_side_, command);
   }
 
+  // Sends |command| and returns its answer: the lines that start with |prefix|
+  // (every line when it is empty), followed by the final result code.
+  std::vector<std::string> Exchange(const std::string& command,
+                                    const std::string& prefix) {
+    std::vector<std::string> response;
+    SendCommand(command, prefix);
+    ReadCommandResponse(response);
+    return response;
+  }
+
+  // Starts a second simulator from the SIM profile as it is on disk, the way
+  // the next launch of the emulator does.
+  static void StartSimulatorFromSavedSimProfile() {
+    ModemSimulator simulator(0);
+    simulator.Initialize(
+        std::make_unique<ChannelMonitor>(simulator, cuttlefish::SharedFD()));
+  }
+
+  // Replaces the SIM profile on disk. The running simulator keeps the profile
+  // it has loaded.
+  static void WriteSimProfile(const fs::path& profile,
+                              const std::string& content) {
+    const absl::Status rm_status = android::base::file::rm(profile);
+    ASSERT_TRUE(rm_status.ok()) << rm_status;
+    const absl::Status write_status =
+        android::base::file::CreatePrivateFileExclusive(profile, content);
+    ASSERT_TRUE(write_status.ok()) << write_status;
+  }
+
+  // Self-contained simulator and socket pair so state-mutating tests do not
+  // pollute the shared fixture or race with its background ThreadLooper timers.
+  class IsolatedModem {
+   public:
+    explicit IsolatedModem(ModemServiceTest& fixture) : fixture_(fixture) {
+      cuttlefish::SharedFD ril_fd, modem_fd;
+      EXPECT_TRUE(
+          SharedFD::SocketPair(AF_LOCAL, SOCK_STREAM, 0, &ril_fd, &modem_fd));
+      EXPECT_TRUE(ril_fd->IsOpen());
+      EXPECT_TRUE(modem_fd->IsOpen());
+      ril_side_ = std::make_unique<Client>(ril_fd);
+      modem_side_ = std::make_unique<Client>(modem_fd);
+      simulator_ = std::make_unique<ModemSimulator>(0);
+      simulator_->Initialize(std::make_unique<ChannelMonitor>(
+          *simulator_, cuttlefish::SharedFD()));
+    }
+
+    void Send(std::string command) {
+      simulator_->DispatchCommand(*modem_side_, command);
+    }
+
+    std::vector<std::string> Exchange(const std::string& command,
+                                      const std::string& prefix) {
+      fixture_.command_prefix_ = prefix;
+      Send(command);
+      std::vector<std::string> response;
+      fixture_.ReadCommandResponseFrom(*ril_side_, response);
+      return response;
+    }
+
+   private:
+    ModemServiceTest& fixture_;
+    std::unique_ptr<Client> ril_side_;
+    std::unique_ptr<Client> modem_side_;
+    std::unique_ptr<ModemSimulator> simulator_;
+  };
+
   void ReadCommandResponse(std::vector<std::string>& response) {
+    ReadCommandResponseFrom(*ril_side_, response);
+  }
+
+  void ReadCommandResponseFrom(Client& ril_side,
+                               std::vector<std::string>& response) {
     do {
       std::vector<char> buffer(4096);  // kMaxCommandLength
       auto bytes_read =
-          ril_side_->client_read_fd_->Read(buffer.data(), buffer.size());
+          ril_side.client_read_fd_->Read(buffer.data(), buffer.size());
       if (bytes_read <= 0) {
         // Close here to ensure the other side gets reset if it's still
         // connected
-        ril_side_->Close();
+        ril_side.Close();
         LOG(WARNING) << "Detected close from the other side";
         break;
       }
 
-      std::string& incomplete_command = ril_side_->incomplete_command;
+      std::string& incomplete_command = ril_side.incomplete_command;
 
       // Add the incomplete command from the last read
       auto commands = std::string{incomplete_command.data()};
@@ -760,4 +842,163 @@ TEST_F(ModemServiceTest, GetIMEI) {
   const char *result = response[0].c_str();
   const char *expect = "867400022047199";
   ASSERT_STREQ(result, expect);
+}
+
+/* Malformed input. The emulator is built without exceptions, so a call that
+ * throws, such as std::stoi on text that is not a number, ends the process:
+ * each of these tests takes the test binary down when the simulator does not
+ * check what it parses. */
+
+using Lines = std::vector<std::string>;
+
+TEST_F(ModemServiceTest, SendSMSToFourOrElevenCharacterAddress) {
+  // A remote port is looked for in addresses of these two lengths. '*' and '#'
+  // are valid in an address and arrive as the BCD digits A and B.
+  const std::pair<const char*, const char*> messages[] = {
+      {"AT+CMGS=13", "0001000481103200000441E19008"},          // 0123
+      {"AT+CMGS=13", "00010004811A3200000441E19008"},          // *123
+      {"AT+CMGS=17", "0001000B812143650721F300000441E19008"},  // 12345670123
+      {"AT+CMGS=17", "0001000B81214365A721F300000441E19008"},  // 1234567*123
+  };
+  for (const auto& [command, pdu] : messages) {
+    SCOPED_TRACE(pdu);
+    ASSERT_EQ(Exchange(command, ""), Lines{"> "});
+    const Lines response = Exchange(pdu, "+CMGS:");
+    ASSERT_EQ(response.size(), 2);
+    EXPECT_EQ(response[0].rfind("+CMGS: ", 0), 0) << response[0];
+    EXPECT_EQ(response[1], "OK");
+  }
+}
+
+TEST_F(ModemServiceTest, HangupRejectsMalformedAction) {
+  for (const char* command : {"AT+CHLD=", "AT+CHLD=x", "AT+CHLD=?",
+                              "AT+CHLD=1x", "AT+CHLD=1-0", "AT+CHLD=1-1",
+                              "AT+CHLD=12147483648", "AT+CHLD=199999999999"}) {
+    SCOPED_TRACE(command);
+    EXPECT_EQ(Exchange(command, ""), Lines{"+CME ERROR: 50"});
+  }
+}
+
+TEST_F(ModemServiceTest, HangupReleasesTheCallWithTheGivenIndex) {
+  IsolatedModem modem(*this);
+  ASSERT_EQ(modem.Exchange("AT+CFUN=1", ""), Lines{"OK"});
+  ASSERT_EQ(modem.Exchange("AT+CLCC", "+CLCC:"), Lines{"OK"});
+  // An incoming call. A remote command gets no answer.
+  modem.Send("AT+REMOTECALL=4,0,0,\"5550100\",129");
+  const Lines one_call = {"+CLCC: 1,1,4,0,0,5550100,129", "OK"};
+  ASSERT_EQ(modem.Exchange("AT+CLCC", "+CLCC:"), one_call);
+
+  EXPECT_EQ(modem.Exchange("AT+CHLD=1x", ""), Lines{"+CME ERROR: 50"});
+  EXPECT_EQ(modem.Exchange("AT+CHLD=1-1", ""), Lines{"+CME ERROR: 50"});
+  EXPECT_EQ(modem.Exchange("AT+CHLD=12", ""), Lines{"OK"});  // No call 2.
+  EXPECT_EQ(modem.Exchange("AT+CLCC", "+CLCC:"), one_call);
+
+  EXPECT_EQ(modem.Exchange("AT+CHLD=11", ""), Lines{"OK"});
+  EXPECT_EQ(modem.Exchange("AT+CLCC", "+CLCC:"), Lines{"OK"});
+}
+
+TEST_F(ModemServiceTest, SimIoRejectsMissingOrMalformedFileId) {
+  for (const char* command :
+       {"AT+CRSM=176", "AT+CRSM=242", "AT+CRSM=176,x,0,0,4",
+        "AT+CRSM=176,-5,0,0,4", "AT+CRSM=176,2147483648,0,0,4"}) {
+    SCOPED_TRACE(command);
+    EXPECT_EQ(Exchange(command, ""), Lines{"+CME ERROR: 50"});
+  }
+}
+
+TEST_F(ModemServiceTest, SetPreferredNetworkTypeRejectsMalformedMask) {
+  IsolatedModem modem(*this);
+  const Lines before = modem.Exchange("AT+CTEC?", "+CTEC:");
+  for (const char* command :
+       {"AT+CTEC=0", "AT+CTEC=1,3", "AT+CTEC=1,\"\"", "AT+CTEC=1,\"zz\"",
+        "AT+CTEC=1,\"-0\"", "AT+CTEC=1,\"-1\"",
+        "AT+CTEC=1,\"80000000\"", "AT+CTEC=1,\"FFFFFFFFF\""}) {
+    SCOPED_TRACE(command);
+    EXPECT_EQ(modem.Exchange(command, ""), Lines{"+CME ERROR: 50"});
+  }
+  EXPECT_EQ(modem.Exchange("AT+CTEC?", "+CTEC:"), before);
+}
+
+TEST_F(ModemServiceTest, RemoteCommandsIgnoreMalformedArguments) {
+  IsolatedModem modem(*this);
+  const Lines before = modem.Exchange("AT+CTEC?", "+CTEC:");
+  // A remote command gets no answer.
+  for (const char* command :
+       {"AT+REMOTEREG", "AT+REMOTEREG:", "AT+REMOTEREG:x", "AT+REMOTECTEC",
+        "AT+REMOTECTEC: ", "AT+REMOTECTEC: x", "AT+REMOTECTEC: 99999999999",
+        "AT+REMOTESIGNAL", "AT+REMOTESIGNAL:", "AT+REMOTESIGNAL:x"}) {
+    modem.Send(command);
+  }
+  EXPECT_EQ(modem.Exchange("AT+CTEC?", "+CTEC:"), before);
+}
+
+TEST_F(ModemServiceTest, RemoteCtecSetsPreferredNetworkType) {
+  IsolatedModem modem(*this);
+  // The host control connection writes a space after the colon.
+  modem.Send("AT+REMOTECTEC: 1");
+  EXPECT_EQ(modem.Exchange("AT+CTEC?", "+CTEC:"), (Lines{"+CTEC: 1,1", "OK"}));
+  modem.Send("AT+REMOTECTEC:32");
+  EXPECT_EQ(modem.Exchange("AT+CTEC?", "+CTEC:"),
+            (Lines{"+CTEC: 32,20", "OK"}));
+}
+
+// EF_AD ends in the length of the MNC, which the simulator reads when it
+// starts. The guest can rewrite the file with UPDATE BINARY, and the SIM
+// profile outlives the emulator.
+TEST_F(ModemServiceTest, StartsAfterGuestRewroteEfAd) {
+  const fs::path profile =
+      cuttlefish::modem::DeviceConfig::GetFilePath("iccprofile_for_sim0.xml");
+  const auto original =
+      android::base::file::read_whole_file(profile, /*binary=*/true);
+  ASSERT_TRUE(original.ok()) << original.status();
+  const absl::Cleanup restore_profile = [&profile, &original]() {
+    WriteSimProfile(profile, *original);
+  };
+
+  IsolatedModem modem(*this);
+  const Lines updated = {"+CRSM: 144,0", "OK"};
+  ASSERT_EQ(modem.Exchange("AT+CRSM=214,28589,0,0,4,ZZZZ", "+CRSM:"), updated);
+  {
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, ::testing::_,
+                         ::testing::HasSubstr("EF_AD (6FAD)")))
+        .Times(1);
+    log.StartCapturingLogs();
+    StartSimulatorFromSavedSimProfile();
+  }
+  ASSERT_EQ(modem.Exchange("AT+CRSM=214,28589,0,0,4,00000003", "+CRSM:"),
+            updated);
+  {
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, ::testing::_,
+                         ::testing::HasSubstr("EF_AD (6FAD)")))
+        .Times(0);
+    log.StartCapturingLogs();
+    StartSimulatorFromSavedSimProfile();
+  }
+}
+
+TEST_F(ModemServiceTest, StartsWithEmptyOrShortEfAd) {
+  const fs::path profile =
+      cuttlefish::modem::DeviceConfig::GetFilePath("iccprofile_for_sim0.xml");
+  const auto original =
+      android::base::file::read_whole_file(profile, /*binary=*/true);
+  ASSERT_TRUE(original.ok()) << original.status();
+  const absl::Cleanup restore_profile = [&profile, &original]() {
+    WriteSimProfile(profile, *original);
+  };
+
+  for (const char* ef_ad : {"><", ">3<", ">144,0,-1<"}) {
+    SCOPED_TRACE(ef_ad);
+    const std::string edited =
+        absl::StrReplaceAll(*original, {{">144,0,00000003<", ef_ad}});
+    ASSERT_NE(edited, *original);
+    ASSERT_NO_FATAL_FAILURE(WriteSimProfile(profile, edited));
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, ::testing::_,
+                         ::testing::HasSubstr("EF_AD (6FAD)")))
+        .Times(1);
+    log.StartCapturingLogs();
+    StartSimulatorFromSavedSimProfile();
+  }
 }
