@@ -31,6 +31,7 @@
 #include "absl/time/clock_interface.h"
 #include "absl/time/time.h"
 
+#include "network_state.h"
 #include "sim_card.h"
 
 namespace goldfish::legacy {
@@ -39,7 +40,10 @@ namespace {
 constexpr std::string_view kDefaultImei = "358240051111110";
 constexpr std::string_view kDefaultModemActivityInfo =
         "+MAI: sleep=1000 idle=100 rx=19 tx0=5 tx1=8 tx2=2 tx3=3 tx4=3";
+constexpr absl::Duration kWakeNitzThreshold = absl::Seconds(120);
 constexpr int64_t kSecondsPerQuarterHour = 900;
+constexpr std::string_view kCopsCompoundQuery =
+        "+COPS=3,0;+COPS?;+COPS=3,1;+COPS?;+COPS=3,2;+COPS?";
 
 std::string EscapeZoneinfoForNitz(const std::string_view timezone) {
     std::string escaped(timezone);
@@ -151,8 +155,10 @@ bool IsSimpleOkCommand(const std::string_view cmd) {
 LegacyModem::LegacyModem(LegacyModemConfig config)
         : clock_(config.clock)
         , sim_card_(std::make_unique<SimCard>(config.sim_present, config.base_port))
+        , network_state_(std::make_unique<NetworkState>())
         , escaped_timezone_(EscapeZoneinfoForNitz(config.timezone))
-        , time_zone_(ResolveTimeZone(config)) {}
+        , time_zone_(ResolveTimeZone(config))
+        , snapshot_update_time_(config.snapshot_update_time) {}
 
 LegacyModem::~LegacyModem() = default;
 
@@ -198,13 +204,26 @@ void LegacyModem::UnregisterUnsolicitedSink(const uint64_t sink_id) {
     // `old_sink` destructs outside `mu_` to preserve the leaf-lock invariant.
 }
 
+void LegacyModem::OnSnapshotLoaded() {
+    absl::MutexLock lock(&mu_);
+    skip_init_time_update_ = !snapshot_update_time_;
+}
+
 void LegacyModem::SendUnsolicitedTimeUpdate() {
+    std::shared_ptr<const UnsolicitedSink> sink;
     std::string payload;
     {
         absl::MutexLock lock(&mu_);
-        payload = absl::StrCat(FormatNitzLineLocked(clock_.TimeNow()), "\r");
+        sink = active_sink_;
+        if (sink == nullptr) {
+            return;
+        }
+        const absl::Time now = clock_.TimeNow();
+        payload = absl::StrCat(FormatNitzLineLocked(now), "\r");
+        last_signal_query_time_ = now;
+        nitz_sent_ = true;
     }
-    EmitUnsolicited(payload);
+    (*sink)(payload);
 }
 
 RadioState LegacyModem::GetRadioState() const {
@@ -233,7 +252,14 @@ std::optional<std::string> LegacyModem::DispatchCommandLocked(const std::string_
         return HandleRadioPowerLocked(cmd.substr(6U));
     }
     if (cmd == "+CMGF=0") {
-        return absl::StrCat(FormatNitzLineLocked(clock_.TimeNow()), "\rOK");
+        // The RIL sends this command at the end of its initialization.
+        const absl::Time now = clock_.TimeNow();
+        last_signal_query_time_ = now;
+        nitz_sent_ = true;
+        if (std::exchange(skip_init_time_update_, false)) {
+            return std::string("OK");
+        }
+        return absl::StrCat(FormatNitzLineLocked(now), "\rOK");
     }
     if (cmd == "+CGSN") {
         return absl::StrCat(kDefaultImei, "\rOK");
@@ -287,6 +313,45 @@ std::optional<std::string> LegacyModem::DispatchCommandLocked(const std::string_
     if (absl::StartsWith(cmd, "+CGLA=")) {
         return sim_card_->HandleTransmitLogicalChannel(cmd.substr(6U));
     }
+    if (absl::StartsWith(cmd, "+CTEC")) {
+        return network_state_->HandleTechnology(cmd.substr(5U));
+    }
+    if (absl::StartsWith(cmd, "+CREG")) {
+        bool queried = false;
+        std::string resp = network_state_->HandleVoiceRegistration(cmd.substr(5U), &queried);
+        if (queried) {
+            LogMilestoneLocked(ModemMilestone::kRegistrationAnswered);
+        }
+        return resp;
+    }
+    if (absl::StartsWith(cmd, "+CGREG")) {
+        bool queried = false;
+        std::string resp = network_state_->HandleDataRegistration(
+                cmd.substr(6U), phys_channel_cfg_enabled_, &queried);
+        if (queried) {
+            LogMilestoneLocked(ModemMilestone::kRegistrationAnswered);
+        }
+        return resp;
+    }
+    if (cmd == kCopsCompoundQuery) {
+        return network_state_->HandleOperatorCompoundQuery(radio_state_ == RadioState::kOn);
+    }
+    if (absl::StartsWith(cmd, "+COPS")) {
+        return network_state_->HandleOperatorSelection(cmd.substr(5U),
+                                                       radio_state_ == RadioState::kOn);
+    }
+    if (cmd == "+CSQ") {
+        std::string out;
+        if (std::optional<std::string> nitz = ConsumePendingNitzLocked(clock_.TimeNow());
+            nitz.has_value()) {
+            absl::StrAppend(&out, *nitz, "\r");
+        }
+        absl::StrAppend(&out, network_state_->FormatSignalStrengthLine(), "\rOK");
+        return out;
+    }
+    if (std::optional<std::string> cdma = network_state_->HandleCdmaShim(cmd); cdma.has_value()) {
+        return *cdma;
+    }
     return std::string("ERROR: UNSUPPORTED");
 }
 
@@ -324,6 +389,17 @@ std::string LegacyModem::FormatNitzLineLocked(const absl::Time now) const {
     return line;
 }
 
+std::optional<std::string> LegacyModem::ConsumePendingNitzLocked(const absl::Time now) {
+    const bool wake_elapsed = last_signal_query_time_ != absl::InfinitePast() &&
+                              (now - last_signal_query_time_ > kWakeNitzThreshold);
+    last_signal_query_time_ = now;
+    if (!nitz_sent_ || wake_elapsed) {
+        nitz_sent_ = true;
+        return FormatNitzLineLocked(now);
+    }
+    return std::nullopt;
+}
+
 void LegacyModem::LogMilestoneLocked(const ModemMilestone milestone) {
     const uint8_t bit = static_cast<uint8_t>(1U << static_cast<uint8_t>(milestone));
     if ((logged_milestones_ & bit) != 0U) {
@@ -331,17 +407,6 @@ void LegacyModem::LogMilestoneLocked(const ModemMilestone milestone) {
     }
     logged_milestones_ |= bit;
     LOG(INFO) << "LegacyModem: " << MilestoneName(milestone);
-}
-
-void LegacyModem::EmitUnsolicited(const std::string_view payload) {
-    std::shared_ptr<const UnsolicitedSink> sink;
-    {
-        absl::MutexLock lock(&mu_);
-        sink = active_sink_;
-    }
-    if (sink != nullptr) {
-        (*sink)(payload);
-    }
 }
 
 }  // namespace goldfish::legacy

@@ -28,6 +28,7 @@
 
 namespace goldfish::legacy {
 
+class NetworkState;
 class SimCard;
 
 /**
@@ -70,6 +71,9 @@ struct LegacyModemConfig {
     int base_port = 5554;
     /// Whether a SIM card is inserted initially.
     bool sim_present = true;
+    /// Whether the guest gets the time (NITZ `%CTZV:`) when its RIL initializes
+    /// the modem again after a snapshot load; see `OnSnapshotLoaded()`.
+    bool snapshot_update_time = true;
 };
 
 /**
@@ -147,6 +151,18 @@ class LegacyModem final {
     void UnregisterUnsolicitedSink(uint64_t sink_id) ABSL_LOCKS_EXCLUDED(mu_);
 
     /**
+     * @brief Tells the modem that a snapshot was loaded.
+     *
+     * A snapshot load closes the guest's AT channel, so the guest RIL connects
+     * and initializes the modem again. It ends that with `AT+CMGF=0`, whose
+     * response carries a `%CTZV:` time update. When
+     * `LegacyModemConfig::snapshot_update_time` is false, the next `AT+CMGF=0`
+     * after this call gets no time update, so the guest keeps the time of the
+     * snapshot. Later time updates are not affected.
+     */
+    void OnSnapshotLoaded() ABSL_LOCKS_EXCLUDED(mu_);
+
+    /**
      * @brief Formats and emits an unsolicited `%CTZV:` line to the active sink.
      */
     void SendUnsolicitedTimeUpdate() ABSL_LOCKS_EXCLUDED(mu_);
@@ -178,22 +194,29 @@ class LegacyModem final {
             ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
     std::string HandleRadioPowerLocked(std::string_view args) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
     std::string FormatNitzLineLocked(absl::Time now) const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+    std::optional<std::string> ConsumePendingNitzLocked(absl::Time now)
+            ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
     void LogMilestoneLocked(ModemMilestone milestone) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
-    void EmitUnsolicited(std::string_view payload) ABSL_LOCKS_EXCLUDED(mu_);
 
     mutable absl::Mutex mu_;
     absl::Clock& clock_;
     std::shared_ptr<const UnsolicitedSink> active_sink_ ABSL_GUARDED_BY(mu_);
     std::unique_ptr<SimCard> sim_card_ ABSL_GUARDED_BY(mu_);
+    std::unique_ptr<NetworkState> network_state_ ABSL_GUARDED_BY(mu_);
     std::string escaped_timezone_ ABSL_GUARDED_BY(mu_);
     /// Zone whose offset NITZ reports; nullopt for the host's own zone as the C
     /// runtime sees it.
     std::optional<absl::TimeZone> time_zone_ ABSL_GUARDED_BY(mu_);
+    absl::Time last_signal_query_time_ ABSL_GUARDED_BY(mu_) = absl::InfinitePast();
     uint64_t next_sink_id_ ABSL_GUARDED_BY(mu_) = 1U;
     uint64_t active_sink_id_ ABSL_GUARDED_BY(mu_) = 0U;
     uint8_t logged_milestones_ ABSL_GUARDED_BY(mu_) = 0U;
     RadioState radio_state_ ABSL_GUARDED_BY(mu_) = RadioState::kOff;
     bool phys_channel_cfg_enabled_ ABSL_GUARDED_BY(mu_) = false;
+    bool snapshot_update_time_ ABSL_GUARDED_BY(mu_) = true;
+    /// The next `AT+CMGF=0` gets no time update; see `OnSnapshotLoaded()`.
+    bool skip_init_time_update_ ABSL_GUARDED_BY(mu_) = false;
+    bool nitz_sent_ ABSL_GUARDED_BY(mu_) = false;
 };
 
 }  // namespace goldfish::legacy

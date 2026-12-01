@@ -277,6 +277,7 @@ TEST(LegacyModemTest, LogsMilestonesOncePerConnectionAndResetsOnReconnect) {
             .Times(2);
     EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, _, HasSubstr("radio powered on"))).Times(2);
     EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, _, HasSubstr("IMSI read"))).Times(2);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, _, HasSubstr("registration answered"))).Times(2);
     log.StartCapturingLogs();
 
     modem.ProcessCommand("ATE0Q0V1");
@@ -285,12 +286,18 @@ TEST(LegacyModemTest, LogsMilestonesOncePerConnectionAndResetsOnReconnect) {
     modem.ProcessCommand("AT+CFUN=1");
     EXPECT_EQ(modem.ProcessCommand("AT+CIMI"), std::optional<std::string>("310260000000000\rOK"));
     EXPECT_EQ(modem.ProcessCommand("AT+CIMI"), std::optional<std::string>("310260000000000\rOK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+CREG?"),
+              std::optional<std::string>("+CREG: 2,1, \"0003\", \"005b\"\rOK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+CGREG?"),
+              std::optional<std::string>("+CGREG: 2,1,\"0003\",\"005b\",\"000e\"\rOK"));
 
     // Registering a new sink (guest reconnect) resets per-connection milestones.
     const uint64_t sink_id = modem.RegisterUnsolicitedSink([](const std::string_view /*msg*/) {});
     modem.ProcessCommand("ATE0Q0V1");
     modem.ProcessCommand("AT+CFUN=1");
     EXPECT_EQ(modem.ProcessCommand("AT+CIMI"), std::optional<std::string>("310260000000000\rOK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+CGREG?"),
+              std::optional<std::string>("+CGREG: 2,1,\"0003\",\"005b\",\"000e\"\rOK"));
     modem.UnregisterUnsolicitedSink(sink_id);
 }
 
@@ -307,6 +314,127 @@ TEST(LegacyModemTest, DispatchesSimAndLogicalChannelCommands) {
               std::optional<std::string>("1\rOK"));
     EXPECT_EQ(modem.ProcessCommand("AT+CCHC=1"), std::optional<std::string>("+CCHC\rOK"));
     EXPECT_EQ(modem.ProcessCommand("AT+CRRSTR=0,0"), std::optional<std::string>("+CRRSTR: OK\rOK"));
+}
+
+TEST(LegacyModemTest, DispatchesNetworkCommandsAndPiggybacksNitzOnSignalQuery) {
+    absl::SimulatedClock clock(FixedTimeUtc(2026, 12, 1, 16, 16, 26));
+    LegacyModem modem(MakeDeterministicConfig(clock, "America/Los_Angeles", absl::UTCTimeZone()));
+
+    // First +CSQ before +CMGF=0 piggybacks %CTZV:.
+    EXPECT_EQ(modem.ProcessCommand("AT+CSQ"),
+              std::optional<std::string>("%CTZV: 26/12/01:16:16:26+0:0:America!Los_Angeles\r"
+                                         "+CSQ: 12,4,90,120,80,120,4,90,100,10,30,7,200\rOK"));
+
+    // Immediate second +CSQ omits %CTZV:.
+    EXPECT_EQ(modem.ProcessCommand("AT+CSQ"),
+              std::optional<std::string>("+CSQ: 12,4,90,120,80,120,4,90,100,10,30,7,200\rOK"));
+
+    // Regular polling every 60s while awake must NOT re-emit %CTZV: every 120s.
+    for (int i = 0; i < 3; ++i) {
+        clock.AdvanceTime(absl::Seconds(60));
+        EXPECT_EQ(modem.ProcessCommand("AT+CSQ"),
+                  std::optional<std::string>("+CSQ: 12,4,90,120,80,120,4,90,100,10,30,7,200\rOK"));
+    }
+
+    // Advancing past the 120s wake threshold piggybacks %CTZV: again.
+    clock.AdvanceTime(absl::Seconds(125));
+    EXPECT_EQ(modem.ProcessCommand("AT+CSQ"),
+              std::optional<std::string>("%CTZV: 26/12/01:16:21:31+0:0:America!Los_Angeles\r"
+                                         "+CSQ: 12,4,90,120,80,120,4,90,100,10,30,7,200\rOK"));
+
+    // Network probe, registration, and operator queries.
+    EXPECT_EQ(modem.ProcessCommand("AT+CTEC?"), std::optional<std::string>("+CTEC: 0,f\rOK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+CTEC=?"), std::optional<std::string>("+CTEC: 0,1,2,3\rOK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+CTEC=0,\"201\""),
+              std::optional<std::string>("+CTEC: DONE\rOK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+CREG?"),
+              std::optional<std::string>("+CREG: 2,1, \"0003\", \"005b\"\rOK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+CGREG?"),
+              std::optional<std::string>("+CGREG: 2,1,\"0003\",\"005b\",\"000e\"\rOK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+COPS?"), std::optional<std::string>("+COPS: 0,0,0\rOK"));
+
+    EXPECT_EQ(modem.ProcessCommand("AT+CFUN=1"), std::optional<std::string>("OK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+COPS=3,0;+COPS?;+COPS=3,1;+COPS?;+COPS=3,2;+COPS?"),
+              std::optional<std::string>(
+                      "+COPS: 0,0,\"Android\"\r+COPS: 0,1,\"Android\"\r+COPS: 0,2,\"310260\"\rOK"));
+}
+
+TEST(LegacyModemTest, SendUnsolicitedTimeUpdateWithoutSinkPreservesPendingNitz) {
+    absl::SimulatedClock clock(FixedTimeUtc(2026, 12, 1, 16, 16, 26));
+    LegacyModem modem(MakeDeterministicConfig(clock, "America/Los_Angeles", absl::UTCTimeZone()));
+
+    // No sink registered yet: unsolicited send drops output and must not suppress initial +CSQ
+    // NITZ.
+    modem.SendUnsolicitedTimeUpdate();
+    EXPECT_EQ(modem.ProcessCommand("AT+CSQ"),
+              std::optional<std::string>("%CTZV: 26/12/01:16:16:26+0:0:America!Los_Angeles\r"
+                                         "+CSQ: 12,4,90,120,80,120,4,90,100,10,30,7,200\rOK"));
+}
+
+// A snapshot load closes the AT channel, and the RIL then initializes the modem again, which
+// it ends with AT+CMGF=0. The tests below follow that order.
+TEST(LegacyModemTest, InitAfterSnapshotLoadCarriesTimeUpdate) {
+    absl::SimulatedClock clock(FixedTimeUtc(2026, 12, 1, 16, 16, 26));
+    LegacyModem modem(MakeDeterministicConfig(clock, "America/Los_Angeles", absl::UTCTimeZone()));
+
+    modem.OnSnapshotLoaded();
+    EXPECT_EQ(modem.ProcessCommand("AT+CMGF=0"),
+              std::optional<std::string>("%CTZV: 26/12/01:16:16:26+0:0:America!Los_Angeles\rOK"));
+}
+
+TEST(LegacyModemTest, InitWithoutSnapshotLoadCarriesTimeUpdateWhenSnapshotUpdateTimeIsOff) {
+    absl::SimulatedClock clock(FixedTimeUtc(2026, 12, 1, 16, 16, 26));
+    LegacyModemConfig config =
+            MakeDeterministicConfig(clock, "America/Los_Angeles", absl::UTCTimeZone());
+    config.snapshot_update_time = false;
+    LegacyModem modem(std::move(config));
+
+    EXPECT_EQ(modem.ProcessCommand("AT+CMGF=0"),
+              std::optional<std::string>("%CTZV: 26/12/01:16:16:26+0:0:America!Los_Angeles\rOK"));
+}
+
+TEST(LegacyModemTest, InitAfterSnapshotLoadInNewProcessSkipsTimeUpdateWhenSnapshotUpdateTimeIsOff) {
+    absl::SimulatedClock clock(FixedTimeUtc(2026, 12, 1, 16, 16, 26));
+    LegacyModemConfig config =
+            MakeDeterministicConfig(clock, "America/Los_Angeles", absl::UTCTimeZone());
+    config.snapshot_update_time = false;
+    LegacyModem modem(std::move(config));
+
+    // This modem has not sent the time yet. Neither the initialization nor the signal query
+    // that follows it makes up for that.
+    modem.OnSnapshotLoaded();
+    EXPECT_EQ(modem.ProcessCommand("AT+CMGF=0"), std::optional<std::string>("OK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+CSQ"),
+              std::optional<std::string>("+CSQ: 12,4,90,120,80,120,4,90,100,10,30,7,200\rOK"));
+}
+
+TEST(LegacyModemTest, InitAfterSnapshotLoadSkipsTimeUpdateOnceWhenSnapshotUpdateTimeIsOff) {
+    absl::SimulatedClock clock(FixedTimeUtc(2026, 12, 1, 16, 16, 26));
+    LegacyModemConfig config =
+            MakeDeterministicConfig(clock, "America/Los_Angeles", absl::UTCTimeZone());
+    config.snapshot_update_time = false;
+    LegacyModem modem(std::move(config));
+
+    // The guest last asked for the signal long before the load. The signal query after the
+    // initialization must not take that for a wake-up.
+    EXPECT_EQ(modem.ProcessCommand("AT+CSQ"),
+              std::optional<std::string>("%CTZV: 26/12/01:16:16:26+0:0:America!Los_Angeles\r"
+                                         "+CSQ: 12,4,90,120,80,120,4,90,100,10,30,7,200\rOK"));
+    clock.AdvanceTime(absl::Minutes(10));
+    modem.OnSnapshotLoaded();
+    EXPECT_EQ(modem.ProcessCommand("AT+CMGF=0"), std::optional<std::string>("OK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+CSQ"),
+              std::optional<std::string>("+CSQ: 12,4,90,120,80,120,4,90,100,10,30,7,200\rOK"));
+
+    // Only the initialization that follows the load is affected: the next one, as after a
+    // restart of rild, gets the time, and so does a signal query after a wake-up.
+    clock.AdvanceTime(absl::Seconds(10));
+    EXPECT_EQ(modem.ProcessCommand("AT+CMGF=0"),
+              std::optional<std::string>("%CTZV: 26/12/01:16:26:36+0:0:America!Los_Angeles\rOK"));
+    clock.AdvanceTime(absl::Seconds(125));
+    EXPECT_EQ(modem.ProcessCommand("AT+CSQ"),
+              std::optional<std::string>("%CTZV: 26/12/01:16:28:41+0:0:America!Los_Angeles\r"
+                                         "+CSQ: 12,4,90,120,80,120,4,90,100,10,30,7,200\rOK"));
 }
 
 TEST(LegacyModemTest, ConcurrentCommandsAndUnsolicitedUpdatesAreThreadSafe) {

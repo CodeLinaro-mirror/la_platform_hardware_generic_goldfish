@@ -4,6 +4,17 @@ load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "at_parse_utils",
+    hdrs = [
+        "at_parse_utils.h",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+cc_library(
     name = "sim_card",
     srcs = [
         "sim_card.cc",
@@ -15,6 +26,23 @@ cc_library(
     deps = [
         "//emulator/libs/parsing",
         "//emulator/libs/parsing:hexbin",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+cc_library(
+    name = "network_state",
+    srcs = [
+        "network_state.cc",
+    ],
+    hdrs = [
+        "network_state.h",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":at_parse_utils",
+        "//emulator/libs/parsing",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:str_format",
     ],
@@ -34,6 +62,7 @@ cc_library(
         "include",
     ],
     deps = [
+        ":network_state",
         ":sim_card",
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/functional:any_invocable",
@@ -53,10 +82,12 @@ cc_test(
     srcs = [
         "at_framer_test.cc",
         "legacy_modem_test.cc",
+        "network_state_test.cc",
         "sim_card_test.cc",
     ],
     deps = [
         ":modem",
+        ":network_state",
         ":sim_card",
         "//emulator/libs/parsing:hexbin",
         "//emulator/libs/system",
@@ -76,6 +107,7 @@ clang_tidy_test(
     name = "tidy",
     targets = [
         ":modem",
+        ":network_state",
         ":sim_card",
     ],
     tidy_config_file = "//:clang_tidy_config",
