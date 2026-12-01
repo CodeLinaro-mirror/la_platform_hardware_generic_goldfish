@@ -28,6 +28,8 @@
 
 namespace goldfish::legacy {
 
+class SimCard;
+
 /**
  * @brief Power state of the legacy virtual radio (`AT+CFUN`).
  */
@@ -63,6 +65,11 @@ struct LegacyModemConfig {
     /// the offset and DST flag are those of the host's own zone, from the C
     /// runtime.
     std::optional<absl::TimeZone> time_zone_override;
+    /// Emulator console port used to synthesize the default SIM MSISDN
+    /// (`+1555521<port % 10000>`).
+    int base_port = 5554;
+    /// Whether a SIM card is inserted initially.
+    bool sim_present = true;
 };
 
 /**
@@ -86,7 +93,7 @@ class LegacyModem final {
      */
     explicit LegacyModem(LegacyModemConfig config);
 
-    ~LegacyModem() = default;
+    ~LegacyModem();
 
     LegacyModem(const LegacyModem&) = delete;
     LegacyModem& operator=(const LegacyModem&) = delete;
@@ -177,6 +184,7 @@ class LegacyModem final {
     mutable absl::Mutex mu_;
     absl::Clock& clock_;
     std::shared_ptr<const UnsolicitedSink> active_sink_ ABSL_GUARDED_BY(mu_);
+    std::unique_ptr<SimCard> sim_card_ ABSL_GUARDED_BY(mu_);
     std::string escaped_timezone_ ABSL_GUARDED_BY(mu_);
     /// Zone whose offset NITZ reports; nullopt for the host's own zone as the C
     /// runtime sees it.

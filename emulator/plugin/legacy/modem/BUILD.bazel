@@ -4,6 +4,23 @@ load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "sim_card",
+    srcs = [
+        "sim_card.cc",
+    ],
+    hdrs = [
+        "sim_card.h",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//emulator/libs/parsing",
+        "//emulator/libs/parsing:hexbin",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+cc_library(
     name = "modem",
     srcs = [
         "at_framer.cc",
@@ -17,6 +34,7 @@ cc_library(
         "include",
     ],
     deps = [
+        ":sim_card",
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/functional:any_invocable",
         "@abseil-cpp//absl/functional:function_ref",
@@ -35,13 +53,17 @@ cc_test(
     srcs = [
         "at_framer_test.cc",
         "legacy_modem_test.cc",
+        "sim_card_test.cc",
     ],
     deps = [
         ":modem",
+        ":sim_card",
+        "//emulator/libs/parsing:hexbin",
         "//emulator/libs/system",
         "//emulator/libs/test:googletest_main",
         "@abseil-cpp//absl/base:log_severity",
         "@abseil-cpp//absl/log:scoped_mock_log",
+        "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/synchronization",
         "@abseil-cpp//absl/time",
         "@abseil-cpp//absl/time:clock_interface",
@@ -54,6 +76,7 @@ clang_tidy_test(
     name = "tidy",
     targets = [
         ":modem",
+        ":sim_card",
     ],
     tidy_config_file = "//:clang_tidy_config",
 )

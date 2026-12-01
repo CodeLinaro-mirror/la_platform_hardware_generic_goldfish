@@ -175,12 +175,14 @@ TEST(LegacyModemTest, RejectsUnknownAndMalformedCommandsWithoutAborting) {
     LegacyModem modem(MakeDeterministicConfig(clock, "", absl::UTCTimeZone()));
 
     constexpr std::string_view kUnsupported[] = {
-        "ATZ", "AT+NOSUCH", "AT+WNAM", "AT+CHLD=", "AT+CRSM=176", "AT+CMGS=*123",
+        "ATZ", "AT+NOSUCH", "AT+WNAM", "AT+CHLD=", "AT+CMGS=*123",
     };
     for (const std::string_view cmd : kUnsupported) {
         EXPECT_EQ(modem.ProcessCommand(cmd), std::optional<std::string>("ERROR: UNSUPPORTED"))
                 << "cmd=" << cmd;
     }
+    EXPECT_EQ(modem.ProcessCommand("AT+CRSM=176"),
+              std::optional<std::string>("ERROR: BAD COMMAND"));
 
     const std::string with_nul = std::string("AT+FOO") + '\0' + "BAR";
     EXPECT_EQ(modem.ProcessCommand(with_nul), std::optional<std::string>("ERROR: UNSUPPORTED"));
@@ -274,18 +276,37 @@ TEST(LegacyModemTest, LogsMilestonesOncePerConnectionAndResetsOnReconnect) {
     EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, _, HasSubstr("first AT line received")))
             .Times(2);
     EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, _, HasSubstr("radio powered on"))).Times(2);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, _, HasSubstr("IMSI read"))).Times(2);
     log.StartCapturingLogs();
 
     modem.ProcessCommand("ATE0Q0V1");
     modem.ProcessCommand("ATS0=0");
     modem.ProcessCommand("AT+CFUN=1");
     modem.ProcessCommand("AT+CFUN=1");
+    EXPECT_EQ(modem.ProcessCommand("AT+CIMI"), std::optional<std::string>("310260000000000\rOK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+CIMI"), std::optional<std::string>("310260000000000\rOK"));
 
     // Registering a new sink (guest reconnect) resets per-connection milestones.
     const uint64_t sink_id = modem.RegisterUnsolicitedSink([](const std::string_view /*msg*/) {});
     modem.ProcessCommand("ATE0Q0V1");
     modem.ProcessCommand("AT+CFUN=1");
+    EXPECT_EQ(modem.ProcessCommand("AT+CIMI"), std::optional<std::string>("310260000000000\rOK"));
     modem.UnregisterUnsolicitedSink(sink_id);
+}
+
+TEST(LegacyModemTest, DispatchesSimAndLogicalChannelCommands) {
+    absl::SimulatedClock clock(FixedTimeUtc(2026, 12, 1, 16, 16, 26));
+    LegacyModemConfig config = MakeDeterministicConfig(clock, "", absl::UTCTimeZone());
+    config.base_port = 5554;
+    LegacyModem modem(std::move(config));
+
+    EXPECT_EQ(modem.ProcessCommand("AT+CPIN?"), std::optional<std::string>("+CPIN: READY\rOK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+CRSM=192,12258,0,0,15"),
+              std::optional<std::string>("+CRSM: 144,0,0000000a2fe204000fa0aa01020000\rOK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+CCHO=A00000015141434C00"),
+              std::optional<std::string>("1\rOK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+CCHC=1"), std::optional<std::string>("+CCHC\rOK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+CRRSTR=0,0"), std::optional<std::string>("+CRRSTR: OK\rOK"));
 }
 
 TEST(LegacyModemTest, ConcurrentCommandsAndUnsolicitedUpdatesAreThreadSafe) {

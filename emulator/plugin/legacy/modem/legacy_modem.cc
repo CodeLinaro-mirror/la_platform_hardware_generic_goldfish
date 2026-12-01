@@ -31,6 +31,8 @@
 #include "absl/time/clock_interface.h"
 #include "absl/time/time.h"
 
+#include "sim_card.h"
+
 namespace goldfish::legacy {
 namespace {
 
@@ -148,8 +150,11 @@ bool IsSimpleOkCommand(const std::string_view cmd) {
 
 LegacyModem::LegacyModem(LegacyModemConfig config)
         : clock_(config.clock)
+        , sim_card_(std::make_unique<SimCard>(config.sim_present, config.base_port))
         , escaped_timezone_(EscapeZoneinfoForNitz(config.timezone))
         , time_zone_(ResolveTimeZone(config)) {}
+
+LegacyModem::~LegacyModem() = default;
 
 std::optional<std::string> LegacyModem::ProcessCommand(const std::string_view line) {
     if (!absl::StartsWith(line, "AT") || line.size() == 2U) {
@@ -249,6 +254,38 @@ std::optional<std::string> LegacyModem::DispatchCommandLocked(const std::string_
     if (cmd == "%CGFPCCFG=0") {
         phys_channel_cfg_enabled_ = false;
         return std::string("OK");
+    }
+    if (cmd == "+CPIN?") {
+        return sim_card_->HandlePinQuery();
+    }
+    if (absl::StartsWith(cmd, "+CPIN=")) {
+        return sim_card_->HandlePinCommand(cmd.substr(6U));
+    }
+    if (cmd == "+CIMI") {
+        bool imsi_ok = false;
+        std::string resp = sim_card_->HandleImsi(&imsi_ok);
+        if (imsi_ok) {
+            LogMilestoneLocked(ModemMilestone::kImsiRead);
+        }
+        return resp;
+    }
+    if (absl::StartsWith(cmd, "+CRSM=")) {
+        return sim_card_->HandleCrsm(cmd.substr(6U));
+    }
+    if (absl::StartsWith(cmd, "+CSIM=")) {
+        return sim_card_->HandleCsim(cmd.substr(6U));
+    }
+    if (absl::StartsWith(cmd, "+CRRSTR=")) {
+        return sim_card_->HandleCarrierRestrictions(cmd.substr(8U));
+    }
+    if (absl::StartsWith(cmd, "+CCHO=")) {
+        return sim_card_->HandleOpenLogicalChannel(cmd.substr(6U));
+    }
+    if (absl::StartsWith(cmd, "+CCHC=")) {
+        return sim_card_->HandleCloseLogicalChannel(cmd.substr(6U));
+    }
+    if (absl::StartsWith(cmd, "+CGLA=")) {
+        return sim_card_->HandleTransmitLogicalChannel(cmd.substr(6U));
     }
     return std::string("ERROR: UNSUPPORTED");
 }
