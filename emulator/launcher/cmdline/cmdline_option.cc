@@ -198,7 +198,6 @@ int android_parse_options(int* pargc, char*** pargv, AndroidOptions* opt) {
                             LastParseError() = std::string("-") + arg +
                                                " must be followed by parameter (see -help-" + arg +
                                                ")";
-                            LOG(ERROR) << LastParseError();
                             android_free_options(opt);
                             return -1;
                         }
@@ -233,7 +232,6 @@ int android_parse_options(int* pargc, char*** pargv, AndroidOptions* opt) {
                         if (nargs == 0) {
                             LastParseError() =
                                     "-debug must be followed by tags (see -help-verbose)";
-                            LOG(ERROR) << LastParseError();
                             android_free_options(opt);
                             return -1;
                         }

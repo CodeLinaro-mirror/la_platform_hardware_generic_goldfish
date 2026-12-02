@@ -14,6 +14,7 @@
 #include "android/goldfish/qemu_vm_operations.h"
 
 #include <array>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -32,13 +33,16 @@
 #include "absl/time/clock_interface.h"
 #include "absl/time/time.h"
 
+#include "android/base/studio_log_sink.h"
 #include "android/crashreport/hang_detector.h"
 #include "android/goldfish/vm_interface.h"
 #include "android/status/status_macros.h"
 #include "goldfish/async/event_loop.h"
 #include "goldfish/avd/avd_info.h"
+#include "goldfish/file/file.h"
 #include "goldfish/metrics/snapshot_metrics.h"
 #include "goldfish/snapshot/snapshot_store.h"
+#include "goldfish/storage/storage_capacity.h"
 
 // clang-format off
 // IWYU pragma: begin_keep
@@ -257,8 +261,7 @@ class QemuVmOperations : public VmOperations {
             : VmOperations(event_loop)
             , event_loop_(event_loop)
             , qemu_loop_(qemu_loop)
-            , snapshot_store_(std::move(snapshot_config.store))
-            , snapshots_enabled_(snapshot_config.enabled)
+            , snapshot_config_(std::move(snapshot_config))
             , hang_detector_(hang_detector)
             , clock_(clock)
             , thp_guard_(std::move(thp_ops)) {
@@ -266,7 +269,9 @@ class QemuVmOperations : public VmOperations {
         DCHECK(qemu_loop_ != nullptr);
         DCHECK(event_loop_ != qemu_loop_)
                 << "event_loop and qemu_loop must be distinct event loops.";
-        DCHECK(snapshot_store_ != nullptr) << "QemuSnapshotConfig::store must not be null.";
+        DCHECK(snapshot_config_.store != nullptr) << "QemuSnapshotConfig::store must not be null.";
+        DCHECK(snapshot_config_.free_space_fn != nullptr)
+                << "QemuSnapshotConfig::free_space_fn must not be null.";
         DCHECK(hang_detector_ != nullptr);
         transfer_flush_timer_ = event_loop_->CreateTimer([this] {
             FlushPendingTransferProgress();
@@ -474,8 +479,8 @@ class QemuVmOperations : public VmOperations {
         RETURN_IF_ERROR(CheckSnapshotName(name));
         RETURN_IF_ERROR(CheckSnapshotsEnabled("save"));
         // The virtio-gpu-gfxstream device writes below this directory.
-        const bool existed_before = snapshot_store_->Exists(name);
-        RETURN_IF_ERROR(snapshot_store_->Prepare(name));
+        const bool existed_before = snapshot_config_.store->Exists(name);
+        RETURN_IF_ERROR(snapshot_config_.store->Prepare(name));
 
         const absl::Status saved = RunOnQemuLoop([this, &name, overwrite] {
             AssertOnQemuLoop();
@@ -506,16 +511,16 @@ class QemuVmOperations : public VmOperations {
             // when the save was rejected up front, and otherwise it shares the
             // fate of the qcow2 snapshot that QEMU already replaced.
             if (!existed_before) {
-                snapshot_store_->Remove(name).IgnoreError();
+                snapshot_config_.store->Remove(name).IgnoreError();
             }
             return saved;
         }
         // version.txt was written by OnSnapshotProgress when QEMU reported the save
         // complete, before save_snapshot() returned.
-        if (!snapshot_store_->IsCompatible(name)) {
+        if (!snapshot_config_.store->IsCompatible(name)) {
             return absl::InternalError(absl::StrCat(
                     "Snapshot '", name, "' was saved but its version could not be recorded in ",
-                    snapshot_store_->Dir(name).string(),
+                    snapshot_config_.store->Dir(name).string(),
                     "; it will not be loadable. Check that the AVD directory is writable."));
         }
         return absl::OkStatus();
@@ -552,6 +557,7 @@ class QemuVmOperations : public VmOperations {
                 // or a snapshot loads. do_vm_stop() leaves non-live states such as Paused
                 // unchanged, so move every state, not only RestoreVm.
                 ::load_snapshot_resume(::RUN_STATE_PRELAUNCH);
+                USER_MESSAGE(ERROR) << "Failed to load snapshot '" << id_or_name << "'.";
                 return ToStatus(absl::StatusCode::kInternal,
                                 /*prefix=*/absl::StrCat("Cannot load snapshot '", id_or_name, "'"),
                                 &errp,
@@ -602,7 +608,7 @@ class QemuVmOperations : public VmOperations {
             return absl::OkStatus();
         }));
 
-        return snapshot_store_->Remove(id_or_name);
+        return snapshot_config_.store->Remove(id_or_name);
     }
 
     absl::Status ListSnapshots(const SnapshotEntrySink sink) override {
@@ -654,7 +660,7 @@ class QemuVmOperations : public VmOperations {
 
         // Compatibility is read from the file system, off the QEMU main thread.
         for (SnapshotEntry& se : entries) {
-            se.compatible = snapshot_store_->IsCompatible(se.name);
+            se.compatible = snapshot_config_.store->IsCompatible(se.name);
             se.loaded = se.compatible && (se.name == loaded_snapshot);
             sink(std::move(se));
         }
@@ -667,8 +673,31 @@ class QemuVmOperations : public VmOperations {
     }
 
   private:
+    struct ExternalSnapshotAction {
+        bool is_external = false;
+        bool check_save_disk_space = false;
+        bool save_had_low_disk = false;
+        bool load_is_startup = false;
+    };
+
+    bool HasLowDiskSpaceForSnapshotSave() const {
+        const std::filesystem::path storage_dir =
+                snapshot_config_.store->VmStateImage().parent_path();
+        if (storage_dir.empty()) {
+            return false;
+        }
+        const absl::StatusOr<::android::base::StorageCapacity> available =
+                snapshot_config_.free_space_fn(storage_dir);
+        if (!available.ok()) {
+            LOG(WARNING) << "Could not query free disk space in " << storage_dir << ": "
+                         << available.status();
+            return false;
+        }
+        return *available < ::android::base::file::kDiskPressureLimit;
+    }
+
     absl::Status CheckSnapshotsEnabled(std::string_view action) const {
-        if (snapshots_enabled_) {
+        if (snapshot_config_.enabled) {
             return absl::OkStatus();
         }
         return absl::FailedPreconditionError(absl::StrCat(
@@ -682,8 +711,8 @@ class QemuVmOperations : public VmOperations {
     }
 
     absl::Status CheckSnapshotCompatible(std::string_view name) const {
-        const absl::StatusOr<int> version = snapshot_store_->ReadVersion(name);
-        if (version.ok() && *version == snapshot_store_->Version()) {
+        const absl::StatusOr<int> version = snapshot_config_.store->ReadVersion(name);
+        if (version.ok() && *version == snapshot_config_.store->Version()) {
             return absl::OkStatus();
         }
         const std::string recorded =
@@ -692,7 +721,7 @@ class QemuVmOperations : public VmOperations {
         return absl::FailedPreconditionError(
                 absl::StrCat("Cannot load snapshot '", name,
                              "': it is incompatible with this emulator (snapshot version ",
-                             recorded, ", expected ", snapshot_store_->Version(),
+                             recorded, ", expected ", snapshot_config_.store->Version(),
                              "). Delete it with DeleteSnapshot and save a new one."));
     }
 
@@ -747,11 +776,15 @@ class QemuVmOperations : public VmOperations {
         return qemu_loop_->PostAndWait(std::forward<F>(fn));
     }
 
-    static void OnVmChangeState(void* opaque, bool /*running*/, RunState state) {
+    static void OnVmChangeState(void* opaque, bool running, RunState state) {
         auto* self = static_cast<QemuVmOperations*>(opaque);
         // On the loop thread the dispatcher would run the subscribers inline, under the BQL.
         DCHECK(!self->event_loop_->IsOnLoopThread())
                 << "Run state changed on the event loop thread";
+        if (running || state == RUN_STATE_RUNNING) {
+            absl::MutexLock lock(&self->progress_mutex_);
+            self->vm_has_run_ = true;
+        }
         self->RunStateEvents().FireEvent(static_cast<EmuRunState>(state));
     }
 
@@ -770,6 +803,7 @@ class QemuVmOperations : public VmOperations {
             self->RemoveIncompatibleSnapshotsBeforeSave(progress.snapshot_id);
         }
         self->RecordCompletedSave(progress);
+        ExternalSnapshotAction external_action;
         bool should_forward = true;
         absl::Duration flush_delay = absl::ZeroDuration();
         bool should_schedule_flush = false;
@@ -779,6 +813,7 @@ class QemuVmOperations : public VmOperations {
         bool end_thp_guard = false;
         {
             absl::MutexLock lock(&self->progress_mutex_);
+            external_action = self->NoteExternalSnapshotProgressLocked(progress);
             self->cached_progress_ = progress;
             self->UpdateLoadedSnapshotLocked(progress);
             self->snapshot_watchdog_saw_qemu_progress_ = true;
@@ -844,11 +879,86 @@ class QemuVmOperations : public VmOperations {
         } else if (unregister_watchdog) {
             self->hang_detector_->RemovePredicate(kSnapshotWatchdogName);
         }
+        self->HandleExternalSnapshotProgress(progress, external_action);
         if (should_schedule_flush && self->transfer_flush_timer_) {
             self->transfer_flush_timer_->Schedule(flush_delay);
         }
         if (should_forward) {
             self->SnapshotEvents().FireEvent(progress);
+        }
+    }
+
+    ExternalSnapshotAction NoteExternalSnapshotProgressLocked(const SnapshotProgress& progress)
+            ABSL_EXCLUSIVE_LOCKS_REQUIRED(progress_mutex_) {
+        ExternalSnapshotAction action;
+        action.is_external = (snapshot_watchdog_owner_ != SnapshotWatchdogOwner::kVmOperations);
+        if (!action.is_external) {
+            return action;
+        }
+        const bool is_terminal = progress.phase == SnapshotPhase::Completed ||
+                                 progress.phase == SnapshotPhase::Failed;
+        if (progress.operation == SnapshotOperationType::Save) {
+            if (progress.phase == SnapshotPhase::Preparing) {
+                external_save_low_disk_ = false;
+                action.check_save_disk_space = true;
+            } else if (is_terminal) {
+                action.save_had_low_disk = external_save_low_disk_;
+                external_save_low_disk_ = false;
+            }
+        } else if (progress.operation == SnapshotOperationType::Load) {
+            if (progress.phase == SnapshotPhase::Preparing) {
+                external_load_is_startup_ = !vm_has_run_ && !startup_load_attempted_ &&
+                                            ::runstate_get() == ::RUN_STATE_PRELAUNCH;
+                if (external_load_is_startup_) {
+                    startup_load_attempted_ = true;
+                }
+            } else if (is_terminal) {
+                action.load_is_startup = external_load_is_startup_;
+                external_load_is_startup_ = false;
+            }
+        }
+        return action;
+    }
+
+    void HandleExternalSnapshotProgress(const SnapshotProgress& progress,
+                                        const ExternalSnapshotAction& action)
+            ABSL_LOCKS_EXCLUDED(progress_mutex_) {
+        if (!action.is_external) {
+            return;
+        }
+        if (action.check_save_disk_space && HasLowDiskSpaceForSnapshotSave()) {
+            absl::MutexLock lock(&progress_mutex_);
+            if (snapshot_watchdog_owner_ == SnapshotWatchdogOwner::kQemu) {
+                external_save_low_disk_ = true;
+            }
+        }
+        if (progress.phase != SnapshotPhase::Failed) {
+            return;
+        }
+        const std::string_view target = progress.snapshot_id.empty()
+                                                ? std::string_view("<unnamed>")
+                                                : std::string_view(progress.snapshot_id);
+        if (progress.operation == SnapshotOperationType::Save) {
+            const bool low_disk = action.save_had_low_disk || HasLowDiskSpaceForSnapshotSave();
+            CleanupFailedExternalSave(progress);
+            if (low_disk) {
+                USER_MESSAGE(WARNING) << "Unable to save snapshot: Not enough disk space. Please "
+                                         "free up some space and try again.";
+            } else {
+                USER_MESSAGE(WARNING) << "The emulator was unable to save snapshot '" << target
+                                      << "' and will now erase it.";
+            }
+        } else if (progress.operation == SnapshotOperationType::Load) {
+            // Startup -loadvm runs once in RUN_STATE_PRELAUNCH before the VM has ever started and
+            // falls back to a cold boot on failure. Runtime HMP loadvm runs after startup (or from
+            // RUN_STATE_PAUSED / RUN_STATE_RESTORE_VM) and does not cold-boot on failure.
+            if (action.load_is_startup) {
+                USER_MESSAGE(WARNING)
+                        << "The saved emulator state could not be loaded, performing a cold "
+                           "boot.";
+            } else {
+                USER_MESSAGE(ERROR) << "Failed to load snapshot '" << target << "'.";
+            }
         }
     }
 
@@ -910,8 +1020,9 @@ class QemuVmOperations : public VmOperations {
     // Prepare()) and was removed, recreates an empty directory for device
     // writers.
     void RemoveIncompatibleSnapshotsBeforeSave(std::string_view snapshot_id) {
-        const bool target_existed = !snapshot_id.empty() && snapshot_store_->Exists(snapshot_id);
-        if (const absl::Status s = snapshot_store_->RemoveIncompatibleSnapshots(); !s.ok()) {
+        const bool target_existed =
+                !snapshot_id.empty() && snapshot_config_.store->Exists(snapshot_id);
+        if (const absl::Status s = snapshot_config_.store->RemoveIncompatibleSnapshots(); !s.ok()) {
             const std::string_view name =
                     snapshot_id.empty() ? std::string_view("<unnamed>") : snapshot_id;
             LOG(WARNING) << "Failed to remove incompatible snapshot directories before saving "
@@ -920,8 +1031,8 @@ class QemuVmOperations : public VmOperations {
                          << ". Continuing snapshot save; delete old snapshot directories manually "
                             "to reclaim disk space.";
         }
-        if (target_existed && !snapshot_store_->Exists(snapshot_id)) {
-            if (const absl::Status s = snapshot_store_->Prepare(snapshot_id); !s.ok()) {
+        if (target_existed && !snapshot_config_.store->Exists(snapshot_id)) {
+            if (const absl::Status s = snapshot_config_.store->Prepare(snapshot_id); !s.ok()) {
                 LOG(WARNING) << "Failed to recreate snapshot directory for '" << snapshot_id
                              << "' after cleanup: " << s
                              << ". Continuing snapshot save; verify the AVD snapshots directory is "
@@ -934,8 +1045,9 @@ class QemuVmOperations : public VmOperations {
     // of SaveSnapshot() and the exit-time save of the launcher's -savevm, which
     // does not go through VmOperations. Runs on the QEMU main thread with the BQL
     // held, the only thread still available at exit; writing version.txt is a
-    // few bytes. Together with RemoveIncompatibleSnapshotsBeforeSave(), these
-    // are the only SnapshotStore operations done under the BQL. Writing it
+    // few bytes. Together with RemoveIncompatibleSnapshotsBeforeSave() and
+    // CleanupFailedExternalSave(), these are the only SnapshotStore operations
+    // done under the BQL. Writing it
     // only now, rather than when the launcher starts, means a crash before the
     // save cannot leave a version file next to stale or missing qcow2 state.
     void RecordCompletedSave(const SnapshotProgress& progress) {
@@ -943,11 +1055,27 @@ class QemuVmOperations : public VmOperations {
             progress.phase != SnapshotPhase::Completed || progress.snapshot_id.empty()) {
             return;
         }
-        if (const absl::Status s = snapshot_store_->WriteVersion(progress.snapshot_id); !s.ok()) {
+        if (const absl::Status s = snapshot_config_.store->WriteVersion(progress.snapshot_id);
+            !s.ok()) {
             LOG(WARNING) << "Snapshot '" << progress.snapshot_id
                          << "' was saved but its version could not be recorded; it will not be "
                             "loadable: "
                          << s;
+        }
+    }
+
+    // Erases stale <avd>/snapshots/<name>/ metadata when a save run outside
+    // VmOperations (-savevm at exit or HMP savevm) fails after QEMU's
+    // save_snapshot() already removed any previous qcow2 snapshot of the same
+    // name, so the next launch cold-boots cleanly instead of attempting a
+    // doomed -loadvm.
+    void CleanupFailedExternalSave(const SnapshotProgress& progress) {
+        if (!CheckSnapshotName(progress.snapshot_id).ok()) {
+            return;
+        }
+        if (const absl::Status s = snapshot_config_.store->Remove(progress.snapshot_id); !s.ok()) {
+            LOG(WARNING) << "Failed to clean up snapshot '" << progress.snapshot_id
+                         << "' after failed save: " << s;
         }
     }
 
@@ -981,8 +1109,7 @@ class QemuVmOperations : public VmOperations {
 
     ::goldfish::async::EventLoop* const event_loop_;
     ::goldfish::async::EventLoop* const qemu_loop_;
-    const std::unique_ptr<::goldfish::snapshot::SnapshotStore> snapshot_store_;
-    const bool snapshots_enabled_;
+    const QemuSnapshotConfig snapshot_config_;
     ::android::crashreport::HangDetector* const hang_detector_;
     absl::Clock& clock_;
     ::goldfish::async::EventLoop::ScopedTimer transfer_flush_timer_;
@@ -995,10 +1122,14 @@ class QemuVmOperations : public VmOperations {
     std::string loaded_snapshot_ ABSL_GUARDED_BY(progress_mutex_);
     SnapshotProgress snapshot_watchdog_initial_progress_ ABSL_GUARDED_BY(progress_mutex_);
     SnapshotProgress snapshot_watchdog_last_progress_ ABSL_GUARDED_BY(progress_mutex_);
-    bool snapshot_watchdog_saw_qemu_progress_ ABSL_GUARDED_BY(progress_mutex_){false};
+    absl::Time last_forwarded_transfer_time_ ABSL_GUARDED_BY(progress_mutex_){absl::InfinitePast()};
     SnapshotWatchdogOwner snapshot_watchdog_owner_ ABSL_GUARDED_BY(progress_mutex_){
         SnapshotWatchdogOwner::kNone};
-    absl::Time last_forwarded_transfer_time_ ABSL_GUARDED_BY(progress_mutex_){absl::InfinitePast()};
+    bool snapshot_watchdog_saw_qemu_progress_ ABSL_GUARDED_BY(progress_mutex_){false};
+    bool external_save_low_disk_ ABSL_GUARDED_BY(progress_mutex_){false};
+    bool vm_has_run_ ABSL_GUARDED_BY(progress_mutex_){false};
+    bool startup_load_attempted_ ABSL_GUARDED_BY(progress_mutex_){false};
+    bool external_load_is_startup_ ABSL_GUARDED_BY(progress_mutex_){false};
     bool transfer_flush_pending_ ABSL_GUARDED_BY(progress_mutex_){false};
     bool snapshot_thp_in_flight_ ABSL_GUARDED_BY(progress_mutex_){false};
     SnapshotThpGuard thp_guard_;

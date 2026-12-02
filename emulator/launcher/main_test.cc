@@ -31,7 +31,6 @@
 #include "absl/base/log_severity.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/log/globals.h"
-#include "absl/log/scoped_mock_log.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
@@ -328,32 +327,21 @@ TEST_F(MainTest, WindowedModeFailsBeforeAvdLookupWhenAndroidCliIsMissing) {
     std::error_code ec;
     ASSERT_TRUE(fs::remove(android_cli_binary_, ec)) << ec.message();
 
-    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
-    EXPECT_CALL(log, Log(absl::LogSeverity::kError, ::testing::_,
-                         AllOf(HasSubstr("Android CLI launcher binary is missing"),
-                               HasSubstr("-no-window"))))
-            .Times(1);
-    log.StartCapturingLogs();
-
     const MainResult res = InvokeRunMain({"-no-metrics", "@missing_avd"});
-    log.StopCapturingLogs();
 
     EXPECT_EQ(res.exit_code, 1);
+    EXPECT_THAT(res.studio_fatal_message, AllOf(HasSubstr("Android CLI launcher binary is missing"),
+                                                HasSubstr("-no-window")));
     EXPECT_FALSE(android::base::file::exists(user_dir_ / "userid"));
 }
 
 TEST_F(MainTest, WindowedModeFailsBeforeAvdLookupWhenNoGrpcIsSet) {
-    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
-    EXPECT_CALL(log, Log(absl::LogSeverity::kError, ::testing::_,
-                         AllOf(HasSubstr("Cannot launch Android Device Hub with '-no-grpc'"),
-                               HasSubstr("-no-window"))))
-            .Times(1);
-    log.StartCapturingLogs();
-
     const MainResult res = InvokeRunMain({"-no-grpc", "-no-metrics", "@missing_avd"});
-    log.StopCapturingLogs();
 
     EXPECT_EQ(res.exit_code, 1);
+    EXPECT_THAT(res.studio_fatal_message,
+                AllOf(HasSubstr("Cannot launch Android Device Hub with '-no-grpc'"),
+                      HasSubstr("-no-window")));
     EXPECT_FALSE(android::base::file::exists(user_dir_ / "userid"));
 }
 
@@ -361,21 +349,12 @@ TEST_F(MainTest, QtHideWindowSkipsAndroidCliAndNoGrpcChecks) {
     std::error_code ec;
     ASSERT_TRUE(fs::remove(android_cli_binary_, ec)) << ec.message();
 
-    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
-    EXPECT_CALL(log, Log(absl::LogSeverity::kError, ::testing::_,
-                         HasSubstr("Android CLI launcher binary is missing")))
-            .Times(0);
-    EXPECT_CALL(log, Log(absl::LogSeverity::kError, ::testing::_,
-                         HasSubstr("Cannot launch Android Device Hub with '-no-grpc'")))
-            .Times(0);
-    log.StartCapturingLogs();
-
     const MainResult res =
             InvokeRunMain({"-qt-hide-window", "-no-grpc", "-no-metrics", "@missing_avd"});
-    log.StopCapturingLogs();
 
     // Fails later on AVD lookup after persisting userid, proving prelaunch UI checks were skipped.
     EXPECT_EQ(res.exit_code, 1);
+    EXPECT_THAT(res.studio_fatal_message, HasSubstr("Unknown AVD name [missing_avd]"));
     EXPECT_TRUE(android::base::file::exists(user_dir_ / "userid"));
 }
 
@@ -384,43 +363,198 @@ TEST_F(MainTest, TagFlagDoesNotSuppressDeviceHubChecks) {
     ASSERT_TRUE(fs::remove(android_cli_binary_, ec)) << ec.message();
 
     {
-        absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
-        EXPECT_CALL(log, Log(absl::LogSeverity::kError, ::testing::_,
-                             AllOf(HasSubstr("Android CLI launcher binary is missing"),
-                                   HasSubstr("-no-window"))))
-                .Times(1);
-        log.StartCapturingLogs();
-
         const MainResult windowed_res = InvokeRunMain(
                 {"-tag", "Studio", "-tag", "experimental", "-no-metrics", "@missing_avd"});
-        log.StopCapturingLogs();
 
         EXPECT_EQ(windowed_res.exit_code, 1);
+        EXPECT_THAT(windowed_res.studio_fatal_message,
+                    AllOf(HasSubstr("Android CLI launcher binary is missing"),
+                          HasSubstr("-no-window")));
         EXPECT_FALSE(android::base::file::exists(user_dir_ / "userid"));
     }
 
     // Putting repeated -tag <value> before -no-window proves all pairs are consumed without
     // halting option parsing, while -no-window skips Device Hub checks and reaches AVD lookup.
     {
-        absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
-        EXPECT_CALL(log, Log(absl::LogSeverity::kError, ::testing::_,
-                             HasSubstr("Android CLI launcher binary is missing")))
-                .Times(0);
-        EXPECT_CALL(log, Log(absl::LogSeverity::kError, ::testing::_, HasSubstr("unknown option")))
-                .Times(0);
-        EXPECT_CALL(log, Log(absl::LogSeverity::kError, ::testing::_,
-                             HasSubstr("Unknown AVD name [missing_avd]")))
-                .Times(1);
-        log.StartCapturingLogs();
-
         const MainResult headless_res =
                 InvokeRunMain({"-tag", "Studio", "-tag", "experimental", "-no-window",
                                "-no-metrics", "@missing_avd"});
-        log.StopCapturingLogs();
 
         EXPECT_EQ(headless_res.exit_code, 1);
+        EXPECT_THAT(headless_res.studio_fatal_message, HasSubstr("Unknown AVD name [missing_avd]"));
         EXPECT_TRUE(android::base::file::exists(user_dir_ / "userid"));
     }
+}
+
+TEST_F(MainTest, InvalidCommandLineOptionPopulatesStudioFatalMessage) {
+    // Missing parameter after -debug or a value option causes android_parse_options() to fail.
+    {
+        const MainResult res = InvokeRunMain({"-debug"});
+        EXPECT_EQ(res.exit_code, 1);
+        EXPECT_THAT(res.studio_fatal_message, HasSubstr("-debug must be followed by tags"));
+    }
+    {
+        const MainResult res = InvokeRunMain({"-avd"});
+        EXPECT_EQ(res.exit_code, 1);
+        EXPECT_THAT(res.studio_fatal_message, HasSubstr("-avd must be followed by parameter"));
+    }
+}
+
+TEST_F(MainTest, NoGrpcWithoutNoWindowPopulatesStudioFatalMessage) {
+    const MainResult res = InvokeRunMain({"-no-metrics", "-no-grpc", "@Pixel_9"});
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_THAT(res.studio_fatal_message,
+                AllOf(HasSubstr("Cannot launch Android Device Hub with '-no-grpc'"),
+                      HasSubstr("-no-window")));
+}
+
+TEST_F(MainTest, MissingEmulatorPathsPopulatesStudioFatalMessage) {
+    android::base::System::SetEnvironmentVariable("ANDROID_EMULATOR_LAUNCHER_DIR",
+                                                  (tmp_->Path() / "missing_launcher_dir").string());
+    const MainResult res = InvokeRunMain({"-no-window", "@Pixel_9"});
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_THAT(res.studio_fatal_message, HasSubstr("Failed to resolve emulator paths:"));
+}
+
+TEST_F(MainTest, MissingAndroidCliWithoutNoWindowPopulatesStudioFatalMessage) {
+    // Replace the Android CLI launcher binary with a zero-byte placeholder.
+    WriteToFile(android_cli_binary_, "");
+
+    const MainResult res = InvokeRunMain({"-no-metrics", "@Pixel_9"});
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_THAT(res.studio_fatal_message, AllOf(HasSubstr("Android CLI launcher binary is missing"),
+                                                HasSubstr("-no-window")));
+}
+
+TEST_F(MainTest, ReadOnlyWithWipeDataPopulatesStudioFatalMessage) {
+    CreateLegacyAvd("Pixel_9", /*api_level=*/37);
+    sys_->EnvSet("AEMU_NO_TRAMPOLINE", "1");
+    const MainResult res =
+            InvokeRunMain({"-no-window", "-no-metrics", "-read-only", "-wipe-data", "@Pixel_9"});
+    sys_->EnvSet("AEMU_NO_TRAMPOLINE", "");
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_THAT(res.studio_fatal_message,
+                HasSubstr("-read-only and -wipe-data cannot be used together"));
+}
+
+TEST_F(MainTest, NoAvdSpecifiedPopulatesStudioFatalMessage) {
+    const MainResult res = InvokeRunMain({"-no-window", "-no-metrics"});
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_THAT(res.studio_fatal_message, HasSubstr("No AVD specified"));
+}
+
+TEST_F(MainTest, MissingProductOutPopulatesStudioFatalMessage) {
+    const fs::path missing_out = tmp_->Path() / "out_测试_🚀_é_missing";
+    sys_->EnvSet("ANDROID_PRODUCT_OUT", missing_out.string());
+
+    const MainResult res = InvokeRunMain({"-no-window", "-no-metrics"});
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_THAT(res.studio_fatal_message,
+                AllOf(HasSubstr("ANDROID_PRODUCT_OUT specified but does not exist:"),
+                      HasSubstr(missing_out.string())));
+}
+
+TEST_F(MainTest, ProductOutRegularFilePopulatesStudioFatalMessage) {
+    const fs::path file_out = tmp_->Path() / "out_测试_🚀_é_file";
+    WriteToFile(file_out, "not a dir");
+    sys_->EnvSet("ANDROID_PRODUCT_OUT", file_out.string());
+
+    const MainResult res = InvokeRunMain({"-no-window", "-no-metrics"});
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_THAT(res.studio_fatal_message,
+                AllOf(HasSubstr("ANDROID_PRODUCT_OUT is not a directory:"),
+                      HasSubstr(file_out.string())));
+}
+
+TEST_F(MainTest, MissingDatadirPopulatesStudioFatalMessage) {
+    const fs::path missing_datadir = tmp_->Path() / "datadir_测试_🚀_é_missing";
+    const MainResult res = InvokeRunMain(
+            {"-no-window", "-no-metrics", "-avd", "Pixel_9", "-datadir", missing_datadir.string()});
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_THAT(res.studio_fatal_message, AllOf(HasSubstr("-datadir specified does not exist:"),
+                                                HasSubstr(missing_datadir.string())));
+}
+
+TEST_F(MainTest, DatadirRegularFilePopulatesStudioFatalMessage) {
+    const fs::path file_datadir = tmp_->Path() / "datadir_测试_🚀_é_file";
+    WriteToFile(file_datadir, "not a dir");
+
+    const MainResult res = InvokeRunMain(
+            {"-no-window", "-no-metrics", "-avd", "Pixel_9", "-datadir", file_datadir.string()});
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_THAT(res.studio_fatal_message, AllOf(HasSubstr("-datadir specified is not a directory:"),
+                                                HasSubstr(file_datadir.string())));
+}
+
+TEST_F(MainTest, MissingDatadirWithReadOnlyPopulatesStudioFatalMessage) {
+    const fs::path missing_datadir = tmp_->Path() / "datadir_测试_🚀_é_ro_missing";
+    const MainResult res = InvokeRunMain({"-no-window", "-no-metrics", "-read-only", "-avd",
+                                          "Pixel_9", "-datadir", missing_datadir.string()});
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_THAT(res.studio_fatal_message, AllOf(HasSubstr("-datadir specified does not exist:"),
+                                                HasSubstr(missing_datadir.string())));
+}
+
+TEST_F(MainTest, ReadOnlyHonorsDatadirAsBaseContentDirectory) {
+    CreateLegacyAvd("ro_datadir_avd", /*api_level=*/37);
+    sys_->EnvSet("AEMU_NO_TRAMPOLINE", "1");
+
+    const fs::path custom_datadir = tmp_->Path() / "datadir_测试_🚀_é_ro";
+    ASSERT_OK(android::base::file::mkdir_recursive(custom_datadir, 0755));
+
+    // Reaching RunLauncher's -port validation acquires the shared multiinstance.lock in the
+    // resolved content directory, proving -read-only honors -datadir rather than the default AVD
+    // directory.
+    const MainResult res =
+            InvokeRunMain({"-no-window", "-no-metrics", "-gpu", "swiftshader_indirect", "-accel",
+                           "off", "-read-only", "-datadir", custom_datadir.string(), "-port",
+                           "not_a_port", "@ro_datadir_avd"});
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_THAT(res.studio_fatal_message,
+                HasSubstr("Failed to parse serial port number from -port not_a_port"));
+    EXPECT_TRUE(android::base::file::exists(custom_datadir / "multiinstance.lock"));
+    EXPECT_FALSE(
+            android::base::file::exists(avd_root_ / "ro_datadir_avd.avd" / "multiinstance.lock"));
+}
+
+TEST_F(MainTest, UnknownAvdNamePopulatesStudioFatalMessage) {
+    const MainResult res = InvokeRunMain({"-no-window", "-no-metrics", "@missing_avd"});
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_THAT(res.studio_fatal_message,
+                AllOf(HasSubstr("Unknown AVD name [missing_avd]"), HasSubstr("-list-avds")));
+}
+
+TEST_F(MainTest, MissingLegacyTrampolineBinaryPopulatesStudioFatalMessage) {
+    CreateLegacyAvd("legacy_api_23", /*api_level=*/23);
+
+    const MainResult res = InvokeRunMain({"-no-window", "-no-metrics", "@legacy_api_23"});
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_THAT(res.studio_fatal_message, AllOf(HasSubstr("Legacy emulator binary not found at"),
+                                                HasSubstr("sdkmanager --install emulator")));
+}
+
+TEST_F(MainTest, AvdLoadFailureWithoutTrampolinePopulatesStudioFatalMessage) {
+    const fs::path broken_dir = avd_root_ / "broken_avd.avd";
+    ASSERT_OK(android::base::file::mkdir_recursive(broken_dir, 0755));
+    WriteToFile(avd_root_ / "broken_avd.ini", absl::StrCat("path=", broken_dir.string()));
+    WriteToFile(broken_dir / "config.ini", "target=android-36\nimage.sysdir.1=missing_sysimg");
+    sys_->EnvSet("AEMU_NO_TRAMPOLINE", "1");
+
+    const MainResult res = InvokeRunMain({"-no-window", "-no-metrics", "@broken_avd"});
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_THAT(res.studio_fatal_message, HasSubstr("AVD loading failed:"));
+}
+
+TEST_F(MainTest, RunLauncherFailurePopulatesStudioFatalMessage) {
+    CreateLegacyAvd("launcher_fail_avd", /*api_level=*/37);
+    sys_->EnvSet("AEMU_NO_TRAMPOLINE", "1");
+
+    const MainResult res =
+            InvokeRunMain({"-no-window", "-no-metrics", "-gpu", "swiftshader_indirect", "-port",
+                           "not_a_port", "@launcher_fail_avd"});
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_THAT(res.studio_fatal_message,
+                HasSubstr("Failed to parse serial port number from -port not_a_port"));
 }
 
 }  // namespace

@@ -15,11 +15,34 @@
 #include "android/base/studio_log_sink.h"
 
 #include <iostream>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "absl/base/no_destructor.h"
+#include "absl/strings/ascii.h"
+#include "absl/strings/str_join.h"
+#include "absl/strings/str_split.h"
 
 namespace android::base {
+namespace {
+
+// Android Studio's EmulatorProcessHandler parses console output line-by-line
+// and only associates text following `FATAL        | ` on that single line with
+// the fatal notification balloon. Collapse embedded newlines so multi-line
+// Status messages remain intact in Studio's UI.
+std::string SanitizeSingleLineMessage(std::string_view message) {
+    std::vector<std::string_view> lines;
+    for (std::string_view line : absl::StrSplit(message, '\n')) {
+        line = absl::StripAsciiWhitespace(line);
+        if (!line.empty()) {
+            lines.push_back(line);
+        }
+    }
+    return absl::StrJoin(lines, " ");
+}
+
+}  // namespace
 
 std::string_view StudioLogSink::TranslateSeverity(const absl::LogEntry& /*entry*/) const {
     return label_;
@@ -46,7 +69,7 @@ StudioLogSink* StudioFatalSink() {
 }
 
 [[noreturn]] void ExitWithStudioFatalMessage(std::string_view message) {
-    ABSL_LOG(QFATAL).ToSinkOnly(StudioFatalSink()) << message;
+    ABSL_LOG(QFATAL).ToSinkOnly(StudioFatalSink()) << SanitizeSingleLineMessage(message);
 }
 
 void SetStudioLogStreamForTesting(std::ostream* stream) {
