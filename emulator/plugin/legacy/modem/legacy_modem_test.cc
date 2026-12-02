@@ -278,6 +278,7 @@ TEST(LegacyModemTest, LogsMilestonesOncePerConnectionAndResetsOnReconnect) {
     EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, _, HasSubstr("radio powered on"))).Times(2);
     EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, _, HasSubstr("IMSI read"))).Times(2);
     EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, _, HasSubstr("registration answered"))).Times(2);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, _, HasSubstr("data call active"))).Times(2);
     log.StartCapturingLogs();
 
     modem.ProcessCommand("ATE0Q0V1");
@@ -290,6 +291,10 @@ TEST(LegacyModemTest, LogsMilestonesOncePerConnectionAndResetsOnReconnect) {
               std::optional<std::string>("+CREG: 2,1, \"0003\", \"005b\"\rOK"));
     EXPECT_EQ(modem.ProcessCommand("AT+CGREG?"),
               std::optional<std::string>("+CGREG: 2,1,\"0003\",\"005b\",\"000e\"\rOK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+CGDCONT=1,\"IP\",\"internet\",,0,0"),
+              std::optional<std::string>("OK"));
+    EXPECT_EQ(modem.ProcessCommand("ATD*99***1#"), std::optional<std::string>("OK"));
+    EXPECT_EQ(modem.ProcessCommand("ATD*99***1#"), std::optional<std::string>("OK"));
 
     // Registering a new sink (guest reconnect) resets per-connection milestones.
     const uint64_t sink_id = modem.RegisterUnsolicitedSink([](const std::string_view /*msg*/) {});
@@ -298,7 +303,24 @@ TEST(LegacyModemTest, LogsMilestonesOncePerConnectionAndResetsOnReconnect) {
     EXPECT_EQ(modem.ProcessCommand("AT+CIMI"), std::optional<std::string>("310260000000000\rOK"));
     EXPECT_EQ(modem.ProcessCommand("AT+CGREG?"),
               std::optional<std::string>("+CGREG: 2,1,\"0003\",\"005b\",\"000e\"\rOK"));
+    EXPECT_EQ(modem.ProcessCommand("ATD*99***1#"), std::optional<std::string>("OK"));
     modem.UnregisterUnsolicitedSink(sink_id);
+}
+
+TEST(LegacyModemTest, DataCallMilestoneNeedsAnActiveContext) {
+    absl::SimulatedClock clock(FixedTimeUtc(2026, 12, 1, 16, 16, 26));
+    LegacyModem modem(MakeDeterministicConfig(clock, "", absl::UTCTimeZone()));
+
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, _, HasSubstr("data call active"))).Times(0);
+    log.StartCapturingLogs();
+
+    // The RIL dials even when its AT+CGDCONT= was refused. The dial is accepted, but no
+    // context is active, so the log must not claim a data call.
+    EXPECT_EQ(modem.ProcessCommand("AT+CGDCONT=1,\"IP\",\"bad\"apn\",,0,0"),
+              std::optional<std::string>("ERROR: BAD COMMAND"));
+    EXPECT_EQ(modem.ProcessCommand("ATD*99***1#"), std::optional<std::string>("OK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+CGACT?"), std::optional<std::string>("OK"));
 }
 
 TEST(LegacyModemTest, DispatchesSimAndLogicalChannelCommands) {
@@ -435,6 +457,46 @@ TEST(LegacyModemTest, InitAfterSnapshotLoadSkipsTimeUpdateOnceWhenSnapshotUpdate
     EXPECT_EQ(modem.ProcessCommand("AT+CSQ"),
               std::optional<std::string>("%CTZV: 26/12/01:16:28:41+0:0:America!Los_Angeles\r"
                                          "+CSQ: 12,4,90,120,80,120,4,90,100,10,30,7,200\rOK"));
+}
+
+TEST(LegacyModemTest, DispatchesDataCommandsAndPiggybacksPhysicalChannelConfigs) {
+    absl::SimulatedClock clock(FixedTimeUtc(2026, 12, 1, 16, 16, 26));
+    LegacyModemConfig config = MakeDeterministicConfig(clock, "UTC", absl::UTCTimeZone());
+    config.legacy_wifi = false;
+    LegacyModem modem(std::move(config));
+
+    // Consume initial NITZ via +CMGF=0 so +CSQ output reflects %CGFPCCFG cleanly.
+    EXPECT_EQ(modem.ProcessCommand("AT+CMGF=0"),
+              std::optional<std::string>("%CTZV: 26/12/01:16:16:26+0:0:UTC\rOK"));
+    EXPECT_EQ(modem.ProcessCommand("AT%CGFPCCFG=1"), std::optional<std::string>("OK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+CGDCONT=1,\"IP\",\"internet\",,0,0"),
+              std::optional<std::string>("OK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+CGQREQ=1"), std::optional<std::string>("OK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+CGQMIN=1"), std::optional<std::string>("OK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+CGACT=1,0"), std::optional<std::string>("OK"));
+    EXPECT_EQ(modem.ProcessCommand("ATD*99***1#"), std::optional<std::string>("OK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+CGACT?"), std::optional<std::string>("+CGACT: 1,1\rOK"));
+    EXPECT_EQ(
+            modem.ProcessCommand("AT+CGDCONT?"),
+            std::optional<std::string>("+CGDCONT: 1,\"IP\",\"internet\",\"10.0.2.15/24\",0,0\rOK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+CSQ"),
+              std::optional<std::string>("%CGFPCCFG: 1,5000,14,0,1\r%CGFPCCFG: 2,5000,14,0,1\r"
+                                         "+CSQ: 12,4,90,120,80,120,4,90,100,10,30,7,200\rOK"));
+
+    // Disabling %CGFPCCFG omits physical channel config lines on subsequent +CSQ queries.
+    EXPECT_EQ(modem.ProcessCommand("AT%CGFPCCFG=0"), std::optional<std::string>("OK"));
+    EXPECT_EQ(modem.ProcessCommand("AT+CSQ"),
+              std::optional<std::string>("+CSQ: 12,4,90,120,80,120,4,90,100,10,30,7,200\rOK"));
+
+    // Legacy WiFi mode returns 192.168.200.2/24 in +CGDCONT?.
+    LegacyModemConfig wifi_cfg = MakeDeterministicConfig(clock, "UTC", absl::UTCTimeZone());
+    wifi_cfg.legacy_wifi = true;
+    LegacyModem wifi_modem(std::move(wifi_cfg));
+    EXPECT_EQ(wifi_modem.ProcessCommand("AT+CGDCONT=1,\"IP\",\"internet\",,0,0"),
+              std::optional<std::string>("OK"));
+    EXPECT_EQ(wifi_modem.ProcessCommand("AT+CGDCONT?"),
+              std::optional<std::string>(
+                      "+CGDCONT: 1,\"IP\",\"internet\",\"192.168.200.2/24\",0,0\rOK"));
 }
 
 TEST(LegacyModemTest, ConcurrentCommandsAndUnsolicitedUpdatesAreThreadSafe) {

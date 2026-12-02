@@ -28,6 +28,7 @@
 
 namespace goldfish::legacy {
 
+class DataContexts;
 class NetworkState;
 class SimCard;
 
@@ -71,6 +72,9 @@ struct LegacyModemConfig {
     int base_port = 5554;
     /// Whether a SIM card is inserted initially.
     bool sim_present = true;
+    /// Whether legacy guest WiFi (`qemu.wifi=1`) is enabled; selects
+    /// `192.168.200.2/24` instead of `10.0.2.15/24` in `+CGDCONT?`.
+    bool legacy_wifi = false;
     /// Whether the guest gets the time (NITZ `%CTZV:`) when its RIL initializes
     /// the modem again after a snapshot load; see `OnSnapshotLoaded()`.
     bool snapshot_update_time = true;
@@ -203,6 +207,7 @@ class LegacyModem final {
     std::shared_ptr<const UnsolicitedSink> active_sink_ ABSL_GUARDED_BY(mu_);
     std::unique_ptr<SimCard> sim_card_ ABSL_GUARDED_BY(mu_);
     std::unique_ptr<NetworkState> network_state_ ABSL_GUARDED_BY(mu_);
+    std::unique_ptr<DataContexts> data_contexts_ ABSL_GUARDED_BY(mu_);
     std::string escaped_timezone_ ABSL_GUARDED_BY(mu_);
     /// Zone whose offset NITZ reports; nullopt for the host's own zone as the C
     /// runtime sees it.

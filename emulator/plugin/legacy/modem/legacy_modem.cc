@@ -31,6 +31,7 @@
 #include "absl/time/clock_interface.h"
 #include "absl/time/time.h"
 
+#include "data_contexts.h"
 #include "network_state.h"
 #include "sim_card.h"
 
@@ -156,6 +157,7 @@ LegacyModem::LegacyModem(LegacyModemConfig config)
         : clock_(config.clock)
         , sim_card_(std::make_unique<SimCard>(config.sim_present, config.base_port))
         , network_state_(std::make_unique<NetworkState>())
+        , data_contexts_(std::make_unique<DataContexts>(config.legacy_wifi))
         , escaped_timezone_(EscapeZoneinfoForNitz(config.timezone))
         , time_zone_(ResolveTimeZone(config))
         , snapshot_update_time_(config.snapshot_update_time) {}
@@ -346,8 +348,30 @@ std::optional<std::string> LegacyModem::DispatchCommandLocked(const std::string_
             nitz.has_value()) {
             absl::StrAppend(&out, *nitz, "\r");
         }
+        if (phys_channel_cfg_enabled_) {
+            absl::StrAppend(
+                    &out, data_contexts_->FormatPhysicalChannelConfigs(
+                                  network_state_->EffectiveDataNetwork(phys_channel_cfg_enabled_)));
+        }
         absl::StrAppend(&out, network_state_->FormatSignalStrengthLine(), "\rOK");
         return out;
+    }
+    if (absl::StartsWith(cmd, "+CGDCONT")) {
+        return data_contexts_->HandleDefineContext(cmd.substr(8U));
+    }
+    if (absl::StartsWith(cmd, "+CGACT")) {
+        return data_contexts_->HandleActivateContext(cmd.substr(6U));
+    }
+    if (absl::StartsWith(cmd, "+CGQREQ=") || absl::StartsWith(cmd, "+CGQMIN=")) {
+        return std::string("OK");
+    }
+    if (absl::StartsWith(cmd, "D*99")) {
+        bool activated = false;
+        std::string resp = data_contexts_->HandleDataDial(cmd.substr(1U), &activated);
+        if (activated) {
+            LogMilestoneLocked(ModemMilestone::kDataCallUp);
+        }
+        return resp;
     }
     if (std::optional<std::string> cdma = network_state_->HandleCdmaShim(cmd); cdma.has_value()) {
         return *cdma;

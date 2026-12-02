@@ -15,6 +15,24 @@ cc_library(
 )
 
 cc_library(
+    name = "data_contexts",
+    srcs = [
+        "data_contexts.cc",
+    ],
+    hdrs = [
+        "data_contexts.h",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":at_parse_utils",
+        ":network_state",
+        "//emulator/libs/parsing",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+    ],
+)
+
+cc_library(
     name = "sim_card",
     srcs = [
         "sim_card.cc",
@@ -62,6 +80,7 @@ cc_library(
         "include",
     ],
     deps = [
+        ":data_contexts",
         ":network_state",
         ":sim_card",
         "@abseil-cpp//absl/base:core_headers",
@@ -81,11 +100,13 @@ cc_test(
     size = "small",
     srcs = [
         "at_framer_test.cc",
+        "data_contexts_test.cc",
         "legacy_modem_test.cc",
         "network_state_test.cc",
         "sim_card_test.cc",
     ],
     deps = [
+        ":data_contexts",
         ":modem",
         ":network_state",
         ":sim_card",
@@ -106,6 +127,7 @@ cc_test(
 clang_tidy_test(
     name = "tidy",
     targets = [
+        ":data_contexts",
         ":modem",
         ":network_state",
         ":sim_card",
