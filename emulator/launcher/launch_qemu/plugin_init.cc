@@ -33,6 +33,7 @@ namespace {
 constexpr std::string_view kPassthroughLoggingAndCrashVars[] = {
     "AEMU_NO_LOG_SINK",
     android::crashreport::kEnableCrashReportingEnvVar,
+    android::crashreport::kUploadConsentEnvVar,
     "ANDROID_EMU_PERFETTO_TRACE",
     "ANDROID_TMP",
 };
