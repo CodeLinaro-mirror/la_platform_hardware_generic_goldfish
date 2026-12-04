@@ -325,6 +325,8 @@ cc_library(
         "//emulator/libs/system",
         "@abseil-cpp//absl/functional:function_ref",
         "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
     ],
 )
 

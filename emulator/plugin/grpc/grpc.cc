@@ -18,12 +18,17 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <system_error>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/random/random.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/escaping.h"
 
 #include "android/control/interceptor/breadcrumb_interceptor.h"
@@ -53,6 +58,7 @@
 #include "goldfish/async/qemu_event_loop.h"
 #include "goldfish/avd/avd_info.h"
 #include "goldfish/avd/global_event_loop.h"
+#include "goldfish/discovery/discovery_cmdline.h"
 #include "goldfish/discovery/emulator_advertisement.h"
 #include "goldfish/display/abstract_multi_display.h"
 #include "goldfish/file/file.h"
@@ -87,6 +93,8 @@ using namespace ::android::emulation::control;
 using ::android::goldfish::VmOperations;
 using ::goldfish::async::EventLoop;
 using ::goldfish::async::QemuEventLoop;
+using ::goldfish::discovery::BuildDiscoveryCmdline;
+using ::goldfish::discovery::DecodeCmdlineTags;
 using ::goldfish::discovery::EmulatorAdvertisement;
 using ::goldfish::discovery::EmulatorProperties;
 using ::goldfish::display::IMultiDisplay;
@@ -104,6 +112,7 @@ struct GrpcConfig {
     fs::path allow_list_path;
     fs::path discovery_path;
     fs::path launcher_dir;
+    std::vector<std::string> cmdline_tags;
     std::vector<std::string> custom_jwt_public_keys;
     bool enable_logging{false};
     bool enable_embedded{false};
@@ -227,6 +236,17 @@ bool IsLocalAddress(const std::string& addr) {
 void GrpcSetNetsimModem(Object* obj, bool v, Error** /*errp*/) {
     GrpcDev* grpc_device = GRPC_DEV(obj);
     grpc_device->config->netsim_modem = v;
+}
+
+void GrpcSetCmdlineTags(Object* obj, const char* value, Error** errp) {
+    GrpcDev* grpc_device = GRPC_DEV(obj);
+    const std::string_view encoded = value != nullptr ? value : "";
+    absl::StatusOr<std::vector<std::string>> decoded = DecodeCmdlineTags(encoded);
+    if (!decoded.ok()) {
+        error_setg(errp, "%s", std::string(decoded.status().message()).c_str());
+        return;
+    }
+    grpc_device->config->cmdline_tags = std::move(*decoded);
 }
 
 struct PortRes {
@@ -380,10 +400,11 @@ EmulatorProperties CreateProps(const GrpcConfig* config, const avd::AvdUniverse&
         {"avd.id", avdprops.avd_id},
         {"avd.dir", avdprops.avd_content_path.string()},
         {"launcher.dir", config->launcher_dir.string()},
-        {"cmdline", absl::StrJoin({"\"qemu-system-x86_64\"", "\"@dummy\"",
-                                   (config->enable_embedded ? "\"-qt-hide-window\"" : ""),
-                                   (config->use_token ? "\"-grpc-use-token\"" : "")},
-                                  " ")},
+        {"cmdline", BuildDiscoveryCmdline({
+                        .enable_embedded = config->enable_embedded,
+                        .use_token = config->use_token,
+                        .cmdline_tags = config->cmdline_tags,
+                    })},
         {"grpc.port", std::to_string(config->port)},
         {"grpc.allowlist", config->allow_list_path.string()},
     };
@@ -754,6 +775,12 @@ void grpc_class_init(ObjectClass* oc, const void* data) {
     object_class_property_add_bool(oc, "netsim_modem", nullptr, GrpcSetNetsimModem);
     object_class_property_set_description(
             oc, "netsim_modem", "Enable gRPC ModemService backed by netsimd's CellService.");
+
+    object_class_property_add_str(oc, "cmdline_tags", nullptr, GrpcSetCmdlineTags);
+    object_class_property_set_description(
+            oc, "cmdline_tags",
+            "Optional encoded metadata tags appended in order to the discovery file cmdline as "
+            "-tag <value> pairs.");
 
     DeviceClass* dc = DEVICE_CLASS(oc);
     dc->realize = grpc_realize;

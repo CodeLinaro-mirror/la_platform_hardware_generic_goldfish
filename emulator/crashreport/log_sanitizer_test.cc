@@ -681,5 +681,64 @@ TEST(LogSanitizerTest, ArgvToStringViewsHandlesEmptyNullAndValidEntries) {
     EXPECT_THAT(internal::ArgvToStringViews(2, all_nulls), ElementsAre(""));
 }
 
+TEST(LogSanitizerTest, RedactsTagFlagAndGrpcCmdlineTagsWhileKeepingBareTag) {
+    const std::vector<std::string_view> launcher_args = {
+        "emulator", "-no-window", "-tag", "My Secret,Tag=1", "-tag", "PrivateTag",
+    };
+    EXPECT_EQ(SanitizeCommandLineForCrashAnnotation(launcher_args),
+              "emulator -no-window -tag <redacted> -tag <redacted>");
+
+    const std::vector<std::string_view> qemu_args = {
+        "qemu-system-x86_64",
+        "-device",
+        "grpc,port=8554,embedded=false,cmdline_tags=|TXkgU2VjcmV0LFRhZz0x|UHJpdmF0ZVRhZw,"
+        "netsim_modem=true",
+    };
+    EXPECT_EQ(SanitizeCommandLineForCrashAnnotation(qemu_args),
+              "qemu-system-x86_64 -device "
+              "grpc,port=8554,embedded=false,cmdline_tags=<redacted>,netsim_modem=true");
+
+    // GrpcDevice appends cmdline_tags as the final key without a trailing comma.
+    const std::vector<std::string_view> trailing_qemu_args = {
+        "qemu-system-x86_64",
+        "-device",
+        "grpc,port=8554,embedded=false,cmdline_tags=|TXkgU2VjcmV0LFRhZz0x|UHJpdmF0ZVRhZw",
+    };
+    EXPECT_EQ(SanitizeCommandLineForCrashAnnotation(trailing_qemu_args),
+              "qemu-system-x86_64 -device "
+              "grpc,port=8554,embedded=false,cmdline_tags=<redacted>");
+
+    const std::vector<std::string_view> empty_tag_qemu_args = {
+        "qemu-system-x86_64",
+        "-device",
+        "grpc,port=8554,embedded=false,cmdline_tags=|",
+    };
+    EXPECT_EQ(SanitizeCommandLineForCrashAnnotation(empty_tag_qemu_args),
+              "qemu-system-x86_64 -device grpc,port=8554,embedded=false,cmdline_tags=<redacted>");
+
+    EXPECT_EQ(
+            SanitizeLogMessageForCrashAnnotation("cli error: -tag PrivateTag -tag Studio -device "
+                                                 "grpc,port=8554,cmdline_tags=|TXkgU2VjcmV0IFRhZw|"
+                                                 "UHJpdmF0ZVRhZw,embedded=false"),
+            "cli error: -tag <redacted> -tag <redacted> -device "
+            "grpc,port=8554,cmdline_tags=<redacted>,embedded=false");
+
+    // Rejected -tag=<value> and --tag=<value> spellings stay redacted in the crash command line
+    // and in logged error messages.
+    const std::vector<std::string_view> rejected_args = {"emulator", "-tag=PrivateTag",
+                                                         "--tag=PrivateTag"};
+    EXPECT_EQ(SanitizeCommandLineForCrashAnnotation(rejected_args),
+              "emulator -tag=<redacted> --tag=<redacted>");
+    EXPECT_EQ(SanitizeLogMessageForCrashAnnotation(
+                      "unknown option: --tag=PrivateTag (please use -help for a list of valid "
+                      "options)"),
+              "unknown option: --tag=<redacted> (please use -help for a list of valid options)");
+
+    // Non-flag technical `tag=` properties (e.g. WASAPI mix format tag) remain intact.
+    EXPECT_EQ(
+            SanitizeLogMessageForCrashAnnotation("unsupported shared-mode mix format (tag=0xfffe)"),
+            "unsupported shared-mode mix format (tag=0xfffe)");
+}
+
 }  // namespace
 }  // namespace android::crashreport

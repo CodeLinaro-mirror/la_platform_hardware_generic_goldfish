@@ -455,6 +455,9 @@ OPT_FLAG(strict_snapshot_load, "fail if snapshot loading fails")
 
 OPT_PARAM(V, "<v log level>", "Set the global vlog level to this integer value")
 
+OPT_LIST(tag, "<value>",
+         "metadata tag (repeatable; ignored by the emulator, recorded in discovery cmdline)")
+
 #undef CFG_FLAG
 #undef CFG_PARAM
 #undef OPT_FLAG_HIDDEN
