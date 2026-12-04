@@ -374,6 +374,8 @@ absl::StatusOr<DisplayConfig> config = qemu_loop->PostAndWait(
     });
 ```
 
+The task must be an rvalue (a lambda or a `std::move()`d callable). The loop thread moves it into its own stack frame, runs it, and destroys it, with its captures, before waking the caller, so resources captured by value are released on the loop thread without a manual `reset()`.
+
 ### 7.3 Pre-Allocated `ScopedTimer` with Mutex-Safe Rescheduling
 
 When a class arms or reschedules a timer from methods that hold an internal mutex `M`:

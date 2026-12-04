@@ -11,12 +11,14 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <queue>
 #include <thread>
 #include <vector>
 
 #include "absl/base/config.h"
 #include "absl/base/log_severity.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/log/log.h"
 #include "absl/log/scoped_mock_log.h"
 #include "absl/status/status_matchers.h"
@@ -273,6 +275,42 @@ TEST_P(EventLoopTest, PostAndWaitStatusOrError) {
     runUntil(status_future);
     t.join();
     EXPECT_THAT(status_future.get(), absl_testing::StatusIs(absl::StatusCode::kNotFound));
+}
+
+TEST_P(EventLoopTest, PostAndWaitDestroysVoidTaskOnLoopThreadBeforeReturning) {
+    runInThread();
+    std::optional<bool> destroyed_on_loop;
+    auto record_destruction =
+            absl::MakeCleanup([&] { destroyed_on_loop = loop->IsOnLoopThread(); });
+    std::promise<std::optional<bool>> seen_on_return;
+    // QEMU needs a separate thread
+    std::thread t([&] {
+        EXPECT_THAT(loop->PostAndWait([capture = std::move(record_destruction)] {}),
+                    absl_testing::IsOk());
+        seen_on_return.set_value(destroyed_on_loop);
+    });
+    auto seen_future = seen_on_return.get_future();
+    runUntil(seen_future);
+    t.join();
+    EXPECT_THAT(seen_future.get(), ::testing::Optional(true));
+}
+
+TEST_P(EventLoopTest, PostAndWaitDestroysValueTaskOnLoopThreadBeforeReturning) {
+    runInThread();
+    std::optional<bool> destroyed_on_loop;
+    auto record_destruction =
+            absl::MakeCleanup([&] { destroyed_on_loop = loop->IsOnLoopThread(); });
+    std::promise<std::optional<bool>> seen_on_return;
+    // QEMU needs a separate thread
+    std::thread t([&] {
+        EXPECT_THAT(loop->PostAndWait([capture = std::move(record_destruction)] { return 42; }),
+                    absl_testing::IsOkAndHolds(42));
+        seen_on_return.set_value(destroyed_on_loop);
+    });
+    auto seen_future = seen_on_return.get_future();
+    runUntil(seen_future);
+    t.join();
+    EXPECT_THAT(seen_future.get(), ::testing::Optional(true));
 }
 
 TEST_P(EventLoopTest, ScheduleAndExecuteSingleTaskOnRunningLoop) {

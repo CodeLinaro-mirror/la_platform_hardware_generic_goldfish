@@ -205,11 +205,8 @@ absl::Status ConsoleServer::Stop(absl::Duration timeout) {
             server_to_close->Close();
         } else {
             main_loop_
-                    ->PostAndWait([local_server = std::move(server_to_close)]() mutable {
+                    ->PostAndWait([local_server = std::move(server_to_close)]() {
                         local_server->Close();
-                        // Explicitly reset on the loop thread, vs. letting the
-                        // closure destroy the object on the caller thread.
-                        local_server.reset();
                     })
                     .IgnoreError();
         }

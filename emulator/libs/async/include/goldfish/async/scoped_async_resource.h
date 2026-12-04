@@ -46,7 +46,7 @@ class ScopedAsyncResource {
                 resource_->Close();
             } else {
                 // We are on a different thread. It's safe to block.
-                loop_->PostAndWait([res = resource_]() { res->Close(); }).IgnoreError();
+                loop_->PostAndWait([res = std::move(resource_)]() { res->Close(); }).IgnoreError();
             }
         }
     }
