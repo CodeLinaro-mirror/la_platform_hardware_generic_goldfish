@@ -14,6 +14,10 @@
 
 #include "android/emulation/control/incubating/vehicle_service.h"
 
+#include <optional>
+#include <string>
+#include <utility>
+
 #include "absl/log/log.h"
 
 namespace android {
@@ -24,7 +28,7 @@ VehicleServiceImpl::VehicleServiceImpl(VehicleChannel& channel) : mVehicleChanne
 
 ::grpc::ServerWriteReactor<VehicleEvent>* VehicleServiceImpl::streamVehicleEvents(
         ::grpc::CallbackServerContext* /*context*/, const ::google::protobuf::Empty* /*request*/) {
-    return new VehicleEventStreamWriter(&mVehicleChannel.guest_to_host);
+    return new VehicleEventStreamWriter(&mVehicleChannel.GuestToHost());
 }
 
 Status VehicleServiceImpl::setVehicleProperty(::grpc::ServerContext* /*context*/,
@@ -35,7 +39,7 @@ Status VehicleServiceImpl::setVehicleProperty(::grpc::ServerContext* /*context*/
     if (request->SerializeToString(&serialized)) {
         ::goldfish::avd_universe::vehicle::VehiclePropValue internal_val;
         if (internal_val.ParseFromString(serialized)) {
-            mVehicleChannel.host_to_guest.SetValue(std::move(internal_val));
+            mVehicleChannel.HostToGuest().SetValue(std::move(internal_val));
             return Status::OK;
         }
     }
@@ -46,13 +50,13 @@ Status VehicleServiceImpl::setVehicleProperty(::grpc::ServerContext* /*context*/
 Status VehicleServiceImpl::getVehicleProperty(::grpc::ServerContext* /*context*/,
                                               const GetVehiclePropertyRequest* request,
                                               VehiclePropValue* response) {
-    std::lock_guard<std::mutex> lock(mVehicleChannel.guest_state_mutex);
-    auto it = mVehicleChannel.guest_state_map.find(
-            {request->address().prop_id(), request->address().area_id()});
-    if (it != mVehicleChannel.guest_state_map.end()) {
+    const std::optional<::goldfish::avd_universe::vehicle::VehiclePropValue> cached =
+            mVehicleChannel.GetGuestState(request->address().prop_id(),
+                                          request->address().area_id());
+    if (cached.has_value()) {
         // Map internal value to response
         std::string serialized;
-        if (it->second.SerializeToString(&serialized)) {
+        if (cached->SerializeToString(&serialized)) {
             if (!response->ParseFromString(serialized)) {
                 return Status(::grpc::StatusCode::INTERNAL, "Failed to parse VHAL value");
             }

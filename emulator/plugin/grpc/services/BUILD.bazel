@@ -271,6 +271,50 @@ cc_library(
 )
 
 cc_library(
+    name = "car_service",
+    srcs = ["car_service.cc"],
+    hdrs = ["include/android/emulation/control/incubating/car_service.h"],
+    includes = ["include"],
+    deps = [
+        "//emulator/libs/eventing",
+        "//emulator/libs/grpc_utils:async",
+        "//emulator/libs/grpc_utils:event-stream",
+        "//emulator/plugin/avd_universe:vehicle",
+        "//emulator/plugin/hal/vehicle:vehicle_hal_cc_proto",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/synchronization",
+        "@aemu//protos/services/incubating/car:car_service_cc_grpc",
+        "@aemu//protos/services/incubating/car:car_service_cc_proto",
+        "@grpc//:grpc++",
+        "@protobuf",
+    ],
+)
+
+cc_test(
+    name = "car_service_test",
+    size = "small",
+    srcs = ["car_service_test.cc"],
+    deps = [
+        ":car_service",
+        "//emulator/libs/test:googletest_main",
+        "//emulator/plugin/avd_universe:vehicle",
+        "//emulator/plugin/hal/vehicle:vehicle_hal_cc_proto",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
+        "@aemu//protos/services/incubating/car:car_service_cc_grpc",
+        "@aemu//protos/services/incubating/car:car_service_cc_proto",
+        "@googletest//:gtest",
+        "@grpc//:grpc++",
+        "@protobuf",
+    ],
+)
+
+cc_library(
     name = "vehicle_service",
     srcs = ["vehicle_service.cc"],
     hdrs = ["include/android/emulation/control/incubating/vehicle_service.h"],
@@ -412,6 +456,8 @@ cc_test(
 clang_tidy_test(
     name = "tidy",
     targets = [
+        ":car_service",
+        ":car_service_test",
         ":emulator_controller",
         ":emulator_controller_input_test",
         ":in_process_rtc_service",
