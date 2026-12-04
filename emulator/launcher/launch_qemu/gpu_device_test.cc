@@ -19,6 +19,7 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -629,6 +630,45 @@ TEST(GpuDeviceTest, RendererFeaturesRespectFeatureFlags) {
     }
 }
 
+// API <= 28 guests cannot use GlDirectMem, so they get legacy pipe DMA (GlDma)
+// instead (b/593468999). API 29+ use GlDirectMem.
+TEST(GpuDeviceTest, LegacyGoldfishPipeEnablesGlDmaOnlyUpToApi28) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    base::TestSystem sys("");
+    const fs::path avd_content = sys.GetTempRoot()->Path() / "avd";
+    ASSERT_OK(base::file::mkdir_recursive(avd_content, 0755));
+    HardwareConfig hw;
+    hw.hw_lcd_width = 1080;
+    hw.hw_lcd_height = 1920;
+
+    for (const auto& [api_level, expected_dma, expected_direct_mem] :
+         std::vector<std::tuple<int, const char*, const char*>>{
+             {24, "GlDma:enabled", "GlDirectMem:disabled"},
+             {25, "GlDma:enabled", "GlDirectMem:disabled"},
+             {26, "GlDma:enabled", "GlDirectMem:disabled"},
+             {28, "GlDma:enabled", "GlDirectMem:disabled"},
+             {29, "GlDma:disabled", "GlDirectMem:enabled"},
+             {36, "GlDma:disabled", "GlDirectMem:enabled"},
+         }) {
+        SCOPED_TRACE(absl::StrCat("api_level=", api_level));
+        FakeEmulator emu;
+        emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
+        emu.feature_flags().SetEnabledOverride(S::GUEST_ANGLE, false);
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(avd_content));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(api_level));
+
+        SnapshotDevice snapshot_dev;
+        ASSERT_OK(snapshot_dev.initialize(emu.config()));
+        GpuDevice dev("gpu0", snapshot_dev);
+        ASSERT_OK(dev.initialize(emu.config()));
+
+        const auto params = dev.getQemuParameters(emu.config());
+        EXPECT_THAT(params, testing::Contains(HasSubstr(expected_dma)));
+        EXPECT_THAT(params, testing::Contains(HasSubstr(expected_direct_mem)));
+    }
+}
+
 TEST(GpuDeviceTest, Api36ConfiguresGoldfishPipeGlobalsAndSnapshotDirectory) {
     using S = android_studio::EmulatorFeatureFlagState;
     base::TestSystem sys("");
@@ -674,6 +714,7 @@ TEST(GpuDeviceTest, Api36ConfiguresGoldfishPipeGlobalsAndSnapshotDirectory) {
     EXPECT_THAT(params, testing::Contains(HasSubstr("VulkanSnapshots:enabled")));
     EXPECT_THAT(params, testing::Contains(HasSubstr("GlAsyncSwap:enabled")));
     EXPECT_THAT(params, testing::Contains(HasSubstr("GlDirectMem:enabled")));
+    EXPECT_THAT(params, testing::Contains(HasSubstr("GlDma:disabled")));
     EXPECT_THAT(params, testing::Contains(HasSubstr("HasSharedSlotsHostMemoryAllocator:enabled")));
     EXPECT_THAT(params, testing::Contains(HasSubstr("RefCountPipe:enabled")));
     EXPECT_THAT(params, testing::Contains(HasSubstr("YuvCache:enabled")));

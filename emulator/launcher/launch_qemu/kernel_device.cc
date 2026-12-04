@@ -14,6 +14,8 @@
 
 #include "kernel_device.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <fstream>
 #include <initializer_list>
 #include <string>
@@ -27,10 +29,12 @@
 
 #include "android/cmdline_definitions.h"
 #include "android/goldfish/avd.h"
+#include "android/goldfish/constants.h"
 #include "android/goldfish/feature_flags.h"
 #include "android/status/status_macros.h"
 #include "cpu_device.h"
 #include "goldfish/file/file.h"
+#include "goldfish/storage/storage_capacity.h"
 #include "initrd_device.h"
 
 namespace android::goldfish {
@@ -50,6 +54,9 @@ constexpr int kVirtioWifiUserspaceRadioMinApiLevel = 31;
 
 // Highest API level whose x86 guests boot with `nopat` (see command_line()).
 constexpr int kNopatMaxApiLevel = 30;
+
+// Extra CMA reserved for legacy pipe DMA (GlDma) regions.
+constexpr uint64_t kLegacyPipeDmaCmaMiB = 256;
 
 absl::StatusOr<std::string> command_line(const EmulatorConfig& emulator,
                                          const CpuDevice& cpu_device) {
@@ -84,6 +91,24 @@ absl::StatusOr<std::string> command_line(const EmulatorConfig& emulator,
     }
     if (!userspace_managed && (virtio_wifi || wifi) && emulator.serial_number() > 0) {
         cl.insert(absl::StrCat("mac80211_hwsim.mac_prefix=", emulator.serial_number()));
+    }
+    if (UseLegacyPipeDma(api_level, feature_flags.IsEnabled(S::MINIGBM))) {
+        // API <= 28 legacy goldfish GPU guests use pipe DMA (GlDma), whose
+        // goldfish_pipe driver allocates each DMA region with
+        // dma_alloc_coherent (several MiB for a full-screen buffer); the
+        // API 24-26 kernel BUG()s when that fails. Reserve CMA like
+        // emu-main-dev main-kernel-parameters.cpp: two double-buffered RGBA
+        // framebuffers plus 256 MiB for DMA. (On API 24-25 Linux 3.10,
+        // MemoryDevice clamps guest RAM to 3 GiB so CMA lands below 4 GiB.)
+        using android::base::StorageCapacity;
+        const uint64_t framebuffer_bytes =
+                static_cast<uint64_t>(std::max(avd.Hw().hw_lcd_width, 0)) *
+                static_cast<uint64_t>(std::max(avd.Hw().hw_lcd_height, 0)) * 4ULL;
+        const uint64_t framebuffers_mib =
+                StorageCapacity(2ULL * framebuffer_bytes)
+                        .Align(StorageCapacity(1, StorageCapacity::Unit::kMiB))
+                        .MiB();
+        cl.insert(absl::StrCat("cma=", 2ULL * framebuffers_mib + kLegacyPipeDmaCmaMiB, "M@0-4G"));
     }
 
     // TODO add ramoops args?

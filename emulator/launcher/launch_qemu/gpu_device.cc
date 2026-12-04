@@ -366,6 +366,14 @@ std::vector<std::string> GpuDevice::getQemuParameters(const EmulatorConfig& emul
 
     if (legacy_goldfish_gpu) {
         renderer_features.push_back("GlAsyncSwap:enabled");
+        // API <= 28 guests cannot use GlDirectMem (goldfish_address_space gives
+        // their gralloc no host memory), so they upload pixels through legacy
+        // pipe DMA (ANDROID_EMU_dma_v1, kPipeCmdDmaHostMap), like the classic
+        // emulator. Without it, API 28 gralloc uploads YUV buffers as RGB but
+        // reads them back as YUV through YuvCache (b/593468999).
+        renderer_features.push_back(UseLegacyPipeDma(api_level, ff.IsEnabled(S::MINIGBM))
+                                            ? "GlDma:enabled"
+                                            : "GlDma:disabled");
         renderer_features.push_back((api_level >= 29) ? "GlDirectMem:enabled"
                                                       : "GlDirectMem:disabled");
         renderer_features.push_back((api_level >= 30)

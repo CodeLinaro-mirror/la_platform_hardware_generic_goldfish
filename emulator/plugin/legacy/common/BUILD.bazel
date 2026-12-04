@@ -55,6 +55,7 @@ cc_library(
     deps = [
         ":common",
         "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/log:check",
         "@abseil-cpp//absl/synchronization",
     ],
 )

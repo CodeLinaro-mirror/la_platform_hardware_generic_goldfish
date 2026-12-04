@@ -1041,10 +1041,9 @@ TEST_F(GoldfishPipeSnapshotBadInputTest, BadMagicVersionAndOversizedQueueAreReje
     }
     {
         archive::DequeArchive bad_ver;
-        bad_ver << uint32_t{0x47504950U} << uint32_t{2};
-        EXPECT_THAT(dev_->Load("snap", bad_ver),
-                    StatusIs(absl::StatusCode::kFailedPrecondition,
-                             HasSubstr("version 2 is not supported")));
+        bad_ver << uint32_t{0x47504950U} << uint32_t{3};
+        EXPECT_THAT(dev_->Load("snap", bad_ver), StatusIs(absl::StatusCode::kFailedPrecondition,
+                                                          HasSubstr("version 3 is not supported")));
     }
 
     // An opengles queue larger than the whole snapshot budget is refused before allocation.
@@ -1446,6 +1445,330 @@ TEST(GoldfishPipeTest, MultiChunkWriteAndReadAcross64KiBBoundaryPreservesPayload
     std::vector<uint8_t> read_back(kPayloadBytes);
     ASSERT_TRUE(mem_ptr->Read(kReadGpa, read_back.data(), read_back.size()));
     EXPECT_EQ(read_back, payload);
+}
+
+// Opens `pipe_id` without a service handshake, like the guest kernel does for
+// each /dev/goldfish_pipe DMA fd.
+void OpenRawPipe(GoldfishPipeDevice& dev, FakeGuestMemory* mem, uint64_t open_buf_gpa,
+                 uint64_t cmd_gpa, int32_t pipe_id) {
+    dev.Write(kPipeRegOpenBufferHigh, 0);
+    dev.Write(kPipeRegOpenBuffer, static_cast<uint32_t>(open_buf_gpa));
+    mem->Put(open_buf_gpa,
+             OpenCommandBuffer{.command_buffer_ptr = cmd_gpa, .rw_params_max_count = 4});
+    mem->Put(cmd_gpa, PipeCommandHeader{.cmd = kPipeCmdOpen, .id = pipe_id});
+    dev.Write(kPipeRegCmd, pipe_id);
+    ASSERT_EQ(mem->Get<PipeCommandHeader>(cmd_gpa).status, kPipeStatusOk);
+}
+
+// Sends kPipeCmdDmaHostMap/Unmap with the kernel's { dma_paddr, sz } layout and
+// returns the status written back to the command buffer.
+int32_t SendDmaCommand(GoldfishPipeDevice& dev, FakeGuestMemory* mem, uint64_t cmd_gpa,
+                       int32_t pipe_id, int32_t cmd, uint64_t paddr, uint64_t size) {
+    mem->Put(cmd_gpa, PipeCommandHeader{.cmd = cmd, .id = pipe_id});
+    mem->Put<uint64_t>(cmd_gpa + kPipeDmaParamsOffset, paddr);
+    mem->Put<uint64_t>(cmd_gpa + kPipeDmaParamsOffset + sizeof(uint64_t), size);
+    dev.Write(kPipeRegCmd, pipe_id);
+    return mem->Get<PipeCommandHeader>(cmd_gpa).status;
+}
+
+TEST(GoldfishPipeTest, DmaHostMapRegistersGuestRamAndUnmapOrCloseReleasesIt) {
+    auto mem = std::make_unique<FakeGuestMemory>(0x100000);
+    FakeGuestMemory* mem_ptr = mem.get();
+    TestGoldfishGpu gpu;
+    bool irq = false;
+    GoldfishPipeDevice dev(std::move(mem), [&irq](bool high) { irq = high; }, gpu);
+
+    constexpr uint64_t kOpenBufGpa = 0x1000;
+    constexpr uint64_t kCmdBufGpa = 0x2000;
+    constexpr int32_t kPipeId = 7;
+    constexpr uint64_t kRegionGpa = 0x40000;
+    constexpr uint64_t kRegionSize = 0x8000;
+    ASSERT_NO_FATAL_FAILURE(OpenRawPipe(dev, mem_ptr, kOpenBufGpa, kCmdBufGpa, kPipeId));
+
+    EXPECT_EQ(SendDmaCommand(dev, mem_ptr, kCmdBufGpa, kPipeId, kPipeCmdDmaHostMap, kRegionGpa,
+                             kRegionSize),
+              kPipeStatusOk);
+    ASSERT_EQ(gpu.pipe_dma_regions.count(kRegionGpa), 1U);
+    EXPECT_EQ(gpu.pipe_dma_regions[kRegionGpa].first, kRegionSize);
+    EXPECT_EQ(gpu.pipe_dma_regions[kRegionGpa].second, mem_ptr->HostPtr(kRegionGpa));
+    EXPECT_EQ(mem_ptr->ActiveDmaMappings(), 1);
+
+    // When the renderer finishes reading the region, the owning pipe gets
+    // kPipeWakeUnlockDma (API <= 26 goldfish_dma_lock() waits for it).
+    constexpr uint64_t kSignalBufGpa = 0x1800;
+    dev.Write(kPipeRegSignalBufferHigh, 0);
+    dev.Write(kPipeRegSignalBuffer, static_cast<uint32_t>(kSignalBufGpa));
+    dev.Write(kPipeRegSignalBufferCount, 16);
+    ASSERT_EQ(gpu.pipe_dma_unlock_callbacks.count(kRegionGpa), 1U);
+    irq = false;
+    gpu.pipe_dma_unlock_callbacks[kRegionGpa]();
+    EXPECT_TRUE(irq);
+    EXPECT_EQ(dev.Read(kPipeRegGetSignalled), 1U);
+    const auto signalled = mem_ptr->Get<SignalledPipeEntry>(kSignalBufGpa);
+    EXPECT_EQ(signalled.id, static_cast<uint32_t>(kPipeId));
+    EXPECT_EQ(signalled.flags, static_cast<uint32_t>(kPipeWakeUnlockDma));
+
+    // Unmap passes only dma_paddr.
+    EXPECT_EQ(
+            SendDmaCommand(dev, mem_ptr, kCmdBufGpa, kPipeId, kPipeCmdDmaHostUnmap, kRegionGpa, 0),
+            kPipeStatusOk);
+    EXPECT_TRUE(gpu.pipe_dma_regions.empty());
+    EXPECT_EQ(mem_ptr->ActiveDmaMappings(), 0);
+
+    // Re-mapping the same address replaces the region without leaking the old mapping.
+    EXPECT_EQ(SendDmaCommand(dev, mem_ptr, kCmdBufGpa, kPipeId, kPipeCmdDmaHostMap, kRegionGpa,
+                             kRegionSize),
+              kPipeStatusOk);
+    EXPECT_EQ(SendDmaCommand(dev, mem_ptr, kCmdBufGpa, kPipeId, kPipeCmdDmaHostMap, kRegionGpa,
+                             2 * kRegionSize),
+              kPipeStatusOk);
+    EXPECT_EQ(gpu.pipe_dma_regions[kRegionGpa].first, 2 * kRegionSize);
+    EXPECT_EQ(mem_ptr->ActiveDmaMappings(), 1);
+
+    // Closing the pipe releases its regions.
+    mem_ptr->Put(kCmdBufGpa, PipeCommandHeader{.cmd = kPipeCmdClose, .id = kPipeId});
+    dev.Write(kPipeRegCmd, kPipeId);
+    EXPECT_TRUE(gpu.pipe_dma_regions.empty());
+    EXPECT_EQ(mem_ptr->ActiveDmaMappings(), 0);
+}
+
+TEST(GoldfishPipeTest, DmaHostMapRejectsBadRegionsWithoutMapping) {
+    auto mem = std::make_unique<FakeGuestMemory>(0x100000);
+    FakeGuestMemory* mem_ptr = mem.get();
+    TestGoldfishGpu gpu;
+    GoldfishPipeDevice dev(std::move(mem), [](bool) {}, gpu);
+
+    constexpr uint64_t kOpenBufGpa = 0x1000;
+    constexpr uint64_t kCmdBufGpa = 0x2000;
+    constexpr int32_t kPipeId = 8;
+    ASSERT_NO_FATAL_FAILURE(OpenRawPipe(dev, mem_ptr, kOpenBufGpa, kCmdBufGpa, kPipeId));
+
+    // Zero size, larger than kMaxPipeDmaRegionSize, outside guest RAM, and GPA overflow.
+    EXPECT_EQ(SendDmaCommand(dev, mem_ptr, kCmdBufGpa, kPipeId, kPipeCmdDmaHostMap, 0x40000, 0),
+              kPipeErrorInval);
+    EXPECT_EQ(SendDmaCommand(dev, mem_ptr, kCmdBufGpa, kPipeId, kPipeCmdDmaHostMap, 0x40000,
+                             kMaxPipeDmaRegionSize + 1),
+              kPipeErrorInval);
+    EXPECT_EQ(
+            SendDmaCommand(dev, mem_ptr, kCmdBufGpa, kPipeId, kPipeCmdDmaHostMap, 0xFF000, 0x2000),
+            kPipeErrorInval);
+    EXPECT_EQ(SendDmaCommand(dev, mem_ptr, kCmdBufGpa, kPipeId, kPipeCmdDmaHostMap,
+                             ~uint64_t{0} - 0xFFF, 0x2000),
+              kPipeErrorInval);
+    EXPECT_TRUE(gpu.pipe_dma_regions.empty());
+    EXPECT_EQ(mem_ptr->ActiveDmaMappings(), 0);
+
+    // Unmapping an address that was never mapped is harmless.
+    EXPECT_EQ(SendDmaCommand(dev, mem_ptr, kCmdBufGpa, kPipeId, kPipeCmdDmaHostUnmap, 0x50000, 0),
+              kPipeStatusOk);
+}
+
+TEST(GoldfishPipeTest, DmaRegionsSurviveSnapshotAndAreReleasedOnReset) {
+    auto mem = std::make_unique<FakeGuestMemory>(0x100000);
+    FakeGuestMemory* mem_ptr = mem.get();
+    TestGoldfishGpu gpu;
+    GoldfishPipeDevice dev(std::move(mem), [](bool) {}, gpu);
+
+    constexpr uint64_t kOpenBufGpa = 0x1000;
+    constexpr uint64_t kCmdBufGpa = 0x2000;
+    constexpr int32_t kPipeId = 9;
+    constexpr uint64_t kRegionGpa = 0x60000;
+    constexpr uint64_t kRegionSize = 0x4000;
+    ASSERT_NO_FATAL_FAILURE(OpenRawPipe(dev, mem_ptr, kOpenBufGpa, kCmdBufGpa, kPipeId));
+    ASSERT_EQ(SendDmaCommand(dev, mem_ptr, kCmdBufGpa, kPipeId, kPipeCmdDmaHostMap, kRegionGpa,
+                             kRegionSize),
+              kPipeStatusOk);
+
+    archive::DequeArchive snap;
+    ASSERT_OK(dev.Save("snap", snap));
+
+    auto mem2 = std::make_unique<FakeGuestMemory>(0x100000);
+    FakeGuestMemory* mem2_ptr = mem2.get();
+    TestGoldfishGpu gpu2;
+    GoldfishPipeDevice dev2(std::move(mem2), [](bool) {}, gpu2);
+    ASSERT_OK(dev2.PreLoad("snap"));
+    ASSERT_OK(dev2.Load("snap", snap));
+    ASSERT_EQ(gpu2.pipe_dma_regions.count(kRegionGpa), 1U);
+    EXPECT_EQ(gpu2.pipe_dma_regions[kRegionGpa].first, kRegionSize);
+    EXPECT_EQ(gpu2.pipe_dma_regions[kRegionGpa].second, mem2_ptr->HostPtr(kRegionGpa));
+    EXPECT_EQ(mem2_ptr->ActiveDmaMappings(), 1);
+
+    dev2.Reset();
+    EXPECT_TRUE(gpu2.pipe_dma_regions.empty());
+    EXPECT_EQ(mem2_ptr->ActiveDmaMappings(), 0);
+}
+
+TEST(GoldfishPipeTest, ReadVersionReleasesMappedDmaRegions) {
+    auto mem = std::make_unique<FakeGuestMemory>(0x100000);
+    FakeGuestMemory* mem_ptr = mem.get();
+    TestGoldfishGpu gpu;
+    GoldfishPipeDevice dev(std::move(mem), [](bool) {}, gpu);
+
+    constexpr uint64_t kOpenBufGpa = 0x1000;
+    constexpr uint64_t kCmdBufGpa = 0x2000;
+    constexpr int32_t kPipeId = 10;
+    constexpr uint64_t kRegionGpa = 0x40000;
+    constexpr uint64_t kRegionSize = 0x8000;
+    ASSERT_NO_FATAL_FAILURE(OpenRawPipe(dev, mem_ptr, kOpenBufGpa, kCmdBufGpa, kPipeId));
+    ASSERT_EQ(SendDmaCommand(dev, mem_ptr, kCmdBufGpa, kPipeId, kPipeCmdDmaHostMap, kRegionGpa,
+                             kRegionSize),
+              kPipeStatusOk);
+    ASSERT_EQ(gpu.pipe_dma_regions.count(kRegionGpa), 1U);
+    ASSERT_EQ(mem_ptr->ActiveDmaMappings(), 1);
+
+    EXPECT_EQ(dev.Read(kPipeRegVersion), kGoldfishPipeDeviceVersion);
+    EXPECT_TRUE(gpu.pipe_dma_regions.empty());
+    EXPECT_EQ(mem_ptr->ActiveDmaMappings(), 0);
+}
+
+TEST(GoldfishPipeTest, CrossPipeDmaCollisionAndOverlapsAreRejected) {
+    auto mem = std::make_unique<FakeGuestMemory>(0x100000);
+    FakeGuestMemory* mem_ptr = mem.get();
+    TestGoldfishGpu gpu;
+    GoldfishPipeDevice dev(std::move(mem), [](bool) {}, gpu);
+
+    constexpr uint64_t kOpenBufGpa = 0x1000;
+    constexpr uint64_t kCmdBufA = 0x2000;
+    constexpr uint64_t kCmdBufB = 0x2800;
+    constexpr int32_t kPipeA = 11;
+    constexpr int32_t kPipeB = 12;
+    constexpr uint64_t kRegionGpa = 0x40000;
+    constexpr uint64_t kRegionSize = 0x8000;
+    ASSERT_NO_FATAL_FAILURE(OpenRawPipe(dev, mem_ptr, kOpenBufGpa, kCmdBufA, kPipeA));
+    ASSERT_NO_FATAL_FAILURE(OpenRawPipe(dev, mem_ptr, kOpenBufGpa, kCmdBufB, kPipeB));
+
+    ASSERT_EQ(SendDmaCommand(dev, mem_ptr, kCmdBufA, kPipeA, kPipeCmdDmaHostMap, kRegionGpa,
+                             kRegionSize),
+              kPipeStatusOk);
+    // Exact GPA collision and partial overlap on another pipe are rejected.
+    EXPECT_EQ(SendDmaCommand(dev, mem_ptr, kCmdBufB, kPipeB, kPipeCmdDmaHostMap, kRegionGpa,
+                             kRegionSize),
+              kPipeErrorInval);
+    EXPECT_EQ(SendDmaCommand(dev, mem_ptr, kCmdBufB, kPipeB, kPipeCmdDmaHostMap,
+                             kRegionGpa + 0x1000, 0x2000),
+              kPipeErrorInval);
+    // Partial overlap on the same pipe with a different start GPA is also rejected.
+    EXPECT_EQ(SendDmaCommand(dev, mem_ptr, kCmdBufA, kPipeA, kPipeCmdDmaHostMap,
+                             kRegionGpa + 0x2000, 0x4000),
+              kPipeErrorInval);
+    EXPECT_EQ(gpu.pipe_dma_regions.count(kRegionGpa), 1U);
+    EXPECT_EQ(mem_ptr->ActiveDmaMappings(), 1);
+
+    // Unmapping on Pipe B must not disturb Pipe A's live region.
+    EXPECT_EQ(SendDmaCommand(dev, mem_ptr, kCmdBufB, kPipeB, kPipeCmdDmaHostUnmap, kRegionGpa, 0),
+              kPipeStatusOk);
+    EXPECT_EQ(gpu.pipe_dma_regions.count(kRegionGpa), 1U);
+    EXPECT_EQ(mem_ptr->ActiveDmaMappings(), 1);
+}
+
+TEST(GoldfishPipeTest, ValidV1SnapshotLoadsAndPreLoadReleasesOldDmaRegions) {
+    auto mem = std::make_unique<FakeGuestMemory>(0x100000);
+    FakeGuestMemory* mem_ptr = mem.get();
+    TestGoldfishGpu gpu;
+    GoldfishPipeDevice dev(std::move(mem), [](bool) {}, gpu);
+
+    constexpr uint64_t kOpenBufGpa = 0x1000;
+    constexpr uint64_t kCmdBufGpa = 0x2000;
+    constexpr int32_t kPipeId = 13;
+    constexpr uint64_t kRegionGpa = 0x50000;
+    constexpr uint64_t kRegionSize = 0x4000;
+    ASSERT_NO_FATAL_FAILURE(OpenRawPipe(dev, mem_ptr, kOpenBufGpa, kCmdBufGpa, kPipeId));
+    ASSERT_EQ(SendDmaCommand(dev, mem_ptr, kCmdBufGpa, kPipeId, kPipeCmdDmaHostMap, kRegionGpa,
+                             kRegionSize),
+              kPipeStatusOk);
+    ASSERT_EQ(mem_ptr->ActiveDmaMappings(), 1);
+
+    // Hand-craft a minimal valid v1 snapshot with 1 open pipe (no DMA trailer).
+    archive::DequeArchive v1;
+    v1 << uint32_t{0x47504950U}  // kPipeSnapshotMagic
+       << uint32_t{1U}           // v1 (no DMA)
+       << kOpenBufGpa << uint64_t{0} << uint32_t{0} << kGoldfishPipeDeviceVersion
+       << uint32_t{1U}           // pipe_count
+       << static_cast<uint32_t>(kPipeId) << kCmdBufGpa << uint32_t{1} << uint32_t{0} << uint32_t{0}
+       << uint8_t{0}             // handshake_done = false
+       << uint32_t{0}            // handshake_buf len
+       << uint32_t{0};           // service_len
+
+    ASSERT_OK(dev.PreLoad("v1_snap"));
+    EXPECT_TRUE(gpu.pipe_dma_regions.empty());
+    EXPECT_EQ(mem_ptr->ActiveDmaMappings(), 0);
+    ASSERT_OK(dev.Load("v1_snap", v1));
+    EXPECT_TRUE(gpu.pipe_dma_regions.empty());
+    EXPECT_EQ(mem_ptr->ActiveDmaMappings(), 0);
+}
+
+TEST(GoldfishPipeTest, CorruptV2DmaSnapshotsAreRejectedAndUnmappableRegionIsDropped) {
+    auto make_v2_header = [](archive::DequeArchive& out, uint32_t pipe_count) {
+        out << uint32_t{0x47504950U} << uint32_t{2U} << uint64_t{0x1000} << uint64_t{0}
+            << uint32_t{0} << kGoldfishPipeDeviceVersion << pipe_count;
+    };
+    auto append_pipe_prefix = [](archive::DequeArchive& out, uint32_t pipe_id, uint64_t cmd_gpa) {
+        out << pipe_id << cmd_gpa << uint32_t{1} << uint32_t{0} << uint32_t{0} << uint8_t{0}
+            << uint32_t{0} << uint32_t{0};
+    };
+
+    auto try_load = [](archive::DequeArchive& snap, size_t ram_size = 0x100000) {
+        TestGoldfishGpu gpu;
+        GoldfishPipeDevice dev(std::make_unique<FakeGuestMemory>(ram_size), [](bool) {}, gpu);
+        return dev.Load("bad_v2", snap);
+    };
+
+    // 1. region_count > kMaxPipeDmaRegionsPerPipe
+    {
+        archive::DequeArchive snap;
+        make_v2_header(snap, 1);
+        append_pipe_prefix(snap, 1, 0x2000);
+        snap << static_cast<uint32_t>(kMaxPipeDmaRegionsPerPipe + 1);
+        const absl::Status st = try_load(snap);
+        EXPECT_FALSE(st.ok());
+        EXPECT_THAT(st.message(), ::testing::HasSubstr("dma_region_count"));
+    }
+    // 2. zero size
+    {
+        archive::DequeArchive snap;
+        make_v2_header(snap, 1);
+        append_pipe_prefix(snap, 1, 0x2000);
+        snap << uint32_t{1} << uint64_t{0x40000} << uint64_t{0};
+        const absl::Status st = try_load(snap);
+        EXPECT_FALSE(st.ok());
+        EXPECT_THAT(st.message(), ::testing::HasSubstr("outside [1,"));
+    }
+    // 3. GPA + size overflow
+    {
+        archive::DequeArchive snap;
+        make_v2_header(snap, 1);
+        append_pipe_prefix(snap, 1, 0x2000);
+        snap << uint32_t{1} << (~uint64_t{0} - 0xFFF) << uint64_t{0x2000};
+        const absl::Status st = try_load(snap);
+        EXPECT_FALSE(st.ok());
+        EXPECT_THAT(st.message(), ::testing::HasSubstr("overflows 64-bit GPA"));
+    }
+    // 4. Overlapping GPAs across two pipes
+    {
+        archive::DequeArchive snap;
+        make_v2_header(snap, 2);
+        append_pipe_prefix(snap, 1, 0x2000);
+        snap << uint32_t{1} << uint64_t{0x40000} << uint64_t{0x4000};
+        append_pipe_prefix(snap, 2, 0x2800);
+        snap << uint32_t{1} << uint64_t{0x42000} << uint64_t{0x4000};
+        const absl::Status st = try_load(snap);
+        EXPECT_FALSE(st.ok());
+        EXPECT_THAT(st.message(), ::testing::HasSubstr("overlaps"));
+    }
+    // 5. Valid v2 snapshot whose region lies outside guest RAM on load is dropped gracefully.
+    {
+        archive::DequeArchive snap;
+        make_v2_header(snap, 1);
+        append_pipe_prefix(snap, 1, 0x2000);
+        snap << uint32_t{1} << uint64_t{0xF0000} << uint64_t{0x20000};
+        auto mem = std::make_unique<FakeGuestMemory>(0x100000);
+        FakeGuestMemory* mem_ptr = mem.get();
+        TestGoldfishGpu gpu;
+        GoldfishPipeDevice dev(std::move(mem), [](bool) {}, gpu);
+        ASSERT_OK(dev.Load("unmappable_v2", snap));
+        EXPECT_TRUE(gpu.pipe_dma_regions.empty());
+        EXPECT_EQ(mem_ptr->ActiveDmaMappings(), 0);
+    }
 }
 
 }  // namespace

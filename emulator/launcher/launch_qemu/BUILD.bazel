@@ -436,7 +436,9 @@ cc_library(
         ":cpu_device",
         ":device",
         ":initrd_device",
+        "//emulator/launcher:constants",
         "//emulator/launcher:feature_flags",
+        "//emulator/libs/storage",
         "@abseil-cpp//absl/container:btree",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
@@ -499,6 +501,7 @@ cc_library(
     hdrs = ["memory_device.h"],
     deps = [
         ":device",
+        "//emulator/launcher:constants",
         "//emulator/libs/storage",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",

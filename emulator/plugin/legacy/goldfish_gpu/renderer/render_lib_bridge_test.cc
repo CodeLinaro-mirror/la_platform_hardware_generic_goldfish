@@ -41,6 +41,7 @@ class FakeHost final : public HostCallbacks {
         return map_result;
     }
     void* ResolveDmaHostAddr(uint64_t gpa) override { return reinterpret_cast<void*>(gpa + 1); }
+    void UnlockDmaHostAddr(uint64_t gpa) override { unlocked_gpa = gpa; }
     uint64_t CreateSyncTimeline() override { return ++timelines; }
     void SyncTimelineInc(uint64_t timeline, uint32_t count) override {
         last_inc_timeline = timeline;
@@ -58,6 +59,7 @@ class FakeHost final : public HostCallbacks {
     std::vector<Call> unmaps;
     bool map_result = true;
     uint64_t timelines = 0;
+    uint64_t unlocked_gpa = 0;
     uint64_t last_inc_timeline = 0;
     uint32_t last_inc_count = 0;
     gfxstream_sync_trigger_wait_t trigger_wait = nullptr;
@@ -109,6 +111,8 @@ TEST_F(RenderLibBridgeTest, MemoryOpsForwardAndReportFailure) {
     EXPECT_EQ(host_.unmaps.size(), 4U);
 
     EXPECT_EQ(RenderLibBridge::DmaOps().get_host_addr(0x10), reinterpret_cast<void*>(0x11));
+    RenderLibBridge::DmaOps().unlock(0x20);
+    EXPECT_EQ(host_.unlocked_gpa, 0x20U);
     EXPECT_EQ(ops->get_host_ptr(0x20), reinterpret_cast<void*>(0x21));
     EXPECT_EQ(vm.lookup_user_memory(0x30), reinterpret_cast<void*>(0x31));
     EXPECT_EQ(ops->control_get_hw_funcs()->getGuestPageSize(), 4096U);

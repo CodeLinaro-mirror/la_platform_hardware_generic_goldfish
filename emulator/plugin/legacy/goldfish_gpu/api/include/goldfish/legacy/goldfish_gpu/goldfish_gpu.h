@@ -145,6 +145,19 @@ class IGoldfishGpu {
     virtual void SetMemoryMappingCallbacks(MapUserMemoryCallback map_cb,
                                            UnmapUserMemoryCallback unmap_cb,
                                            ResolveDmaHostAddrCallback resolve_dma_cb) = 0;
+    // Legacy pipe DMA (ANDROID_EMU_dma_v1): goldfish_pipe registers each guest
+    // region announced with kPipeCmdDmaHostMap, already mapped to `hva`, so the
+    // renderer's DMA reads (gfxstream_dma_ops::get_host_addr) resolve any GPA
+    // inside [gpa, gpa + size). Overlapping regions (including duplicate GPAs)
+    // are rejected; callers must unregister before re-registering.
+    // `on_unlock` runs (on a render thread, without GoldfishGpu locks) when the
+    // renderer finishes reading the region (gfxstream_dma_ops::unlock); older
+    // guests (API <= 26 goldfish_dma_lock) wait for that wake before reusing it.
+    // Thread-safe; callers must not hold locks the render threads take.
+    virtual void RegisterPipeDmaRegion(uint64_t gpa, uint64_t size, void* hva,
+                                       std::function<void()> on_unlock) = 0;
+    // Forgets the region registered at `gpa`; no-op if there is none.
+    virtual void UnregisterPipeDmaRegion(uint64_t gpa) = 0;
     // Registers thread-safe, bounds-checked BAR 1 accessors keyed by BAR 1-relative
     // offset (not GPA), so host devices such as GasCameraClient can validate and write
     // guest-shared BAR 1 memory without acquiring the QEMU BQL.

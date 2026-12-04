@@ -44,6 +44,8 @@ class HostCallbacks {
     virtual bool UnmapUserMemory(uint64_t gpa, uint64_t size) = 0;
     // Guest physical address -> host pointer (null when unknown).
     virtual void* ResolveDmaHostAddr(uint64_t gpa) = 0;
+    // The renderer finished reading the DMA buffer at `gpa` (gfxstream_dma_ops::unlock).
+    virtual void UnlockDmaHostAddr(uint64_t gpa) = 0;
 
     // goldfish_sync timelines.
     virtual uint64_t CreateSyncTimeline() = 0;

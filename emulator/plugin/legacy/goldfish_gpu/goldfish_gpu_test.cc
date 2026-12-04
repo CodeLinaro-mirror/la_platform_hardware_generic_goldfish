@@ -281,6 +281,25 @@ TEST_F(GoldfishGpuTest, SyncAndMemoryCallbacks) {
     EXPECT_EQ(unmapped_gpa, 0x2000U);
     EXPECT_EQ(last_lib_->dma_ops.get_host_addr(0x1000), &dummy_host);
 
+    // Legacy pipe DMA regions resolve any GPA inside them before the address-space
+    // resolver, and stop resolving once unregistered.
+    uint8_t pipe_region[0x100] = {};
+    int unlocks = 0;
+    GetGoldfishGpu().RegisterPipeDmaRegion(0x80000, sizeof(pipe_region), pipe_region,
+                                           [&unlocks]() { ++unlocks; });
+    EXPECT_EQ(last_lib_->dma_ops.get_host_addr(0x80000), &pipe_region[0]);
+    EXPECT_EQ(last_lib_->dma_ops.get_host_addr(0x800ff), &pipe_region[0xff]);
+    EXPECT_EQ(last_lib_->dma_ops.get_host_addr(0x80100), nullptr);
+    EXPECT_EQ(last_lib_->dma_ops.get_host_addr(0x1000), &dummy_host);
+    // gfxstream's unlock of any address inside the region wakes its owner once.
+    last_lib_->dma_ops.unlock(0x80010);
+    last_lib_->dma_ops.unlock(0x90000);
+    EXPECT_EQ(unlocks, 1);
+    GetGoldfishGpu().UnregisterPipeDmaRegion(0x80000);
+    EXPECT_EQ(last_lib_->dma_ops.get_host_addr(0x80000), nullptr);
+    last_lib_->dma_ops.unlock(0x80010);
+    EXPECT_EQ(unlocks, 1);
+
     uint64_t inc_timeline = 0;
     uint32_t inc_count = 0;
     GetGoldfishGpu().SetTimelineIncCallback([&](uint64_t tl, uint32_t count) {
@@ -310,6 +329,36 @@ TEST_F(GoldfishGpuTest, SyncAndMemoryCallbacks) {
 
     GetGoldfishGpu().ColorBufferLastRef(77);
     EXPECT_EQ(last_lib_->last_color_buffer_ref, 77U);
+}
+
+TEST_F(GoldfishGpuTest, OverlappingPipeDmaRegionsDoNotHideOuterRegion) {
+    GoldfishGpuConfig cfg;
+    cfg.width = 2;
+    cfg.height = 2;
+    cfg.guest_api_level = 36;
+    ASSERT_TRUE(GetGoldfishGpu().Start(cfg).ok());
+
+    uint8_t outer[0x200] = {};
+    uint8_t inner[0x40] = {};
+    int outer_unlocks = 0;
+    int inner_unlocks = 0;
+    GetGoldfishGpu().RegisterPipeDmaRegion(0x80000, sizeof(outer), outer,
+                                           [&outer_unlocks]() { ++outer_unlocks; });
+    GetGoldfishGpu().RegisterPipeDmaRegion(0x80080, sizeof(inner), inner,
+                                           [&inner_unlocks]() { ++inner_unlocks; });
+
+    // Address 0x80100 lies in the outer region [0x80000, 0x80200), after the
+    // inner region [0x80080, 0x800c0); upper_bound(0x80100) must not hide it.
+    EXPECT_EQ(last_lib_->dma_ops.get_host_addr(0x80100), &outer[0x100]);
+    last_lib_->dma_ops.unlock(0x80100);
+    EXPECT_EQ(outer_unlocks, 1);
+    EXPECT_EQ(inner_unlocks, 0);
+
+    // Stop() must clear registered pipe DMA regions so no stale entries survive
+    // across a Stop()/Start() cycle.
+    GetGoldfishGpu().Stop();
+    ASSERT_TRUE(GetGoldfishGpu().Start(cfg).ok());
+    EXPECT_EQ(last_lib_->dma_ops.get_host_addr(0x80100), nullptr);
 }
 
 TEST_F(GoldfishGpuTest, AsgLifecycleAndSnapshot) {

@@ -24,6 +24,7 @@
 
 #include "android/base/system.h"
 #include "android/goldfish/avd.h"
+#include "android/goldfish/constants.h"
 #include "android/goldfish/hardware_config.h"
 #include "android/goldfish/memory_config.h"
 #include "android/status/status_macros.h"
@@ -74,6 +75,16 @@ absl::Status MemoryDevice::initialize(const EmulatorConfig& emulator) {
                   << "api_level=" << avd.ApiLevel() << ", "
                   << "device_type=" << static_cast<int>(avd.DeviceType()) << "]";
         memory_size = min_ram;
+    }
+
+    const StorageCapacity clamped_ram(
+            ClampLegacyPipeDmaRamBytes(avd.ApiLevel(), memory_size.Bytes()));
+    if (clamped_ram < memory_size) {
+        LOG(INFO) << "Clamping guest RAM below 4 GiB PCI hole for Linux 3.10 CMA; "
+                  << "[original_mib=" << memory_size.MiB() << ", "
+                  << "target_mib=" << clamped_ram.MiB() << ", "
+                  << "api_level=" << avd.ApiLevel() << "]";
+        memory_size = clamped_ram;
     }
 
     mMemorySizeMiB = memory_size.MiB();
