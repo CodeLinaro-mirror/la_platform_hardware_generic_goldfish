@@ -26,6 +26,7 @@
 #include <system_error>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "absl/base/no_destructor.h"
@@ -882,9 +883,7 @@ const char* System::k_library_search_list_env_var_name = "LD_LIBRARY_PATH";
 
 // static
 System* System::SetForTesting(System* system) {
-    System* result = sSystemForTesting;
-    sSystemForTesting = system;
-    return result;
+    return std::exchange(sSystemForTesting, system);
 }
 
 System* System::hostSystem() {

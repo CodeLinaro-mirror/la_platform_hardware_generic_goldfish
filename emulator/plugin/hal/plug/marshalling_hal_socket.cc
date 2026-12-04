@@ -16,6 +16,7 @@
 #include "goldfish/devices/marshalling_hal_socket.h"
 
 #include <cstdint>
+#include <utility>
 
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -150,9 +151,7 @@ void MarshallingHalSocket::AbslStringifyImpl(absl::FormatSink& s) const {
 cable::SocketPtr MarshallingHalSocket::Release() {
     const absl::MutexLock lock(&socket_mutex_);
     VLOG(1) << "Releasing the socket.";
-    auto s = std::move(socket_);
-    socket_ = cable::SocketPtr(&g_null_socket);
-    return s;
+    return std::exchange(socket_, cable::SocketPtr(&g_null_socket));
 }
 
 std::string MarshallingHalSocket::PendingSendBytes() {
@@ -180,8 +179,8 @@ void MarshallingHalSocket::Close() {
                         // Don't unplug if it was already the null socket (e.g., if
                         // release() was called first).
                         if (socket_.get() != &g_null_socket) {
-                            socket_to_unplug = std::move(socket_);
-                            socket_ = cable::SocketPtr(&g_null_socket);
+                            socket_to_unplug =
+                                    std::exchange(socket_, cable::SocketPtr(&g_null_socket));
                         }
                     }
 

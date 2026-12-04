@@ -14,6 +14,7 @@
 #pragma once
 
 #include <memory>
+#include <utility>
 #include <vector>
 
 // Disable compiler warnings for external third-party headers.
@@ -64,12 +65,11 @@ class ComPtr {
         return *this;
     }
 
-    ComPtr(ComPtr&& other) noexcept : ptr_(other.ptr_) { other.ptr_ = nullptr; }
+    ComPtr(ComPtr&& other) noexcept : ptr_(std::exchange(other.ptr_, nullptr)) {}
     ComPtr& operator=(ComPtr&& other) noexcept {
         if (this != &other) {
             Reset();
-            ptr_ = other.ptr_;
-            other.ptr_ = nullptr;
+            ptr_ = std::exchange(other.ptr_, nullptr);
         }
         return *this;
     }

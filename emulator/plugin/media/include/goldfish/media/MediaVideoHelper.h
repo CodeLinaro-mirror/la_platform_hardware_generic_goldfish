@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <list>
 #include <string>
+#include <utility>
 
 #include "goldfish/media/MediaSnapshotState.h"
 
@@ -57,8 +58,7 @@ class MediaVideoHelper {
     virtual bool TakeSoftwareFallbackRequest() { return false; }
     void BeginFallbackReplay() {
         in_fallback_replay_ = true;
-        drop_decoded_frames_ = gop_decoded_frames_;
-        gop_decoded_frames_ = 0;
+        drop_decoded_frames_ = std::exchange(gop_decoded_frames_, 0);
     }
     void EndFallbackReplay() {
         in_fallback_replay_ = false;

@@ -17,6 +17,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <utility>
 
 namespace android::base {
 
@@ -105,8 +106,7 @@ void Win32UnicodeString::resize(size_t newSize) {
         str_[newSize] = 0;
         size_ = newSize;
     } else {
-        wchar_t* oldStr = str_;
-        str_ = new wchar_t[newSize + 1u];
+        wchar_t* oldStr = std::exchange(str_, new wchar_t[newSize + 1u]);
         size_t copySize = std::min<size_t>(newSize, size_);
         ::memcpy(str_, oldStr ? oldStr : L"", copySize * sizeof(wchar_t));
         str_[copySize] = L'\0';
@@ -136,10 +136,8 @@ void Win32UnicodeString::append(const Win32UnicodeString& other) {
 }
 
 wchar_t* Win32UnicodeString::release() {
-    wchar_t* result = str_;
-    str_ = nullptr;
     size_ = 0u;
-    return result;
+    return std::exchange(str_, nullptr);
 }
 
 // static

@@ -89,8 +89,7 @@ class MockRenderChannel final : public gfxstream::RenderChannel {
             }
             full = to_guest_.size() >= capacity_;
             if (full) {
-                on_full = std::move(on_full_);  // one-shot
-                on_full_ = nullptr;
+                on_full = std::exchange(on_full_, nullptr);  // one-shot
             } else {
                 // Echo back to guest queue so reader thread can read it.
                 to_guest_.push_back(std::move(buffer));

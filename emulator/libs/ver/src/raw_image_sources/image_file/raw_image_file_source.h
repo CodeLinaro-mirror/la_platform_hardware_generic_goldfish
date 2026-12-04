@@ -15,6 +15,7 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -35,28 +36,24 @@ struct ImageData {
 
     ImageData() = default;
     ImageData(ImageData&& other) noexcept
-            : width(other.width)
-            , height(other.height)
+            : width(std::exchange(other.width, 0))
+            , height(std::exchange(other.height, 0))
             , num_components(other.num_components)
             , line_size(other.line_size)
             , data(std::move(other.data)) {
         data_ptr = &data[0];
         other.data_ptr = nullptr;
-        other.width = 0;
-        other.height = 0;
     }
     ImageData& operator=(ImageData&& other) noexcept {
         if (this != &other) {
-            width = other.width;
-            height = other.height;
+            width = std::exchange(other.width, 0);
+            height = std::exchange(other.height, 0);
             num_components = other.num_components;
             line_size = other.line_size;
             data = std::move(other.data);
             data_ptr = &data[0];
 
             other.data_ptr = nullptr;
-            other.width = 0;
-            other.height = 0;
         }
         return *this;
     }
