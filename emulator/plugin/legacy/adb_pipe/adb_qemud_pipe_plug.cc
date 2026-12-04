@@ -139,16 +139,7 @@ AdbQemudPipePlug::AdbQemudPipePlug(Private, std::shared_ptr<AdbQemudService> ser
 }
 
 AdbQemudPipePlug::~AdbQemudPipePlug() {
-    if (host_socket_ != nullptr) {
-        auto socket = std::move(host_socket_);
-        if (service_->client_loop()->IsOnLoopThread()) {
-            socket->Close();
-        } else {
-            service_->client_loop()
-                    ->Post([socket = std::move(socket)] { socket->Close(); })
-                    .IgnoreError();
-        }
-    }
+    service_->client_loop()->Dispose(std::move(host_socket_));
 }
 
 void AdbQemudPipePlug::OnConnect() {

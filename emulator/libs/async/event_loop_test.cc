@@ -14,6 +14,7 @@
 #include <optional>
 #include <queue>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "absl/base/config.h"
@@ -1336,6 +1337,162 @@ TEST_P(EventLoopTest, PostVoidWithContextAndMoveOnlyCapture) {
     ASSERT_TRUE(status.ok());
     runUntil(done);
     EXPECT_EQ(captured_val, 42);
+}
+
+namespace {
+
+// Records how EventLoop::Dispose() or DisposeAndWait() closed and released a FakeLoopResource.
+struct DisposeRecord {
+    int close_calls = 0;
+    bool closed_on_loop_thread = false;
+    bool released_on_loop_thread = false;
+    absl::Notification released;
+};
+
+// Stands in for a resource whose Close() must run on the loop thread, like AsyncSocket.
+class FakeLoopResource {
+  public:
+    FakeLoopResource(EventLoop* loop, DisposeRecord* record) : loop_(loop), record_(record) {}
+    ~FakeLoopResource() {
+        record_->released_on_loop_thread = loop_->IsOnLoopThread();
+        record_->released.Notify();
+    }
+
+    void Close() {
+        ++record_->close_calls;
+        record_->closed_on_loop_thread = loop_->IsOnLoopThread();
+    }
+
+  private:
+    EventLoop* const loop_;
+    DisposeRecord* const record_;
+};
+
+}  // namespace
+
+TEST_P(EventLoopTest, DisposeOnLoopThreadClosesAndReleasesBeforeReturning) {
+    runInThread();
+    DisposeRecord record;
+    absl::Notification done;
+
+    absl::Status status = loop->Post([&]() {
+        loop->Dispose(std::make_shared<FakeLoopResource>(loop, &record));
+        EXPECT_EQ(record.close_calls, 1);
+        EXPECT_TRUE(record.released.HasBeenNotified());
+        done.Notify();
+    });
+
+    ASSERT_THAT(status, absl_testing::IsOk());
+    runUntil(done);
+    EXPECT_TRUE(record.closed_on_loop_thread);
+    EXPECT_TRUE(record.released_on_loop_thread);
+}
+
+TEST_P(EventLoopTest, DisposeFromAnotherThreadClosesAndReleasesOnLoopThread) {
+    runInThread();
+    DisposeRecord record;
+    auto resource = std::make_shared<FakeLoopResource>(loop, &record);
+
+    std::thread other_thread([&]() { loop->Dispose(std::move(resource)); });
+    other_thread.join();
+
+    runUntil(record.released);
+    EXPECT_EQ(record.close_calls, 1);
+    EXPECT_TRUE(record.closed_on_loop_thread);
+    EXPECT_TRUE(record.released_on_loop_thread);
+}
+
+TEST_P(EventLoopTest, DisposeIgnoresNullResource) {
+    runInThread();
+    std::thread other_thread([&]() { loop->Dispose(std::shared_ptr<FakeLoopResource>()); });
+    other_thread.join();
+
+    // Had Dispose() posted Close() on the null resource, it would crash the loop before this.
+    absl::Notification done;
+    ASSERT_THAT(loop->Post([&]() { done.Notify(); }), absl_testing::IsOk());
+    runUntil(done);
+}
+
+TEST_P(EventLoopTest, DisposeAfterShutdownReleasesWithoutClose) {
+    runInThread();
+    ASSERT_THAT(loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout), absl_testing::IsOk());
+    DisposeRecord record;
+    auto resource = std::make_shared<FakeLoopResource>(loop, &record);
+
+    std::thread other_thread([&]() { loop->Dispose(std::move(resource)); });
+    other_thread.join();
+
+    EXPECT_TRUE(record.released.HasBeenNotified());
+    EXPECT_EQ(record.close_calls, 0);
+    EXPECT_FALSE(record.released_on_loop_thread);
+}
+
+TEST_P(EventLoopTest, DisposeAndWaitOnLoopThreadClosesAndReleasesBeforeReturning) {
+    runInThread();
+    DisposeRecord record;
+    absl::Notification done;
+
+    absl::Status status = loop->Post([&]() {
+        // On the loop thread, a PostAndWait() would be fatal, so this must close inline.
+        loop->DisposeAndWait(std::make_shared<FakeLoopResource>(loop, &record));
+        EXPECT_EQ(record.close_calls, 1);
+        EXPECT_TRUE(record.released.HasBeenNotified());
+        done.Notify();
+    });
+
+    ASSERT_THAT(status, absl_testing::IsOk());
+    runUntil(done);
+    EXPECT_TRUE(record.closed_on_loop_thread);
+    EXPECT_TRUE(record.released_on_loop_thread);
+}
+
+TEST_P(EventLoopTest, DisposeAndWaitFromAnotherThreadClosesAndReleasesBeforeReturning) {
+    runInThread();
+    DisposeRecord record;
+    auto resource = std::make_shared<FakeLoopResource>(loop, &record);
+    std::promise<std::pair<int, bool>> seen_on_return;
+
+    // QEMU needs a separate thread
+    std::thread other_thread([&]() {
+        loop->DisposeAndWait(std::move(resource));
+        seen_on_return.set_value({record.close_calls, record.released.HasBeenNotified()});
+    });
+    auto seen_future = seen_on_return.get_future();
+    runUntil(seen_future);
+    other_thread.join();
+
+    EXPECT_EQ(seen_future.get(), std::make_pair(1, true));
+    EXPECT_TRUE(record.closed_on_loop_thread);
+    EXPECT_TRUE(record.released_on_loop_thread);
+}
+
+TEST_P(EventLoopTest, DisposeAndWaitIgnoresNullResource) {
+    runInThread();
+    std::promise<void> returned;
+
+    // QEMU needs a separate thread
+    std::thread other_thread([&]() {
+        // Had DisposeAndWait() posted Close() on the null resource, it would crash the loop.
+        loop->DisposeAndWait(std::shared_ptr<FakeLoopResource>());
+        returned.set_value();
+    });
+    auto returned_future = returned.get_future();
+    runUntil(returned_future);
+    other_thread.join();
+}
+
+TEST_P(EventLoopTest, DisposeAndWaitAfterShutdownReleasesWithoutClose) {
+    runInThread();
+    ASSERT_THAT(loop->ShutdownAndWait(EventLoop::kDefaultShutdownTimeout), absl_testing::IsOk());
+    DisposeRecord record;
+    auto resource = std::make_shared<FakeLoopResource>(loop, &record);
+
+    std::thread other_thread([&]() { loop->DisposeAndWait(std::move(resource)); });
+    other_thread.join();
+
+    EXPECT_TRUE(record.released.HasBeenNotified());
+    EXPECT_EQ(record.close_calls, 0);
+    EXPECT_FALSE(record.released_on_loop_thread);
 }
 
 TEST_P(EventLoopTest, CancelTimerBeforeLoopRunsDoesNotHang) {

@@ -41,13 +41,7 @@ class ScopedAsyncResource {
 
     ~ScopedAsyncResource() {
         if (resource_ && loop_) {
-            if (loop_->IsOnLoopThread()) {
-                // We are on the loop thread, so we can't block.
-                resource_->Close();
-            } else {
-                // We are on a different thread. It's safe to block.
-                loop_->PostAndWait([res = std::move(resource_)]() { res->Close(); }).IgnoreError();
-            }
+            loop_->DisposeAndWait(std::move(resource_));
         }
     }
 
@@ -58,13 +52,7 @@ class ScopedAsyncResource {
     ScopedAsyncResource& operator=(ScopedAsyncResource&& other) noexcept {
         if (this != &other) {
             if (resource_ && loop_) {
-                if (loop_->IsOnLoopThread()) {
-                    resource_->Close();
-                } else {
-                    loop_->PostAndWait([res = std::move(resource_)]() {
-                             res->Close();
-                         }).IgnoreError();
-                }
+                loop_->DisposeAndWait(std::move(resource_));
             }
             resource_ = std::move(other.resource_);
             loop_ = std::exchange(other.loop_, nullptr);
