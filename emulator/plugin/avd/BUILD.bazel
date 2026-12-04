@@ -195,6 +195,7 @@ cc_library(
         ":avd_universe",
         "//emulator/libs/async:async_testing",
         "//emulator/libs/metrics",
+        "//emulator/libs/metrics:metrics_uuid",
         "//emulator/libs/system:test-headers",
         "//emulator/plugin/adb-vsock/host:shell_runner",
         "//emulator/plugin/grpc/input:contact_table",

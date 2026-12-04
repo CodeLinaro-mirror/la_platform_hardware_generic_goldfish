@@ -20,20 +20,30 @@
 #include <google/protobuf/io/zero_copy_stream_impl.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <system_error>
+
+#include "absl/strings/str_format.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 
 #include "android/base/system.h"
 #include "android/base/testing/test_temp_dir.h"
 #include "android/process/process.h"
-#include "goldfish/async/testing/test_event_loop.h"
+#include "goldfish/file/file.h"
+#include "goldfish/metrics/configure_metrics_writer.h"
+#include "goldfish/metrics/metrics_reporter.h"
+#include "goldfish/metrics/uuid.h"
+#include "goldfish/system/testing/fake_clocks.h"
 #include "google_logs_publishing.pb.h"
 
 namespace goldfish::metrics {
 
 namespace fs = std::filesystem;
 using android::base::TestTempDir;
-using goldfish::async::testing::TestEventLoop;
 
 class StudioFileMetricsWriterTest : public ::testing::Test {
   protected:
@@ -48,9 +58,8 @@ class StudioFileMetricsWriterTest : public ::testing::Test {
 
 TEST_F(StudioFileMetricsWriterTest, WriteEvent) {
     std::string sessionId = "test-session";
-    auto main_loop = TestEventLoop::Create();
     {
-        StudioFileMetricsWriter writer(temp_path(), sessionId, *main_loop);
+        StudioFileMetricsWriter writer(temp_path(), sessionId);
         android_studio::AndroidStudioEvent event;
         event.set_kind(android_studio::AndroidStudioEvent::EMULATOR_PING);
         writer.Write({.time_ms = 1234, .as_event = std::move(event)});
@@ -85,9 +94,8 @@ TEST_F(StudioFileMetricsWriterTest, WriteEvent) {
 
 TEST_F(StudioFileMetricsWriterTest, WriteMultipleEvents) {
     std::string sessionId = "test-session-multiple";
-    auto main_loop = TestEventLoop::Create();
     {
-        StudioFileMetricsWriter writer(temp_path(), sessionId, *main_loop);
+        StudioFileMetricsWriter writer(temp_path(), sessionId);
         for (int i = 0; i < 5; ++i) {
             android_studio::AndroidStudioEvent event;
             event.set_kind(android_studio::AndroidStudioEvent::EMULATOR_PING);
@@ -122,9 +130,8 @@ TEST_F(StudioFileMetricsWriterTest, WriteMultipleEvents) {
 
 TEST_F(StudioFileMetricsWriterTest, FileRotationByRecordCount) {
     std::string sessionId = "test-session-rotation-count";
-    auto main_loop = TestEventLoop::Create();
     {
-        StudioFileMetricsWriter writer(temp_path(), sessionId, *main_loop);
+        StudioFileMetricsWriter writer(temp_path(), sessionId);
         // kMaxRecordsPerFile is 1000.
         for (int i = 0; i < 1001; ++i) {
             android_studio::AndroidStudioEvent event;
@@ -144,44 +151,74 @@ TEST_F(StudioFileMetricsWriterTest, FileRotationByRecordCount) {
     EXPECT_EQ(trk_file_count, 2);
 }
 
-// TODO(whollins): Enable this test once we have a mockable clock interface
-// (e.g. absl::time/clock_interface.h) available in our abseil version.
-TEST_F(StudioFileMetricsWriterTest, DISABLED_FileRotationByTime) {
+TEST_F(StudioFileMetricsWriterTest, FileRotationByTime) {
     std::string sessionId = "test-session-rotation-time";
-    auto main_loop = TestEventLoop::Create();
+    ::goldfish::system::testing::FakeSteadyClock clock;
     {
-        StudioFileMetricsWriter writer(temp_path(), sessionId, *main_loop);
+        StudioFileMetricsWriter writer(temp_path(), sessionId, clock);
 
         android_studio::AndroidStudioEvent event;
         event.set_kind(android_studio::AndroidStudioEvent::EMULATOR_PING);
         writer.Write({.time_ms = 100, .as_event = std::move(event)});
 
-        // Initial file is .open
+        // Initial file is .open and stays open before kMaxFileDuration (10 minutes).
+        clock.Advance(absl::Minutes(5));
+        writer.Flush();
         int open_count = 0;
         for (const auto& entry : fs::directory_iterator(temp_path())) {
             if (entry.path().extension() == ".open") open_count++;
         }
         EXPECT_EQ(open_count, 1);
 
-        // kMaxFileDuration is 10 minutes.
-        // The timer runs every 10s.
-        main_loop->AdvanceClock(absl::Minutes(11));
-        main_loop->RunAll();
+        // Once kMaxFileDuration has elapsed, Flush() finalizes .open -> .trk and removes .lock.
+        clock.Advance(absl::Minutes(6));
+        writer.Flush();
 
-        // Now it should be .trk
         int trk_count = 0;
+        int remaining_open = 0;
+        int remaining_lock = 0;
         for (const auto& entry : fs::directory_iterator(temp_path())) {
             if (entry.path().extension() == ".trk") trk_count++;
+            if (entry.path().extension() == ".open") remaining_open++;
+            if (entry.path().extension() == ".lock") remaining_lock++;
         }
         EXPECT_EQ(trk_count, 1);
+        EXPECT_EQ(remaining_open, 0);
+        EXPECT_EQ(remaining_lock, 0);
+
+        // Calling Flush() again with no open file must be a no-op.
+        writer.Flush();
+        int open_after_noop_flush = 0;
+        int lock_after_noop_flush = 0;
+        for (const auto& entry : fs::directory_iterator(temp_path())) {
+            if (entry.path().extension() == ".open") open_after_noop_flush++;
+            if (entry.path().extension() == ".lock") lock_after_noop_flush++;
+        }
+        EXPECT_EQ(open_after_noop_flush, 0);
+        EXPECT_EQ(lock_after_noop_flush, 0);
+
+        // A subsequent Write() opens a new spool file with a fresh kMaxFileDuration deadline.
+        android_studio::AndroidStudioEvent second_event;
+        second_event.set_kind(android_studio::AndroidStudioEvent::EMULATOR_PING);
+        writer.Write({.time_ms = 200, .as_event = std::move(second_event)});
+        clock.Advance(absl::Minutes(5));
+        writer.Flush();
+
+        int open_second = 0;
+        int trk_second = 0;
+        for (const auto& entry : fs::directory_iterator(temp_path())) {
+            if (entry.path().extension() == ".open") open_second++;
+            if (entry.path().extension() == ".trk") trk_second++;
+        }
+        EXPECT_EQ(open_second, 1);
+        EXPECT_EQ(trk_second, 1);
     }
 }
 
 TEST_F(StudioFileMetricsWriterTest, DestructorFinalizesFile) {
     std::string sessionId = "test-session-destructor";
-    auto main_loop = TestEventLoop::Create();
     {
-        StudioFileMetricsWriter writer(temp_path(), sessionId, *main_loop);
+        StudioFileMetricsWriter writer(temp_path(), sessionId);
         android_studio::AndroidStudioEvent event;
         event.set_kind(android_studio::AndroidStudioEvent::EMULATOR_PING);
         writer.Write({.time_ms = 100, .as_event = std::move(event)});
@@ -319,8 +356,7 @@ TEST_F(StudioFileMetricsWriterTest, FinalizeAbandonedFilesDeduplicatesSessionIds
 
 TEST_F(StudioFileMetricsWriterTest, FilenameFormatAndCounter) {
     std::string sessionId = "format-test";
-    auto main_loop = TestEventLoop::Create();
-    StudioFileMetricsWriter writer(temp_path(), sessionId, *main_loop);
+    StudioFileMetricsWriter writer(temp_path(), sessionId);
 
     auto write_event = [&](int i) {
         android_studio::AndroidStudioEvent event;
@@ -356,40 +392,122 @@ TEST_F(StudioFileMetricsWriterTest, FilenameFormatAndCounter) {
 
 TEST_F(StudioFileMetricsWriterTest, LockFileManagement) {
     std::string sessionId = "lock-test";
-    auto main_loop = TestEventLoop::Create();
     int pid = android::base::System::GetCurrentProcessPid();
     fs::path lock_path =
             temp_path() / absl::StrFormat("emulator-metrics2-%s-%d-0.open.lock", sessionId, pid);
 
     {
-        StudioFileMetricsWriter writer(temp_path(), sessionId, *main_loop);
+        StudioFileMetricsWriter writer(temp_path(), sessionId);
+        EXPECT_EQ(writer.FlushInterval(), absl::Seconds(10));
+
+        // Flush() before any Write() must be a no-op.
+        writer.Flush();
+        EXPECT_FALSE(fs::exists(lock_path));
+
         android_studio::AndroidStudioEvent event;
         event.set_kind(android_studio::AndroidStudioEvent::EMULATOR_PING);
         writer.Write({.time_ms = 100, .as_event = std::move(event)});
 
         // 1. Check creation
         EXPECT_TRUE(fs::exists(lock_path));
-        // Backdate the lock file's write time before advancing the simulated
-        // event-loop clock. Because AdvanceClock() does not advance the OS wall
-        // clock, both the initial creation and the refresh touch() can otherwise
-        // fall within the same OS filesystem timestamp tick on fast machines.
+        // Backdate the lock file's write time before calling Flush() so the
+        // initial creation and refresh touch() cannot share the same OS
+        // filesystem timestamp tick on fast machines.
         std::error_code ec;
         std::filesystem::last_write_time(
                 lock_path, std::filesystem::file_time_type::clock::now() - std::chrono::seconds(10),
                 ec);
         EXPECT_FALSE(ec) << ec.message();
-        auto initial_time = android::base::file::last_write_time(lock_path).value();
+        auto initial_time = android::base::file::last_write_time(lock_path);
+        ASSERT_TRUE(initial_time.ok()) << initial_time.status();
 
         // 2. Check refresh
-        // The timer runs every 10s. Advance enough time for at least one trigger.
-        main_loop->AdvanceClock(absl::Seconds(11));
-        main_loop->RunAll();
+        writer.Flush();
 
-        auto refreshed_time = android::base::file::last_write_time(lock_path).value();
-        EXPECT_GT(refreshed_time, initial_time);
+        auto refreshed_time = android::base::file::last_write_time(lock_path);
+        ASSERT_TRUE(refreshed_time.ok()) << refreshed_time.status();
+        EXPECT_GT(*refreshed_time, *initial_time);
     }
 
     // 3. Check deletion on finalization (destructor)
+    EXPECT_FALSE(fs::exists(lock_path));
+}
+
+TEST_F(StudioFileMetricsWriterTest, ConfigureMetricsWriterInstallsStudioWriter) {
+    const int pid = android::base::System::GetCurrentProcessPid();
+    MetricsReporter reporter(Uuid::Generate());
+    ConfigureMetricsWriter(reporter,
+                           {.type = MetricsWriterType::kStudio, .studio_spool_dir = temp_path()});
+    const fs::path open_path = temp_path() / absl::StrFormat("emulator-metrics2-%s-%d-0.open",
+                                                             reporter.session_id(), pid);
+    const fs::path trk_path = temp_path() / absl::StrFormat("emulator-metrics2-%s-%d-0.trk",
+                                                            reporter.session_id(), pid);
+    const fs::path lock_path = temp_path() / absl::StrFormat("emulator-metrics2-%s-%d-0.open.lock",
+                                                             reporter.session_id(), pid);
+
+    reporter.Report([](android_studio::AndroidStudioEvent& event) {
+        event.set_kind(android_studio::AndroidStudioEvent::EMULATOR_PING);
+    });
+    reporter.Flush();
+    EXPECT_TRUE(fs::exists(open_path));
+    EXPECT_TRUE(fs::exists(lock_path));
+
+    reporter.Shutdown();
+    EXPECT_FALSE(fs::exists(open_path));
+    EXPECT_FALSE(fs::exists(lock_path));
+    EXPECT_TRUE(fs::exists(trk_path));
+}
+
+TEST_F(StudioFileMetricsWriterTest, ReporterRefreshesLockFileOnWorkerThread) {
+    class FastFlushStudioFileMetricsWriter final : public StudioFileMetricsWriter {
+      public:
+        FastFlushStudioFileMetricsWriter(const fs::path& spool_dir, const std::string& session_id,
+                                         absl::Duration flush_interval)
+                : StudioFileMetricsWriter(spool_dir, session_id), flush_interval_(flush_interval) {}
+
+        absl::Duration FlushInterval() const override { return flush_interval_; }
+
+      private:
+        const absl::Duration flush_interval_;
+    };
+
+    const int pid = android::base::System::GetCurrentProcessPid();
+    MetricsReporter reporter(Uuid::Generate());
+    reporter.SetWriter(std::make_unique<FastFlushStudioFileMetricsWriter>(
+            temp_path(), reporter.session_id(), absl::Milliseconds(200)));
+    const fs::path lock_path = temp_path() / absl::StrFormat("emulator-metrics2-%s-%d-0.open.lock",
+                                                             reporter.session_id(), pid);
+
+    reporter.Report([](android_studio::AndroidStudioEvent& event) {
+        event.set_kind(android_studio::AndroidStudioEvent::EMULATOR_PING);
+    });
+    reporter.Flush();
+    ASSERT_TRUE(fs::exists(lock_path));
+
+    // Backdate the lock file before subsequent 200 ms flush ticks and confirm
+    // MetricsReporter's worker thread periodically invokes Flush() to refresh it.
+    std::error_code ec;
+    std::filesystem::last_write_time(
+            lock_path, std::filesystem::file_time_type::clock::now() - std::chrono::seconds(10),
+            ec);
+    ASSERT_FALSE(ec) << ec.message();
+    // Capture threshold *after* backdating so even a long scheduling stall between
+    // calls cannot make the backdated mtime exceed refresh_threshold.
+    const absl::Time refresh_threshold = absl::Now() - absl::Seconds(5);
+
+    bool refreshed = false;
+    const absl::Time deadline = absl::Now() + absl::Seconds(5);
+    while (absl::Now() < deadline) {
+        auto current_time = android::base::file::last_write_time(lock_path);
+        if (current_time.ok() && *current_time > refresh_threshold) {
+            refreshed = true;
+            break;
+        }
+        absl::SleepFor(absl::Milliseconds(20));
+    }
+    EXPECT_TRUE(refreshed) << "MetricsReporter worker thread did not refresh lock file";
+
+    reporter.Shutdown();
     EXPECT_FALSE(fs::exists(lock_path));
 }
 

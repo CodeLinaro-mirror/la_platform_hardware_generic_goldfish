@@ -34,13 +34,7 @@ thread_local const MetricsReporter* g_active_worker_reporter = nullptr;
 
 }  // namespace
 
-MetricsReporter::MetricsReporter(Uuid session_id) : MetricsReporter(session_id, kFlushInterval) {}
-
-MetricsReporter::MetricsReporter(Uuid session_id, absl::Duration flush_interval)
-        : session_id_(session_id.ToString())
-        , flush_interval_(flush_interval > absl::ZeroDuration() ? flush_interval : kFlushInterval) {
-    DCHECK_GT(flush_interval, absl::ZeroDuration())
-            << "MetricsReporter flush_interval must be positive";
+MetricsReporter::MetricsReporter(Uuid session_id) : session_id_(session_id.ToString()) {
     debug_printer_.SetSingleLineMode(true);
     LOG(INFO) << "Metrics session started: " << session_id_;
 }
@@ -103,7 +97,13 @@ void MetricsReporter::SetWriter(std::unique_ptr<MetricsWriter> writer) {
             }
         }
         if (started_writer != nullptr) {
-            worker_thread_ = std::thread(&MetricsReporter::Run, this, started_writer);
+            // Query FlushInterval() once under shutdown_mutex_ before starting the worker thread so
+            // it can never run concurrently with BeginShutdown(), Write(), or Flush().
+            const absl::Duration flush_interval = started_writer->FlushInterval();
+            CHECK_GT(flush_interval, absl::ZeroDuration())
+                    << "MetricsWriter::FlushInterval() must be positive";
+            worker_thread_ =
+                    std::thread(&MetricsReporter::Run, this, started_writer, flush_interval);
             return;
         }
     }
@@ -173,11 +173,11 @@ void MetricsReporter::Flush() {
     mutex_.Await(absl::Condition(&flushed));
 }
 
-void MetricsReporter::Run(MetricsWriter* writer) {
+void MetricsReporter::Run(MetricsWriter* writer, const absl::Duration flush_interval) {
     DCHECK(writer != nullptr);
     VLOG(1) << "Metrics reporter Run enter";
     g_active_worker_reporter = this;
-    absl::Time next_flush = absl::Now() + flush_interval_;
+    absl::Time next_flush = absl::Now() + flush_interval;
     while (true) {
         std::optional<MetricsEvent> event;
         bool flush = false;
@@ -201,8 +201,8 @@ void MetricsReporter::Run(MetricsWriter* writer) {
             flush = !shutdown_ && (!woke_for_condition || absl::Now() >= next_flush);
         }
 
-        // Write() and Flush() run without mutex_: a Flush() can upload for up to 15 s, and
-        // Report() must not wait for it.
+        // Write() and Flush() run without mutex_: a Flush() can upload for up to 15 s or block
+        // on disk I/O, and Report() must not wait for it.
         if (event) {
             LogEventForDebug(*event);
             writer->Write(std::move(*event));
@@ -214,9 +214,9 @@ void MetricsReporter::Run(MetricsWriter* writer) {
         }
 
         if (flush) {
-            VLOG(1) << "Flushing metrics (every " << flush_interval_ << ")";
+            VLOG(1) << "Flushing metrics (every " << flush_interval << ")";
             writer->Flush();
-            next_flush = absl::Now() + flush_interval_;
+            next_flush = absl::Now() + flush_interval;
         }
     }
     g_active_worker_reporter = nullptr;

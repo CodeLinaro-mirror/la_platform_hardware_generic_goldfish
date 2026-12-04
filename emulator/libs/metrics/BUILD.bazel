@@ -30,6 +30,7 @@ cc_library(
         ],
         "//conditions:default": [],
     }),
+    visibility = ["//visibility:public"],
     deps = [
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
@@ -121,6 +122,7 @@ cc_test(
     deps = [
         ":fake_metrics_writer",
         ":metrics_reporter",
+        ":metrics_uuid",
         ":metrics_writer",
         "//emulator/libs/test:googletest_main",
         "@abseil-cpp//absl/base:core_headers",
@@ -142,7 +144,6 @@ cc_library(
         ":playstore_metrics_writer",
         ":studio_file_metrics_writer",
         ":text_metrics_writer",
-        "//emulator/libs/async:async_api",
         "//emulator/libs/file",
     ],
 )
@@ -251,14 +252,17 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":metrics_writer",
-        "//emulator/libs/async:async_api",
         "//emulator/libs/file",
         "//emulator/libs/process",
         "//emulator/libs/system",
+        "//emulator/libs/system:steady_clock",
+        "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
         "@abseil-cpp//absl/strings:str_format",
         "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
         "@protobuf",
         "@re2",
         "@studio_stats//:google_logs_publishing_cc_proto",
@@ -270,11 +274,17 @@ cc_test(
     size = "small",
     srcs = ["studio_file_metrics_writer_test.cc"],
     deps = [
+        ":configure_metrics_writer",
+        ":metrics_reporter",
+        ":metrics_uuid",
         ":studio_file_metrics_writer",
-        "//emulator/libs/async:async_testing",
+        "//emulator/libs/file",
         "//emulator/libs/process",
+        "//emulator/libs/system",
         "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/time",
     ],
 )
 
@@ -338,9 +348,9 @@ cc_test(
     deps = [
         ":configure_metrics_writer",
         ":metrics_reporter",
+        ":metrics_uuid",
         ":metrics_writer",
         ":playstore_metrics_writer",
-        "//emulator/libs/async:async_testing",
         "//emulator/libs/http:web_server",
         "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
@@ -378,6 +388,7 @@ cc_test(
     srcs = ["snapshot_metrics_test.cc"],
     deps = [
         ":fake_metrics_writer",
+        ":metrics_uuid",
         ":snapshot_metrics",
         "//emulator/libs/test:googletest_main",
     ],

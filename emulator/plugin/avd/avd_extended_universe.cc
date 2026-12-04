@@ -205,7 +205,7 @@ absl::Status AvdExtendedUniverse::Initialize() {
     avd_universe.metrics_reporter =
             std::make_unique<::goldfish::metrics::MetricsReporter>(avd_props.metrics_session_id);
     ::goldfish::metrics::ConfigureMetricsWriter(*avd_universe.metrics_reporter,
-                                                avd_props.metrics_writer_config, *client_loop);
+                                                avd_props.metrics_writer_config);
     UpdateSnapshotsCrashAnnotation("", std::nullopt, std::nullopt);
     // PING every 5 minutes.
     avd_universe.metrics_ping_timer = client_loop->ScheduleRepeating(

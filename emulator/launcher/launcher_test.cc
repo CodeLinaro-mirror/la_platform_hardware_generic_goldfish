@@ -69,6 +69,7 @@
 #include "goldfish/metrics/metrics_reporter.h"
 #include "goldfish/metrics/metrics_writer.h"
 #include "goldfish/metrics/studio_file_metrics_writer.h"
+#include "goldfish/metrics/uuid.h"
 #include "goldfish/network/endpoint.h"
 #include "goldfish/storage/storage_capacity.h"
 #include "host-common/constants.h"
@@ -240,7 +241,8 @@ class LauncherTest : public testing::Test {
             LauncherConfig::GetCrashReportsFn get_crash_reports = nullptr,
             std::optional<AvdSessionLock> avd_session_lock = std::nullopt) {
         if (!reporter) {
-            reporter = std::make_unique<::goldfish::metrics::MetricsReporter>();
+            reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(
+                    ::goldfish::metrics::Uuid::Generate());
         }
         if (!avd_session_lock.has_value()) {
             absl::StatusOr<AvdSessionLock> acquired = AvdSessionLock::Acquire(
@@ -527,7 +529,8 @@ TEST_F(LauncherTest, CanLaunchEmulator) {
 
     std::thread trigger = TriggerEmulatorExit(launched, emulator_exit_cb);
 
-    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>();
+    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(
+            ::goldfish::metrics::Uuid::Generate());
     auto mock_writer = std::make_unique<MockMetricsWriter>();
     bool saw_vulkan_icd_metric = false;
     bool saw_clean_exit_crashes_metric = false;
@@ -590,7 +593,8 @@ TEST_F(LauncherTest, ForwardsSignalToEmulator) {
             },
             &callback_set);
 
-    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>();
+    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(
+            ::goldfish::metrics::Uuid::Generate());
     auto mock_writer = std::make_unique<MockMetricsWriter>();
     EXPECT_CALL(*mock_writer, Write(_)).Times(testing::AtLeast(1));
     reporter->SetWriter(std::move(mock_writer));
@@ -1005,7 +1009,8 @@ TEST_F(LauncherTest, HandlesEmulatorExitFailure) {
 
     std::thread trigger = TriggerEmulatorExit(launched, emulator_exit_cb, 1);
 
-    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>();
+    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(
+            ::goldfish::metrics::Uuid::Generate());
     auto mock_writer = std::make_unique<MockMetricsWriter>();
     int64_t final_crashes = -1;
     EXPECT_CALL(*mock_writer, Write(_))
@@ -2656,7 +2661,8 @@ TEST_F(LauncherTest, StartupFailureShutsDownMetricsBeforeClosingSignalHandlers) 
             .WillRepeatedly(Return(nullptr));
     EXPECT_CALL(*mock_launcher, Launch(_, _)).Times(0);
 
-    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>();
+    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(
+            ::goldfish::metrics::Uuid::Generate());
     std::atomic<bool> writer_destroyed{false};
     reporter->SetWriter(std::make_unique<MockMetricsWriter>(&writer_destroyed));
 
@@ -3633,7 +3639,8 @@ TEST_F(LauncherTest, ReturnsInvalidArgumentWhenGetCrashReportsIsNull) {
         .event_loop = *event_loop,
         .process_launcher = std::move(owned_launcher),
         .signal_handlers = std::move(owned_signal_handlers),
-        .metrics_reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(),
+        .metrics_reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(
+                ::goldfish::metrics::Uuid::Generate()),
         .get_crash_reports = nullptr,
         .socket_factory = std::move(owned_socket_factory),
         .user_paths = std::move(user_paths),
