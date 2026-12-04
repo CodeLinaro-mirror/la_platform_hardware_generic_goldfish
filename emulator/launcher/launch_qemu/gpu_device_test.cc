@@ -692,6 +692,55 @@ TEST(GpuDeviceTest, Api36ConfiguresGoldfishPipeGlobalsAndSnapshotDirectory) {
     EXPECT_THAT(params, Not(testing::Contains(HasSubstr("property=secondary_yres"))));
 }
 
+TEST(GpuDeviceTest, LegacyGoldfishPipeForwardsYuv420888ToNv21Feature) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    base::TestSystem sys("");
+    const fs::path avd_content = sys.GetTempRoot()->Path() / "avd";
+    ASSERT_OK(base::file::mkdir_recursive(avd_content, 0755));
+
+    HardwareConfig hw;
+    hw.hw_lcd_width = 1080;
+    hw.hw_lcd_height = 1920;
+
+    {
+        FakeEmulator emu;
+        emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
+        emu.feature_flags().SetEnabledOverride(S::YUV420_888_to_NV21, true);
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(28));
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(avd_content));
+
+        SnapshotDevice snapshot_dev;
+        EXPECT_OK(snapshot_dev.initialize(emu.config()));
+        GpuDevice dev("gpu0", snapshot_dev);
+        EXPECT_OK(dev.initialize(emu.config()));
+
+        const auto params = dev.getQemuParameters(emu.config());
+        EXPECT_THAT(params, testing::Contains(HasSubstr("Yuv420888ToNv21:enabled")));
+        EXPECT_THAT(params, testing::Contains(HasSubstr("YuvCache:disabled")));
+        EXPECT_THAT(params, testing::Contains(HasSubstr("HostComposition:disabled")));
+    }
+
+    {
+        FakeEmulator emu;
+        emu.feature_flags().SetEnabledOverride(S::MINIGBM, false);
+        emu.feature_flags().SetEnabledOverride(S::YUV420_888_to_NV21, false);
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(29));
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(avd_content));
+
+        SnapshotDevice snapshot_dev;
+        EXPECT_OK(snapshot_dev.initialize(emu.config()));
+        GpuDevice dev("gpu0", snapshot_dev);
+        EXPECT_OK(dev.initialize(emu.config()));
+
+        const auto params = dev.getQemuParameters(emu.config());
+        EXPECT_THAT(params, Not(testing::Contains(HasSubstr("Yuv420888ToNv21:enabled"))));
+        EXPECT_THAT(params, testing::Contains(HasSubstr("YuvCache:enabled")));
+        EXPECT_THAT(params, testing::Contains(HasSubstr("HostComposition:enabled")));
+    }
+}
+
 TEST(GpuDeviceTest, LegacyGoldfishPipeEnablesGuestAngleOnApi31To36WhenFeatureEnabled) {
     using S = android_studio::EmulatorFeatureFlagState;
     base::TestSystem sys("");

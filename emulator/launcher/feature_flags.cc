@@ -110,7 +110,6 @@ bool IsIgnoredLegacy(EmulatorFeatureFlag feature) {
     case S::MULTI_DISPLAY:
     case S::VULKAN_NULL_OPTIONAL_STRINGS:
     case S::DYNAMIC_MEDIA_PROFILE:
-    case S::YUV420_888_to_NV21:
     case S::YUV_Cache:
     case S::KEYCODE_FORWARDING:
     case S::VULKAN_IGNORED_HANDLES:

@@ -373,8 +373,12 @@ std::vector<std::string> GpuDevice::getQemuParameters(const EmulatorConfig& emul
                                             : "HasSharedSlotsHostMemoryAllocator:disabled");
         renderer_features.push_back((api_level >= 28) ? "RefCountPipe:enabled"
                                                       : "RefCountPipe:disabled");
-        renderer_features.push_back("YuvCache:enabled");
-        renderer_features.push_back("HostComposition:enabled");
+        renderer_features.push_back((api_level >= 29) ? "YuvCache:enabled" : "YuvCache:disabled");
+        if (ff.IsEnabled(S::YUV420_888_to_NV21)) {
+            renderer_features.push_back("Yuv420888ToNv21:enabled");
+        }
+        renderer_features.push_back((api_level >= 29) ? "HostComposition:enabled"
+                                                      : "HostComposition:disabled");
     } else if (ff.IsEnabled(S::VULKAN_USE_DEDICATED_AHB_MEMORY_TYPE)) {
         // Use a separate memory type for Ahb allocations, to avoid marking them
         // as host visible and coherent on lavapipe, which is not very well supported
