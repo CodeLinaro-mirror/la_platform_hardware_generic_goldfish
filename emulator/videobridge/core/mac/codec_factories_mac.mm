@@ -120,8 +120,7 @@ class DeferredReleaseVideoEncoder : public webrtc::VideoEncoder {
       initialized_ = false;
       to_delete = std::move(delegate_);
       callback_to_delete = std::move(wrapped_callback_);
-      pool_to_release = pixel_buffer_pool_;
-      pixel_buffer_pool_ = nullptr;
+      pool_to_release = std::exchange(pixel_buffer_pool_, nullptr);
       pool_width_ = 0;
       pool_height_ = 0;
     }
@@ -179,8 +178,7 @@ class DeferredReleaseVideoEncoder : public webrtc::VideoEncoder {
     {
       absl::MutexLock lock(&mutex_);
       initialized_ = false;
-      pool_to_release = pixel_buffer_pool_;
-      pixel_buffer_pool_ = nullptr;
+      pool_to_release = std::exchange(pixel_buffer_pool_, nullptr);
       pool_width_ = 0;
       pool_height_ = 0;
       if (!released_ && delegate_) {
@@ -376,8 +374,7 @@ class DeferredReleaseVideoEncoder : public webrtc::VideoEncoder {
         return frame;
       }
       if (!pixel_buffer_pool_ || pool_width_ != width || pool_height_ != height) {
-        old_pool = pixel_buffer_pool_;
-        pixel_buffer_pool_ = nullptr;
+        old_pool = std::exchange(pixel_buffer_pool_, nullptr);
         NSDictionary* pixel_buffer_attributes = @{
 #if !defined(__aarch64__)
           (NSString*)kCVPixelBufferOpenGLCompatibilityKey : @(YES),

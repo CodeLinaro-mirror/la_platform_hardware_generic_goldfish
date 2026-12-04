@@ -310,8 +310,7 @@ std::unique_ptr<NetsimModemClient> MakeClientWithFakeState(
                     {
                         const std::lock_guard<std::mutex> lock(state->mu);
                         if (state->on_execute) {
-                            hook = std::move(state->on_execute);
-                            state->on_execute = nullptr;
+                            hook = std::exchange(state->on_execute, nullptr);
                         }
                     }
                     if (hook) {
@@ -386,8 +385,7 @@ std::unique_ptr<NetsimModemClient> MakeClientWithFakeState(
                             cell_chip->set_kind(::netsim::common::ChipKind::CELLULAR);
                         }
                         if (state->on_list_device) {
-                            hook = std::move(state->on_list_device);
-                            state->on_list_device = nullptr;
+                            hook = std::exchange(state->on_list_device, nullptr);
                         }
                     }
                     if (hook) {

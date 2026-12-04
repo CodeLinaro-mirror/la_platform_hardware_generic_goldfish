@@ -28,8 +28,7 @@ namespace goldfish::display {
 CaptureCompletion& CaptureCompletion::operator=(CaptureCompletion&& other) noexcept {
     if (this != &other) {
         CaptureCompletion replaced = std::move(*this);  // Cancelled when it goes out of scope.
-        callback_ = std::move(other.callback_);
-        other.callback_ = nullptr;
+        callback_ = std::exchange(other.callback_, nullptr);
     }
     return *this;
 }
@@ -39,8 +38,7 @@ CaptureCompletion::~CaptureCompletion() {
 }
 
 void CaptureCompletion::operator()(absl::StatusOr<SlotLease> frame) && {
-    Callback callback = std::move(callback_);  // Invoked at most once.
-    callback_ = nullptr;
+    Callback callback = std::exchange(callback_, nullptr);  // Invoked at most once.
     if (callback != nullptr) std::move(callback)(std::move(frame));
 }
 
