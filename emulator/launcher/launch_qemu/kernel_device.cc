@@ -48,6 +48,9 @@ constexpr int kTestMeminitBlacklistMaxApiLevel = 37;
 // pre-create 1 radio (matching emu-main-dev main-kernel-parameters.cpp).
 constexpr int kVirtioWifiUserspaceRadioMinApiLevel = 31;
 
+// Highest API level whose x86 guests boot with `nopat` (see command_line()).
+constexpr int kNopatMaxApiLevel = 30;
+
 absl::StatusOr<std::string> command_line(const EmulatorConfig& emulator,
                                          const CpuDevice& cpu_device) {
     const Avd& avd = emulator.avd();
@@ -96,6 +99,19 @@ absl::StatusOr<std::string> command_line(const EmulatorConfig& emulator,
         }
         if (cpu_device.accelerator() == "kvm") {
             cl.insert("tsc=reliable");
+        }
+        if (api_level > 0 && api_level <= kNopatMaxApiLevel) {
+            // b/593468788: with `-cpu host` the guest sees PAT, and legacy media
+            // codecs that map RAM write-combining make the kernel print an
+            // "x86/PAT: ... map pfn RAM range req write-combining" line on every
+            // mapping (thousands per playback). Each one is a synchronous UART
+            // write that stalls the vCPU, so API 30 audio/video playback falls
+            // behind. The classic emulator's CPU model does not expose PAT
+            // ("x86/PAT: PAT not supported by CPU"); `nopat` matches it.
+            // API 31+ keep PAT: their host Vulkan memory relies on
+            // write-combining mappings (API 36 CtsGraphicsTestCases times out
+            // with nopat).
+            cl.insert("nopat");
         }
         break;
     case Avd::CpuArchitecture::kRiscV:
