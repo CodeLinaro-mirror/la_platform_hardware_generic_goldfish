@@ -15,10 +15,15 @@
 
 #include "host/commands/modem_simulator/network_service.h"
 
+#include <cstddef>
+#include <limits>
 #include <map>
+#include <optional>
 #include <sstream>
+#include <string_view>
 
 #include "absl/log/log.h"
+#include "absl/strings/numbers.h"
 
 #include "common/libs/utils/files.h"
 #include "host/commands/modem_simulator/device_config.h"
@@ -30,6 +35,26 @@ namespace cuttlefish {
 static const std::string kAreaCode = "2142";
 // string type; four byte GERAN/UTRAN cell ID in hexadecimal format
 static const std::string kCellId = "0000B804";
+
+namespace {
+
+// Returns the number of a remote command such as "AT+REMOTEREG: 1": the text
+// after the colon, with or without the space. The host control connection
+// sends these commands, but the guest can send them too, so the number may be
+// missing or malformed; the command is then to be ignored.
+std::optional<int> ParseRemoteCommandArgument(std::string_view command) {
+  int argument = 0;
+  const size_t colon = command.find(':');
+  if (colon != std::string_view::npos &&
+      absl::SimpleAtoi(command.substr(colon + 1), &argument)) {
+    return argument;
+  }
+  VLOG(1) << "Ignoring a remote command without a valid integer after ':': "
+          << command;
+  return std::nullopt;
+}
+
+}  // namespace
 
 NetworkService::NetworkService(int32_t service_id,
                                ChannelMonitor* channel_monitor,
@@ -1031,8 +1056,14 @@ void NetworkService::HandleSetPreferredNetworkType(const Client& client, std::st
   cmd.SkipPrefix();
 
   int current = cmd.GetNextInt();
-  std::string preferred(cmd.GetNextStr());
-  preferred_mask_new = std::stoi(preferred, nullptr, 16);
+  // <preferred> is a non-negative hexadecimal mask in double quotes.
+  unsigned preferred = 0;
+  if (!absl::SimpleHexAtoi(cmd.GetNextStr(), &preferred) ||
+      preferred > static_cast<unsigned>(std::numeric_limits<int>::max())) {
+    client.SendCommandResponse(kCmeErrorInCorrectParameters);
+    return;
+  }
+  preferred_mask_new = static_cast<int>(preferred);
   if (preferred_mask_new != preferred_network_mode_) {
     current_network_mode_ = (ModemTechnology)getModemTechFromPrefer(preferred_mask_new);
     preferred_network_mode_ = preferred_mask_new;
@@ -1197,8 +1228,11 @@ void NetworkService::HandleReceiveRemoteVoiceDataReg(const Client& client,
                                                      std::string& command) {
   (void)client;
   std::stringstream ss;
-  std::string states = command.substr(std::string("AT+REMOTEREG:").size());
-  int stated = std::stoi(states, nullptr, 10);
+  const std::optional<int> states = ParseRemoteCommandArgument(command);
+  if (!states) {
+    return;
+  }
+  int stated = *states;
 
   UpdateRegisterState(NET_REGISTRATION_UNREGISTERED);
 
@@ -1214,8 +1248,11 @@ void NetworkService::HandleReceiveRemoteCTEC(const Client& client,
   (void)client;
   VLOG(1) << "calling ctec from remote";
   std::stringstream ss;
-  std::string types = command.substr(std::string("AT+REMOTECTEC: ").size());
-  int preferred_mask_new = std::stoi(types, nullptr, 10);
+  const std::optional<int> types = ParseRemoteCommandArgument(command);
+  if (!types) {
+    return;
+  }
+  int preferred_mask_new = *types;
 
   if (preferred_mask_new != preferred_network_mode_) {
     preferred_network_mode_ = preferred_mask_new;
@@ -1241,8 +1278,11 @@ void NetworkService::HandleReceiveRemoteSignal(const Client& client,
                                                std::string& command) {
   (void)client;
   std::stringstream ss;
-  std::string percents = command.substr(std::string("AT+REMOTESIGNAL:").size());
-  int percent = std::stoi(percents, nullptr, 10);
+  const std::optional<int> percents = ParseRemoteCommandArgument(command);
+  if (!percents) {
+    return;
+  }
+  int percent = *percents;
 
   if (percent >= 0 && percent <= 100) {
     signal_strength_percent_ = percent;

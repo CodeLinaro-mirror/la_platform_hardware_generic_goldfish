@@ -19,6 +19,7 @@
     *   **SmsService:** Handles SMS send/receive and PDU management.
     *   **DataService:** Simulates data connection (PDP context) setup.
 * **NVRAM:** `NvramConfig` persists modem state (e.g., phone number, carrier info) across reboots.
+* **Untrusted input:** AT commands, SMS PDUs, and the SIM files that the guest rewrites with `AT+CRSM` all come from the guest. The emulator is built without exceptions, so a call that throws on bad input (`std::stoi`, `substr` past the end) ends the launcher process. Parse numbers with `absl::SimpleAtoi` / `absl::SimpleHexAtoi` and answer `+CME ERROR: 50` (`kCmeErrorInCorrectParameters`) for malformed AT command parameters.
 * **Channel Management:** `ChannelMonitor` uses a background thread and `select()` to multiplex multiple RIL channels and remote control connections.
 
 ## Dependencies

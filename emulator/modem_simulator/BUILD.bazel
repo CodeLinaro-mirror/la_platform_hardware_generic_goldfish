@@ -66,6 +66,7 @@ cc_library(
         "//emulator/modem_simulator/deps",
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/strings",
         "@jsoncpp",
         "@tinyxml2",
     ],
@@ -101,10 +102,19 @@ cc_test(
     visibility = ["//visibility:public"],
     deps = [
         ":modem_simulator_internal",
+        "//emulator/libs/file",
         "//emulator/libs/system",
         "//emulator/libs/system:bazel_info",
         "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
+        "//emulator/modem_simulator/deps",
+        "@abseil-cpp//absl/base:log_severity",
+        "@abseil-cpp//absl/cleanup",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:scoped_mock_log",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
+        "@googletest//:gtest",
     ],
 )
 
