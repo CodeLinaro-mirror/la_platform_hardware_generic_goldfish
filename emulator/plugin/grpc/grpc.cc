@@ -34,6 +34,7 @@
 #include "android/emulation/control/allow_list.h"
 #include "android/emulation/control/basic_token_auth.h"
 #include "android/emulation/control/emulator_controller.h"
+#include "android/emulation/control/incubating/car_service.h"
 #include "android/emulation/control/incubating/modem_service.h"
 #include "android/emulation/control/incubating/screen_recording_impl.h"
 #include "android/emulation/control/incubating/sensor_service_incubating.h"
@@ -143,6 +144,9 @@ std::vector<std::shared_ptr<::grpc::Service>> CreateServices(avd::AvdUniverse& a
     services.emplace_back(std::make_shared<SnapshotServiceImpl>(*vm_operations));
     services.emplace_back(std::make_shared<::android::emulation::control::VehicleServiceImpl>(
             avd_universe.GetVehicleChannel()));
+    services.emplace_back(
+            std::make_shared<::android::emulation::control::incubating::CarServiceImpl>(
+                    avd_universe.GetVehicleChannel()));
     auto service_forwarder =
             std::make_shared<::android::emulation::forwarding::ServiceForwarderImpl>();
     services.emplace_back(service_forwarder);
