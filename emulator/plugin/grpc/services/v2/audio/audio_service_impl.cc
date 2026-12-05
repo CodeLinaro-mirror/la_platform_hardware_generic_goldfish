@@ -725,13 +725,13 @@ class QemuMicrophoneSession final {
     const std::string initial_source_id_;
     const ChunkValidator validator_;
 
-    absl::Mutex stream_mutex_;
+    absl::Mutex stream_mutex_ ABSL_ACQUIRED_BEFORE(buffer_mutex_);
     bool stopped_ ABSL_GUARDED_BY(stream_mutex_) = false;
     AudioStreamConfig active_config_ ABSL_GUARDED_BY(stream_mutex_) = kDefaultMicrophoneConfig;
     std::string active_source_id_ ABSL_GUARDED_BY(stream_mutex_);
     std::unique_ptr<QemuAudioInject> injector_ ABSL_GUARDED_BY(stream_mutex_);
 
-    absl::Mutex buffer_mutex_ ABSL_ACQUIRED_AFTER(stream_mutex_);
+    absl::Mutex buffer_mutex_;
     ::goldfish::SocketBuffer buffer_ ABSL_GUARDED_BY(buffer_mutex_);
     size_t bytes_per_frame_ ABSL_GUARDED_BY(buffer_mutex_) =
             BytesPerStreamFrame(kDefaultMicrophoneConfig);
