@@ -318,6 +318,35 @@ TEST(Kernel, X86WithAehdOverrideOmitsTscReliable) {
     android::base::System::SetEnvironmentVariable("ENABLE_AEHD_IN_QEMU", "");
 }
 
+// b/593468788: API <= 30 x86 guests boot with `nopat`, like the classic
+// emulator whose CPU model has no PAT; newer guests keep PAT.
+TEST(Kernel, LegacyX86GuestsBootWithNopat) {
+    for (const int api_level : {24, 30, 31, 36, 37}) {
+        SCOPED_TRACE(absl::StrCat("api_level=", api_level));
+        FakeEmulator emu;
+        auto hw = HardwareConfig();
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+        SystemImagePaths paths;
+        paths.kernel_image = "some/path/kernel-ranchu";
+        EXPECT_CALL(emu.mock_avd(), GetSystemImagePaths())
+                .WillRepeatedly(testing::ReturnRef(paths));
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(api_level));
+
+        CpuDevice cpu;
+        KernelDevice dev(cpu);
+        EXPECT_OK(dev.initialize(emu.config()));
+        const auto params = dev.getQemuParameters(emu.config());
+        if (api_level <= 30) {
+            EXPECT_THAT(params, testing::Contains(testing::HasSubstr("nopat")));
+        } else {
+            EXPECT_THAT(params, testing::Not(testing::Contains(testing::HasSubstr("nopat"))));
+        }
+    }
+}
+
 namespace {
 
 std::string GetKernelAppend(int api_level, const std::string& cmdline_content = "",
