@@ -398,8 +398,8 @@ class CarServiceImpl::CarEventWriter final
     // pending_sizes_ stays aligned with write_queue_ and snapshots precede incremental updates
     // (never acquired in OnWriteDone()).
     absl::Mutex write_serialize_mutex_ ABSL_ACQUIRED_BEFORE(state_mutex_);
-    // Also acquired before CarServiceImpl::origin_mutex_.
-    mutable absl::Mutex state_mutex_ ABSL_ACQUIRED_AFTER(write_serialize_mutex_);
+    mutable absl::Mutex state_mutex_ ABSL_ACQUIRED_AFTER(write_serialize_mutex_)
+            ABSL_ACQUIRED_BEFORE(service_->origin_mutex_);
 };
 
 CarServiceImpl::CarServiceImpl(VehicleChannel& channel) : channel_(channel) {
