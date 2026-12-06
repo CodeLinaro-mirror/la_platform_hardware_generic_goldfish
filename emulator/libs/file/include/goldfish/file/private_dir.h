@@ -20,10 +20,6 @@
 
 namespace android::base::file {
 
-// Returns `path` with any trailing directory separators and `/.` segments
-// stripped while preserving root paths such as `/` or `C:\`.
-std::filesystem::path StripTrailingSeparators(const std::filesystem::path& path);
-
 // Ensures `dir` exists as a non-symlink directory with owner-only permissions
 // (`0700` on POSIX, protected owner-only DACL on Windows), creating any missing
 // parent directories as private directories, tightening permissive owned

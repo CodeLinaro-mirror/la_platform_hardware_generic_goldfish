@@ -272,7 +272,6 @@ cc_library(
         ":crash_uploader",
         ":undef_crashpad_logging_macros",
         "//emulator/libs/file",
-        "//emulator/libs/file:private_dir",
         "//emulator/libs/process",
         "//emulator/libs/status_macros",
         "//emulator/libs/system",

@@ -70,12 +70,6 @@ void ExpectPrivateDirectoryPermissions(const std::filesystem::path& dir) {
 #endif
 }
 
-TEST(PrivateDirTest, StripTrailingSeparatorsPreservesRootsAndStripsDotSuffixes) {
-    EXPECT_EQ(StripTrailingSeparators("/"), std::filesystem::path("/"));
-    EXPECT_EQ(StripTrailingSeparators("/tmp/foo///"), std::filesystem::path("/tmp/foo"));
-    EXPECT_EQ(StripTrailingSeparators("/tmp/foo/./."), std::filesystem::path("/tmp/foo"));
-}
-
 TEST(PrivateDirTest, EnsurePrivateDirCreatesNestedDirectoryWithPrivatePermissions) {
     TestTempDir temp_dir("ensure_private_dir_nested");
 

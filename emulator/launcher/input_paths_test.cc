@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
 
 #if defined(__aarch64__) && defined(__linux__)
 #include "absl/base/log_severity.h"
@@ -160,6 +161,12 @@ TEST_F(InputPathsTest, ResolveUserPathsMarksSharedUserDirectoryWhenNotOverridden
     EXPECT_EQ(non_ascii_paths.tmp_directory, non_ascii_tmp);
     EXPECT_TRUE(base::file::is_dir(non_ascii_tmp));
     EXPECT_EQ(non_ascii_paths.netsim_discovery_directory, non_ascii_netsim);
+
+    for (const std::string_view suffix : {"/", "/."}) {
+        sys_->EnvSet("ANDROID_EMULATOR_HOME", shared_user_dir.string() + std::string(suffix));
+        ASSERT_OK_AND_ASSIGN(const UserPaths trailing_paths, ResolveUserPaths(tmp_->Path(), false));
+        EXPECT_TRUE(trailing_paths.is_shared_user_directory);
+    }
 }
 
 TEST_F(InputPathsTest, ResolveUserPathsFailsWhenTmpDirectoryIsRegularFile) {
@@ -275,6 +282,24 @@ TEST_F(InputPathsTest, ResolveUserPathsKeepsAvdStoreModeInUserDirDiscoveryFallba
     EXPECT_THAT(base::file::mode(paths.discovery_directory),
                 absl_testing::IsOkAndHolds(
                         testing::Truly([](unsigned mode) { return (mode & 0777) == 0700U; })));
+
+    for (const std::string_view suffix : {"/", "/."}) {
+        const fs::path custom_home = tmp_->Path() / (suffix == "/" ? "custom_slash" : "custom_dot");
+        const fs::path custom_avd_store = custom_home / "avd";
+        ASSERT_OK(base::file::mkdir_recursive(custom_avd_store, 0750));
+        ASSERT_OK(base::file::chmod(custom_avd_store, 0750));
+        sys_->EnvSet("ANDROID_EMULATOR_HOME", custom_home.string() + std::string(suffix));
+
+        ASSERT_OK_AND_ASSIGN(const UserPaths custom_paths, ResolveUserPaths(tmp_->Path(), false));
+        EXPECT_EQ(custom_paths.discovery_directory.lexically_normal(),
+                  custom_avd_store / "running");
+        EXPECT_THAT(base::file::mode(custom_avd_store),
+                    absl_testing::IsOkAndHolds(
+                            testing::Truly([](unsigned mode) { return (mode & 0777) == 0750U; })));
+        EXPECT_THAT(base::file::mode(custom_paths.discovery_directory),
+                    absl_testing::IsOkAndHolds(
+                            testing::Truly([](unsigned mode) { return (mode & 0777) == 0700U; })));
+    }
 }
 #endif
 

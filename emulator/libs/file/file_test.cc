@@ -32,6 +32,50 @@
 
 namespace android::base {
 
+TEST(File, stripTrailingSeparatorsPreservesRootsAndDotDot) {
+    EXPECT_EQ(file::strip_trailing_separators(""), fs::path(""));
+    EXPECT_EQ(file::strip_trailing_separators("/"), fs::path("/"));
+    EXPECT_EQ(file::strip_trailing_separators("///"), fs::path("/"));
+    EXPECT_EQ(file::strip_trailing_separators("/."), fs::path("/"));
+    EXPECT_EQ(file::strip_trailing_separators("."), fs::path("."));
+    EXPECT_EQ(file::strip_trailing_separators("./"), fs::path("."));
+    EXPECT_EQ(file::strip_trailing_separators("./."), fs::path("."));
+    EXPECT_EQ(file::strip_trailing_separators("/tmp/foo///"), fs::path("/tmp/foo"));
+    EXPECT_EQ(file::strip_trailing_separators("/tmp/foo/./."), fs::path("/tmp/foo"));
+    EXPECT_EQ(file::strip_trailing_separators("/tmp/foo/.."), fs::path("/tmp/foo/.."));
+    EXPECT_EQ(file::strip_trailing_separators("/tmp/foo/.hidden"), fs::path("/tmp/foo/.hidden"));
+    EXPECT_EQ(file::strip_trailing_separators("/tmp/foo/bar."), fs::path("/tmp/foo/bar."));
+    EXPECT_EQ(file::strip_trailing_separators(fs::path("/tmp") / "测试_🚀_é" / "." / ""),
+              fs::path("/tmp") / "测试_🚀_é");
+#ifdef _WIN32
+    EXPECT_EQ(file::strip_trailing_separators("C:\\"), fs::path("C:\\"));
+    EXPECT_EQ(file::strip_trailing_separators("C:\\."), fs::path("C:\\"));
+    EXPECT_EQ(file::strip_trailing_separators("C:\\foo\\\\"), fs::path("C:\\foo"));
+    EXPECT_EQ(file::strip_trailing_separators("C:\\foo\\.\\."), fs::path("C:\\foo"));
+#endif
+}
+
+TEST(File, normalizePathNormalizesAndStripsTrailingSeparators) {
+    EXPECT_EQ(file::normalize_path(""), fs::path(""));
+    EXPECT_EQ(file::normalize_path("/"), fs::path("/"));
+    EXPECT_EQ(file::normalize_path("/."), fs::path("/"));
+    EXPECT_EQ(file::normalize_path("."), fs::path("."));
+    EXPECT_EQ(file::normalize_path("./"), fs::path("."));
+    EXPECT_EQ(file::normalize_path("/tmp/foo/"), fs::path("/tmp/foo"));
+    EXPECT_EQ(file::normalize_path("/tmp/foo/."), fs::path("/tmp/foo"));
+    EXPECT_EQ(file::normalize_path("/tmp/foo/./"), fs::path("/tmp/foo"));
+    EXPECT_EQ(file::normalize_path("/tmp/foo//bar/../"), fs::path("/tmp/foo"));
+    EXPECT_EQ(file::normalize_path("/tmp/foo/bar/.."), fs::path("/tmp/foo"));
+    EXPECT_EQ(file::normalize_path("foo/bar/.."), fs::path("foo"));
+    EXPECT_EQ(file::normalize_path("foo/.."), fs::path("."));
+    EXPECT_EQ(file::normalize_path(fs::path("/tmp") / "测试_🚀_é" / "sub" / ".." / ""),
+              fs::path("/tmp") / "测试_🚀_é");
+#ifdef _WIN32
+    EXPECT_EQ(file::normalize_path("C:\\"), fs::path("C:\\"));
+    EXPECT_EQ(file::normalize_path("C:\\foo\\bar\\..\\"), fs::path("C:\\foo"));
+#endif
+}
+
 TEST(File, pathIsDir) {
     TestTempDir tempDir("path_opts");
     EXPECT_FALSE(file::is_dir(tempDir.Path() / "foo"));

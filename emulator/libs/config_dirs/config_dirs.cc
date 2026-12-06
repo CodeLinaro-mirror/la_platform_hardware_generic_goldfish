@@ -35,7 +35,6 @@
 
 #include "android/base/system.h"
 #include "goldfish/file/file.h"
-#include "goldfish/file/private_dir.h"
 
 namespace android::goldfish {
 
@@ -233,12 +232,12 @@ auto ConfigDirs::GetSdkRootDirectory(const fs::path& launcher_dir, bool verbose)
 auto ConfigDirs::GetTempDirectory() -> fs::path {
     auto* sys = System::Get();
     if (std::string android_tmp = sys->EnvGet("ANDROID_TMP"); !android_tmp.empty()) {
-        return base::file::StripTrailingSeparators(fs::path(std::move(android_tmp)));
+        return base::file::strip_trailing_separators(fs::path(std::move(android_tmp)));
     }
     if (std::string test_tmpdir = sys->EnvGet("TEST_TMPDIR"); !test_tmpdir.empty()) {
         // Bazel creates $TEST_TMPDIR with mode 0777 (non-sticky); return a
         // dedicated child directory so EnsurePrivateDir() creates it with 0700.
-        return base::file::StripTrailingSeparators(fs::path(std::move(test_tmpdir))) /
+        return base::file::strip_trailing_separators(fs::path(std::move(test_tmpdir))) /
                "android-tmp";
     }
 #ifdef _WIN32
@@ -248,7 +247,7 @@ auto ConfigDirs::GetTempDirectory() -> fs::path {
         const DWORD written = ::GetTempPathA(len, buf.data());
         if (written > 0 && written <= len) {
             buf.resize(static_cast<size_t>(written));
-            return base::file::StripTrailingSeparators(fs::path(std::move(buf))) /
+            return base::file::strip_trailing_separators(fs::path(std::move(buf))) /
                    "AndroidEmulator";
         }
     }
