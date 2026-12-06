@@ -26,6 +26,8 @@
 // clang-format on
 
 static int sBatteryIsRealized = 0;
+// Charge counter reported for a present battery, in uAh (same as the classic emulator).
+static const uint32_t kDefaultChargeCounterUah = 10000;
 static int sDeviceHasBattery = 0;
 
 #include <assert.h>
@@ -182,6 +184,13 @@ void goldfish_battery_set_prop(int ac, int property, int value) {
 
     if (property == POWER_SUPPLY_PROP_HAS_BATTERY) {
         // Old school phones had separate batteries, so you can remove it and insert it.
+        if (value && !battery_state->hw_has_battery && battery_state->charge_counter == 0) {
+            // The battery was realized as absent (the launcher sends HAS_BATTERY only after
+            // realize), which zeroed the charge counter. Restore the realize-time default so
+            // BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER and the statsd
+            // RemainingBatteryCapacity atom report a charge, like the classic emulator.
+            battery_state->charge_counter = kDefaultChargeCounterUah;
+        }
         battery_state->hw_has_battery = value;
     }
 
@@ -221,6 +230,9 @@ void goldfish_battery_set_prop(int ac, int property, int value) {
             break;
         case POWER_SUPPLY_PROP_CYCLE_COUNT:
             battery_state->cycle_count = value;
+            break;
+        case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+            battery_state->charge_counter = value;
             break;
         }
     }
@@ -336,7 +348,7 @@ static void goldfish_battery_realize(DeviceState* dev, Error** errp) {
         s->health = POWER_SUPPLY_HEALTH_GOOD;
         s->present = 1;
         s->capacity = 100;  // 100% charged
-        s->charge_counter = 10000;
+        s->charge_counter = kDefaultChargeCounterUah;
     } else {
         s->hw_has_battery = 0;
         s->status = POWER_SUPPLY_STATUS_UNKNOWN;
