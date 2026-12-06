@@ -65,6 +65,24 @@ cc_library(
 )
 
 cc_library(
+    name = "host_to_guest_connection",
+    hdrs = [
+        "host_to_guest_connection.h",
+    ],
+    includes = ["."],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//emulator/libs/async:async_api",
+        "//emulator/plugin/hal/plug:hal_plug",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/time",
+    ],
+)
+
+cc_library(
     name = "vsock_impl",
     srcs = [
         "vsock_low_level.c",
@@ -73,6 +91,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":goldfish_vsock_hdrs",
+        ":host_to_guest_connection",
         ":vsock_core",
         ":vsock_port_fwd_internal",
         "//emulator/libs/archive:DequeArchive",
@@ -119,6 +138,20 @@ cc_test(
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/synchronization",
         "@qemu//:qemu-headers-exported",
+    ],
+)
+
+cc_test(
+    name = "host_to_guest_connection_test",
+    size = "small",
+    srcs = ["host_to_guest_connection_test.cc"],
+    deps = [
+        ":host_to_guest_connection",
+        "//emulator/libs/async:async_testing",
+        "//emulator/libs/test:googletest_main",
+        "//emulator/plugin/hal/plug:fake_vsock",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/time",
     ],
 )
 
