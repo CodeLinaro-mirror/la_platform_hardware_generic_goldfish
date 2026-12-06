@@ -55,7 +55,11 @@ absl::Status BuildFeatureSet(std::string_view renderer_features, bool egl_on_egl
     const bool vulkan_supported = IsGoldfishGpuVulkanSupported(guest_api_level);
     features->EglOnEgl.setEnabled(egl_on_egl);
     features->GlesDynamicVersion.setEnabled(true);
-    features->NoDelayCloseColorBuffer.setEnabled(true);
+    // Keep NoDelayCloseColorBuffer off (matching advancedFeatures.ini): API 26-27
+    // guests run with RefCountPipe disabled and rely on FrameBuffer's delayed-close
+    // grace window when SurfaceFlinger closes a ColorBuffer before another process
+    // (e.g. screencap via gralloc_lock/rcReadColorBuffer) opens or reads it.
+    features->NoDelayCloseColorBuffer.setEnabled(false);
     features->Surfaceless.setEnabled(true);
     // API 31..36 (goldfish_pipe) runs host Vulkan emulation alongside host GLES
     // by default, with HostComposition over renderControl. GuestAngle images opt
