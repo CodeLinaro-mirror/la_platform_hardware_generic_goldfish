@@ -72,8 +72,9 @@ TEST(MakeSnapshotVersionTest, LayoutAndHistory) {
     // 5 -> 6 for virtio-serial-pci max_ports capped from 31 to 8,
     // 6 -> 7 for hw.ramSize and vm.heapSize changing from int32 to StorageCapacity (b/586653613),
     // 7 -> 8 for VulkanSnapshots enabled on legacy goldfish_gpu (b/583831442),
-    // 8 -> 9 for the null sdcard drive removed when hw.sdCard=no (b/593248618).
-    EXPECT_EQ(kSnapshotVersionBase, 9);
+    // 8 -> 9 for the null sdcard drive removed when hw.sdCard=no (b/593248618),
+    // 9 -> 10 for explicit fixed PCI slot addresses and eth0 at 08.0 without sdcard (b/594103050).
+    EXPECT_EQ(kSnapshotVersionBase, 10);
 }
 
 TEST(MakeSnapshotVersionTest, GpuDeviceField) {

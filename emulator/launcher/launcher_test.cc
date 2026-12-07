@@ -1674,6 +1674,120 @@ TEST_F(LauncherTest, LegacyApiUserBuildLogsErrorAndOmitsAvdstartLogcatOutput) {
                 testing::Not(testing::Contains(testing::HasSubstr("logcat_output="))));
 }
 
+TEST_F(LauncherTest, AllPciDevicesUseExplicitNonCollidingAddresses) {
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm64__)
+    GTEST_SKIP() << "PCI slot layout check applies to x86 guests.";
+#else
+    using S = android_studio::EmulatorFeatureFlagState;
+    const auto parse_pci_slot = [](std::string_view spec) -> std::optional<int> {
+        const size_t pos = spec.find(",addr=");
+        if (pos == std::string_view::npos) {
+            return std::nullopt;
+        }
+        const std::string_view rest = spec.substr(pos + 6);
+        const std::string_view hex = rest.substr(0, rest.find_first_of(".,"));
+        if (hex.empty()) {
+            return std::nullopt;
+        }
+        int slot = 0;
+        for (const char c : hex) {
+            slot *= 16;
+            if (c >= '0' && c <= '9') {
+                slot += c - '0';
+            } else if (c >= 'a' && c <= 'f') {
+                slot += 10 + (c - 'a');
+            } else if (c >= 'A' && c <= 'F') {
+                slot += 10 + (c - 'A');
+            } else {
+                return std::nullopt;
+            }
+        }
+        return slot;
+    };
+    const auto is_pci_device = [](std::string_view spec) {
+        const std::string_view type = spec.substr(0, spec.find(','));
+        return type.ends_with("-pci") || type == "intel-hda" || type == "goldfish_address_space" ||
+               type == "virtio-gpu-gfxstream";
+    };
+
+    opts.no_netsim = false;
+    opts.no_wifi = false;
+    EmulatorPorts ports{.serial_number = 5554, .adb_port = 5555};
+    ChardevEndpoints chardev_endpoints{.netsim_grpc = "localhost:1234"};
+
+    for (const bool legacy_gpu : {true, false}) {
+        for (const bool sdcard : {false, true}) {
+            SCOPED_TRACE(absl::StrCat(legacy_gpu ? "legacy_gpu" : "virtio_gpu", ", ",
+                                      sdcard ? "hw.sdCard=yes" : "hw.sdCard=no"));
+            auto avd = CreateMockAvd();
+            EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(Return(legacy_gpu ? 32 : 37));
+            hw.hw_sdCard = sdcard;
+            FeatureFlags flags = feature_flags;
+            flags.SetEnabledOverride(S::MINIGBM, !legacy_gpu);
+            flags.SetEnabledOverride(S::VIRTIO_WIFI, true);
+
+            LaunchQemu emulator{EmulatorConfig{ports,
+                                               chardev_endpoints,
+                                               {},
+                                               user_paths,
+                                               emulator_paths,
+                                               *avd,
+                                               opts,
+                                               flags,
+                                               gpu_selection,
+                                               std::nullopt,
+                                               {}}};
+            auto launch_config = emulator.launch_config();
+            ASSERT_TRUE(launch_config.ok()) << launch_config.status();
+
+            // Slots 00 (i440FX) and 01 (PIIX3) are occupied by the pc-i440fx board; slot 02 is
+            // left as an empty gap so x86 disks at 03.0..07.0 stay virtio0..virtio4.
+            absl::flat_hash_map<int, std::string> slots{{0x00, "i440FX"}, {0x01, "PIIX3"}};
+            const auto& args = launch_config->args;
+            for (size_t i = 0; i + 1 < args.size(); ++i) {
+                if (args[i] != "-device" || !is_pci_device(args[i + 1])) {
+                    continue;
+                }
+                const std::string& spec = args[i + 1];
+                const std::optional<int> pinned = parse_pci_slot(spec);
+                ASSERT_TRUE(pinned.has_value())
+                        << "PCI device must have an explicit addr=: '" << spec << "'";
+                EXPECT_NE(*pinned, 0x02)
+                        << "Slot 02.0 must stay unused so disks remain virtio0..virtio4: '" << spec
+                        << "'";
+                EXPECT_FALSE(slots.contains(*pinned))
+                        << "PCI slot 0x" << std::hex << *pinned << " already occupied by '"
+                        << slots[*pinned] << "' when registering '" << spec << "'";
+                slots[*pinned] = spec;
+            }
+
+            if (sdcard) {
+                EXPECT_THAT(args, testing::Contains(
+                                          testing::HasSubstr("virtio-blk-pci,addr=08.0,drive=sdcard")));
+                EXPECT_THAT(args, testing::Contains(
+                                          testing::StartsWith("virtio-net-pci,addr=0c.0,netdev=eth0,")));
+            } else {
+                EXPECT_THAT(args, testing::Contains(
+                                          testing::StartsWith("virtio-net-pci,addr=08.0,netdev=eth0,")));
+                EXPECT_THAT(args, testing::Not(testing::Contains(
+                                          testing::StartsWith("virtio-net-pci,addr=0c.0"))));
+            }
+            EXPECT_THAT(args, testing::Contains("virtio-serial-pci,addr=0a.0,max_ports=8"));
+            EXPECT_THAT(args, testing::Contains(testing::StartsWith("virtio-wifi-pci,netdev=wifi,addr=0b.0,")));
+            EXPECT_THAT(args, testing::Contains("virtio-rng-pci,addr=0e.0"));
+            EXPECT_THAT(args, testing::Contains("virtio-goldfish-vsock-pci,addr=1c.0,guest-cid=3"));
+            if (legacy_gpu) {
+                EXPECT_THAT(args, testing::Contains(
+                                          "goldfish_address_space,id=goldfish_address_space0,addr=1e.0"));
+            } else {
+                EXPECT_THAT(args, testing::Contains(
+                                          testing::StartsWith("virtio-gpu-gfxstream,addr=0f.0,")));
+            }
+        }
+    }
+#endif
+}
+
 TEST_F(LauncherTest, ShutsDownDirectlyWhenNoEmulatorProcess) {
     auto avd = CreateMockAvd();
 
@@ -2565,12 +2679,13 @@ TEST_F(LauncherTest, OmitsVirtioVsockDeviceOnApi30AndIncludesItOnApi31) {
         ASSERT_TRUE(launch_config.ok()) << launch_config.status();
         if (api_level < kVirtioVsockMinApiLevel) {
             EXPECT_THAT(launch_config->args,
-                        testing::Not(testing::Contains("virtio-goldfish-vsock-pci,guest-cid=3")));
+                        testing::Not(testing::Contains(
+                                testing::StartsWith("virtio-goldfish-vsock-pci"))));
             EXPECT_THAT(launch_config->args,
                         testing::Not(testing::Contains(testing::HasSubstr("virtio-goldfish-adb"))));
         } else {
             EXPECT_THAT(launch_config->args,
-                        testing::Contains("virtio-goldfish-vsock-pci,guest-cid=3"));
+                        testing::Contains("virtio-goldfish-vsock-pci,addr=1c.0,guest-cid=3"));
             EXPECT_THAT(launch_config->args,
                         testing::Contains("virtio-goldfish-adb,host_port=5555"));
         }
@@ -2680,7 +2795,7 @@ TEST_F(LauncherTest, DisablesVirtioIoeventfdOnNonKvmAccelerators) {
 
     auto launch_config = emulator.launch_config();
     ASSERT_TRUE(launch_config.ok()) << launch_config.status();
-    EXPECT_THAT(launch_config->args, testing::Contains("virtio-serial-pci,max_ports=8"));
+    EXPECT_THAT(launch_config->args, testing::Contains("virtio-serial-pci,addr=0a.0,max_ports=8"));
     EXPECT_THAT(launch_config->args, testing::Contains("virtio-serial-pci.ioeventfd=off"));
     EXPECT_THAT(launch_config->args, testing::Contains("virtio-blk-pci.ioeventfd=off"));
     EXPECT_THAT(launch_config->args, testing::Contains("virtio-net-pci.ioeventfd=off"));
@@ -2706,7 +2821,8 @@ TEST_F(LauncherTest, DisablesVirtioIoeventfdOnNonKvmAccelerators) {
                                            {}}};
     auto arm_launch_config = arm_emulator.launch_config();
     ASSERT_TRUE(arm_launch_config.ok()) << arm_launch_config.status();
-    EXPECT_THAT(arm_launch_config->args, testing::Contains("virtio-serial-pci,max_ports=8"));
+    EXPECT_THAT(arm_launch_config->args,
+                testing::Contains("virtio-serial-pci,addr=0a.0,max_ports=8"));
     EXPECT_THAT(arm_launch_config->args, testing::Contains("virtio-serial-pci.ioeventfd=off"));
     EXPECT_THAT(arm_launch_config->args, testing::Contains("virtio-blk-pci.ioeventfd=off"));
     EXPECT_THAT(arm_launch_config->args, testing::Contains("virtio-net-pci.ioeventfd=off"));
@@ -2745,7 +2861,7 @@ TEST_F(LauncherTest, KeepsVirtioIoeventfdOnKvm) {
 
     auto launch_config = emulator.launch_config();
     ASSERT_TRUE(launch_config.ok()) << launch_config.status();
-    EXPECT_THAT(launch_config->args, testing::Contains("virtio-serial-pci,max_ports=8"));
+    EXPECT_THAT(launch_config->args, testing::Contains("virtio-serial-pci,addr=0a.0,max_ports=8"));
     EXPECT_THAT(launch_config->args,
                 testing::Not(testing::Contains("virtio-serial-pci.ioeventfd=off")));
     EXPECT_THAT(launch_config->args,

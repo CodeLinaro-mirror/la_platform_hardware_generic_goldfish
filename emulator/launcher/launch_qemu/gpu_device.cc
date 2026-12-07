@@ -501,6 +501,9 @@ std::vector<std::string> GpuDevice::getQemuParameters(const EmulatorConfig& emul
     }
 
     std::vector<std::string> params = {"virtio-gpu-gfxstream"};
+    if (!addr().empty()) {
+        params.push_back(absl::StrCat("addr=", addr()));
+    }
     if (has_external_foldable_display) {
         params.push_back("edid=off");
         params.push_back("max_outputs=2");

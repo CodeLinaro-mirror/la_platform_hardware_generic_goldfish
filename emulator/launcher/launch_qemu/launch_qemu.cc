@@ -139,12 +139,31 @@ absl::Status LaunchQemu::addDevices() {
 
     RETURN_IF_ERROR(addDrives(config_, cpu_device, *this));
 
+    // Fixed PCI slot layout (00.0 and 01.0 are reserved by pc-i440fx; 00.0 by ARM gpex). Every
+    // PCI device gets an explicit address and omitted devices leave a gap rather than shifting
+    // later devices:
+    //   02.0: unused gap so x86 disks at 03.0..07.0 are always virtio0..virtio4 (matching legacy
+    //         x86 vendor sepolicy genfscon rules for /sys/block/vd*/stat).
+    //   03.0..07.0: system, cache, userdata, encrypt, vendor (virtio-blk-pci).
+    //   08.0: sdcard (virtio-blk-pci) when hw.sdCard=yes, else eth0 (virtio-net-pci, virtio5 for
+    //         legacy x86 sepolicy /devices/pci0000:00/0000:00:08.0/virtio5/net).
+    //   09.0: audio (virtio-sound-pci / intel-hda).
+    //   0a.0: virtio-serial-pci.
+    //   0b.0: wifi (virtio-wifi-pci).
+    //   0c.0: eth0 (virtio-net-pci) when sdcard occupies 08.0.
+    //   0d.0: reserved (TV eth1).
+    //   0e.0: virtio-rng-pci.
+    //   0f.0: gpu (virtio-gpu-gfxstream).
+    //   10.0..1b.0: keyboard (virtio-keyboard-pci) and 11 touch/input devices
+    //         (virtio-input-android-pci, head=0..10).
+    //   1c.0: vsock (virtio-goldfish-vsock-pci).
+    //   1e.0: goldfish_address_space.
     addDevice<AudioDevice>("09.0");
 
-    // Hardware RNG device
+    // Hardware RNG device.
     addDevice<ParameterList>(std::initializer_list<std::string>{
         "-device",
-        "virtio-rng-pci",
+        "virtio-rng-pci,addr=0e.0",
     });
 
     // This is needed for virtconsole (logcat, bt, uwb).
@@ -153,7 +172,7 @@ absl::Status LaunchQemu::addDevices() {
     // 6 ports are attached.
     addDevice<ParameterList>(std::initializer_list<std::string>{
         "-device",
-        absl::StrCat("virtio-serial-pci,max_ports=", kVirtioSerialMaxPorts),
+        absl::StrCat("virtio-serial-pci,addr=0a.0,max_ports=", kVirtioSerialMaxPorts),
     });
 
     // virtio logcat consoles, note that order matters here!
@@ -264,7 +283,9 @@ absl::Status LaunchQemu::addDevices() {
     }
 
     // Note that we assume Linux calls first (virtio-net*) ethernet device eth0 etc.
-    addDevice<NetworkDevice>("eth0", "0c.0", /*cellular=*/true,
+    // Use 08.0 when no sdcard occupies it so legacy x86 sepolicy sees eth0 at
+    // /devices/pci0000:00/0000:00:08.0/virtio5/net; fall back to 0c.0 when sdcard owns 08.0.
+    addDevice<NetworkDevice>("eth0", a.Hw().hw_sdCard ? "0c.0" : "08.0", /*cellular=*/true,
                              /*netsim_backend=*/netsim_cellular);
     // TODO TV ethernet addDevice<NetworkDevice>("eth1", "0d.0", /*cellular=*/false,
     // /*netsim_backend=*/false);
@@ -282,11 +303,11 @@ absl::Status LaunchQemu::addDevices() {
     const auto& snapshot_device = addDevice<SnapshotDevice>();
 
     std::string gpu_name = "gpu0";
-    const auto& gpu_device = addDevice<GpuDevice>(gpu_name, snapshot_device);
+    const auto& gpu_device = addDevice<GpuDevice>(gpu_name, "0f.0", snapshot_device);
     addDevice<InitrdDevice>(gpu_device, snapshot_device);
 
-    // Also includes input devices for the display.
-    addDevice<DisplayDevice>(gpu_name);
+    // Also includes input devices for the display (slots 10.0..1b.0).
+    addDevice<DisplayDevice>(gpu_name, 0x10);
 
     const bool use_virtio_gpu = UseVirtioGpu(
             a.ApiLevel(),
@@ -299,7 +320,7 @@ absl::Status LaunchQemu::addDevices() {
         // Our virtio-vsock.
         addDevice<ParameterList>(std::initializer_list<std::string>{
             "-device",
-            "virtio-goldfish-vsock-pci,guest-cid=3",
+            "virtio-goldfish-vsock-pci,addr=1c.0,guest-cid=3",
         });
     }
 
