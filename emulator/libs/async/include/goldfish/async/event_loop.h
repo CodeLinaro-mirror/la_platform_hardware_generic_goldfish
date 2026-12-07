@@ -297,6 +297,58 @@ class EventLoop : public CallbackEventSource<LooperStatusEvent> {
         return Post(std::forward<F>(f), absl::ZeroDuration(), context);
     }
 
+    /**
+     * @brief Closes `resource` on the loop thread and drops this reference there.
+     *
+     * Use this to release a loop-bound resource, such as an AsyncSocket, from code that may
+     * run on any thread (e.g. a destructor). On the loop thread, `resource->Close()` runs
+     * before Dispose() returns. On any other thread, the call is posted without waiting. If
+     * the loop is shutting down or has finished, the post fails, `Close()` is not called, and
+     * `resource` is released on the calling thread, as with any failed Post(). Null is ignored.
+     *
+     * @tparam T A type whose `Close()` must be called on this loop's thread.
+     * @param resource The resource to close.
+     */
+    template <typename T>
+    void Dispose(std::shared_ptr<T> resource) {
+        if (resource == nullptr) {
+            return;
+        }
+        if (IsOnLoopThread()) {
+            resource->Close();
+            return;
+        }
+        Post([resource = std::move(resource)] { resource->Close(); }, absl::ZeroDuration(),
+             PostOptions{.caller_pc = __builtin_return_address(0)})
+                .IgnoreError();
+    }
+
+    /**
+     * @brief Like Dispose(), but returns only after `resource` is closed.
+     *
+     * Use this when the caller must not continue until `resource` is closed, e.g. because its
+     * callbacks use state that the caller is about to tear down. On the loop thread,
+     * `resource->Close()` runs inline. On any other thread, it runs through PostAndWait(), so
+     * by the time DisposeAndWait() returns, `Close()` has run and this reference has been
+     * dropped on the loop thread. If the loop is shutting down or has finished, PostAndWait()
+     * fails, `Close()` is not called, and `resource` is released on the calling thread. Null
+     * is ignored.
+     *
+     * @tparam T A type whose `Close()` must be called on this loop's thread.
+     * @param resource The resource to close.
+     */
+    template <typename T>
+    void DisposeAndWait(std::shared_ptr<T> resource) {
+        if (resource == nullptr) {
+            return;
+        }
+        if (IsOnLoopThread()) {
+            resource->Close();
+            return;
+        }
+        PostAndWait([resource = std::move(resource)] { resource->Close(); }).IgnoreError();
+    }
+
   private:
     absl::Status PostTaskWithOptions(Task task, absl::Duration delay, const PostOptions& options) {
         FlowId flow_id = 0;

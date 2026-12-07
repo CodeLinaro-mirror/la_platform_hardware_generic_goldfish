@@ -201,15 +201,7 @@ absl::Status ConsoleServer::Stop(absl::Duration timeout) {
 
     if (server_to_close) {
         VLOG(1) << "Closing console server listening socket.";
-        if (main_loop_->IsOnLoopThread()) {
-            server_to_close->Close();
-        } else {
-            main_loop_
-                    ->PostAndWait([local_server = std::move(server_to_close)]() {
-                        local_server->Close();
-                    })
-                    .IgnoreError();
-        }
+        main_loop_->DisposeAndWait(std::move(server_to_close));
     }
 
     // Do not early return if server_to_close is null; concurrent Stop() calls must still wait for
