@@ -220,6 +220,7 @@ cc_library(
     visibility = ["//emulator/launcher:__pkg__"],
     deps = [
         ":device",
+        "//emulator/launcher:constants",
         "//emulator/launcher:feature_flags",
         "//emulator/libs/cpu",
         "@abseil-cpp//absl/status:statusor",
@@ -235,6 +236,7 @@ cc_test(
         ":cpu_device",
         ":device",
         ":fake_emulator",
+        "//emulator/launcher:constants",
         "//emulator/libs/status_macros:status_matcher_macros",
         "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
