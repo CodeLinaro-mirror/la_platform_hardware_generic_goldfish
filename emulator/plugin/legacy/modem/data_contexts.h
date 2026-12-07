@@ -107,7 +107,7 @@ class DataContexts final {
     std::string_view AddressForType(PdpType type) const;
 
     std::array<std::optional<Context>, kMaxDataContexts> contexts_;
-    bool legacy_wifi_ = false;
+    const bool legacy_wifi_;
 };
 
 }  // namespace goldfish::legacy

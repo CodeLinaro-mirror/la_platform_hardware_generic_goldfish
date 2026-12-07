@@ -103,13 +103,13 @@ class GsmPipePlug final : public devices::HalPlug,
     void ProcessGuestBytes(std::string_view data);
     void SendToGuest(std::string_view data);
 
-    async::EventLoop* const client_loop_;  ///< Runs all socket I/O for this plug.
-    std::shared_ptr<LegacyModem> modem_;   ///< In-plugin legacy AT modem backend.
-    AtFramer framer_;                      ///< Per-connection AT line / SMS PDU framer.
-    std::string pending_to_modem_;         ///< Guest bytes received before `OnConnect()`.
-    uint64_t sink_id_ = 0U;                ///< Active unsolicited sink handle on `modem_`.
-    bool guest_connected_ = false;         ///< True after `OnConnect()` and before `OnClose()`.
-    bool closed_ = false;                  ///< Terminal flag stopping further I/O.
+    async::EventLoop* const client_loop_;       ///< Runs all socket I/O for this plug.
+    const std::shared_ptr<LegacyModem> modem_;  ///< In-plugin legacy AT modem backend.
+    AtFramer framer_;                           ///< Per-connection AT line / SMS PDU framer.
+    std::string pending_to_modem_;              ///< Guest bytes received before `OnConnect()`.
+    uint64_t sink_id_ = 0U;                     ///< Active unsolicited sink handle on `modem_`.
+    bool guest_connected_ = false;  ///< True after `OnConnect()` and before `OnClose()`.
+    bool closed_ = false;           ///< Terminal flag stopping further I/O.
 };
 
 /**

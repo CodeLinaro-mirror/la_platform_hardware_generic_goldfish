@@ -205,20 +205,20 @@ class LegacyModem final {
     mutable absl::Mutex mu_;
     absl::Clock& clock_;
     std::shared_ptr<const UnsolicitedSink> active_sink_ ABSL_GUARDED_BY(mu_);
-    std::unique_ptr<SimCard> sim_card_ ABSL_GUARDED_BY(mu_);
-    std::unique_ptr<NetworkState> network_state_ ABSL_GUARDED_BY(mu_);
-    std::unique_ptr<DataContexts> data_contexts_ ABSL_GUARDED_BY(mu_);
-    std::string escaped_timezone_ ABSL_GUARDED_BY(mu_);
+    const std::unique_ptr<SimCard> sim_card_ ABSL_GUARDED_BY(mu_);
+    const std::unique_ptr<NetworkState> network_state_ ABSL_GUARDED_BY(mu_);
+    const std::unique_ptr<DataContexts> data_contexts_ ABSL_GUARDED_BY(mu_);
+    const std::string escaped_timezone_;
     /// Zone whose offset NITZ reports; nullopt for the host's own zone as the C
     /// runtime sees it.
-    std::optional<absl::TimeZone> time_zone_ ABSL_GUARDED_BY(mu_);
+    const std::optional<absl::TimeZone> time_zone_;
     absl::Time last_signal_query_time_ ABSL_GUARDED_BY(mu_) = absl::InfinitePast();
     uint64_t next_sink_id_ ABSL_GUARDED_BY(mu_) = 1U;
     uint64_t active_sink_id_ ABSL_GUARDED_BY(mu_) = 0U;
     uint8_t logged_milestones_ ABSL_GUARDED_BY(mu_) = 0U;
     RadioState radio_state_ ABSL_GUARDED_BY(mu_) = RadioState::kOff;
     bool phys_channel_cfg_enabled_ ABSL_GUARDED_BY(mu_) = false;
-    bool snapshot_update_time_ ABSL_GUARDED_BY(mu_) = true;
+    const bool snapshot_update_time_;
     /// The next `AT+CMGF=0` gets no time update; see `OnSnapshotLoaded()`.
     bool skip_init_time_update_ ABSL_GUARDED_BY(mu_) = false;
     bool nitz_sent_ ABSL_GUARDED_BY(mu_) = false;
