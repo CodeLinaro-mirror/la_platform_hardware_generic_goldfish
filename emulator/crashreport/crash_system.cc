@@ -59,7 +59,6 @@
 #include "android/process/process.h"
 #include "android/status/status_macros.h"
 #include "goldfish/file/file.h"
-#include "goldfish/file/private_dir.h"
 #include "goldfish/tools/aemu_version.h"
 
 #ifdef _WIN32
@@ -645,7 +644,7 @@ absl::StatusOr<fs::path> CheckDatabaseDirectory(const fs::path& database_path) {
                 "Crash report database directory is empty. Pass a valid database directory or set ",
                 kCrashDatabaseEnvVar, "."));
     }
-    const fs::path clean_input = file::StripTrailingSeparators(database_path);
+    const fs::path clean_input = file::strip_trailing_separators(database_path);
     auto absolute_path = file::make_absolute(clean_input);
     if (!absolute_path.ok()) {
         return absl::Status(
@@ -653,7 +652,7 @@ absl::StatusOr<fs::path> CheckDatabaseDirectory(const fs::path& database_path) {
                 absl::StrCat("Cannot resolve crash report database path '", database_path.string(),
                              "': ", absolute_path.status().message()));
     }
-    const fs::path clean_abs = file::StripTrailingSeparators(*absolute_path);
+    const fs::path clean_abs = file::strip_trailing_separators(*absolute_path);
     if (file::is_link(clean_input) || file::is_link(clean_abs)) {
         return absl::FailedPreconditionError(
                 absl::StrCat("Refusing to use symlink '", clean_abs.string(),

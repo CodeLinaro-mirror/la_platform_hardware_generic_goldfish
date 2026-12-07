@@ -18,7 +18,6 @@ cc_library(
     ],
     deps = [
         "//emulator/libs/file",
-        "//emulator/libs/file:private_dir",
         "//emulator/libs/system",
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/log:check",
