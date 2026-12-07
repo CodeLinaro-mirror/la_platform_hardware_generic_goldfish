@@ -2127,6 +2127,15 @@ TEST(UseNetsimModemTest, OnlyFromMinApiLevelAndWhenNotDisabled) {
     EXPECT_FALSE(UseNetsimModem(true, kNetsimModemMinApiLevel));
 }
 
+TEST(UsesLegacyGsmPipeTest, OnlyBelowTheVirtioSerialModemApiLevel) {
+    EXPECT_TRUE(UsesLegacyGsmPipe(kMinSupportedApiLevel));
+    EXPECT_TRUE(UsesLegacyGsmPipe(kVirtioSerialModemMinApiLevel - 1));
+    EXPECT_FALSE(UsesLegacyGsmPipe(kVirtioSerialModemMinApiLevel));
+    EXPECT_FALSE(UsesLegacyGsmPipe(kVirtioSerialModemMinApiLevel + 1));
+    EXPECT_FALSE(UsesLegacyGsmPipe(0));
+    EXPECT_FALSE(UsesLegacyGsmPipe(-1));
+}
+
 TEST(UseUwbVirtserialportTest, HonorsVendorPropertyAndSdkFullFallback) {
     EXPECT_TRUE(UseUwbVirtserialport("/dev/uwb0", "36.1", "CP41.260814.003.B1"));
     EXPECT_FALSE(UseUwbVirtserialport("/dev/hvc2", "37.2", "CP41.260831.015"));
@@ -2340,6 +2349,109 @@ TEST_F(LauncherTest, EndToEndMissingNetsimBinaryFallsBackToModemSimulator) {
     int status = RunLauncher(std::move(avd));
     trigger.join();
     mock_log.StopCapturingLogs();
+    EXPECT_EQ(status, 0);
+}
+
+// API 24-30 guests open "pipe:qemud:gsm" in-process via LegacyModem rather than
+// talking to the Cuttlefish modem simulator over virtio-serial. The "modem"
+// virtio-serial port stays attached to a null chardev on API 24-30 so snapshots
+// keep an identical virtio-serial port map.
+TEST_F(LauncherTest, UsesNullModemChardevOnLegacyGsmApiAndSocketFromApi31) {
+    const auto initial_accel = GetCurrentCpuAccelerator();
+    const absl::Cleanup restore_accel = [initial_accel] {
+        ResetCurrentCpuAccelerator(initial_accel);
+    };
+    if (initial_accel == CpuAccelerator::CPU_ACCELERATOR_NONE) {
+        SetCurrentCpuAcceleratorForTesting(CpuAccelerator::CPU_ACCELERATOR_KVM,
+                                           AndroidCpuAcceleration::ANDROID_CPU_ACCELERATION_READY,
+                                           "");
+    }
+
+    struct TestCase {
+        int api_level;
+        bool use_socket_modem;
+    };
+    for (const TestCase& test_case :
+         {TestCase{24, false}, TestCase{30, false}, TestCase{31, true}, TestCase{36, true}}) {
+        SCOPED_TRACE(testing::Message() << "API " << test_case.api_level);
+        auto avd = CreateMockAvd();
+        EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(testing::Return(test_case.api_level));
+        EmulatorPorts ports{.serial_number = 5554, .adb_port = 5555};
+        // Leave modem_simulator empty for API 24-30 (matching Launcher skipping
+        // init_modem_simulator) and populated for API 31+.
+        ChardevEndpoints chardev_endpoints;
+        if (test_case.use_socket_modem) {
+            chardev_endpoints.modem_simulator = "port=5678,host=127.0.0.1,ipv4=on";
+            chardev_endpoints.modem_simulator_host_id = 5679;
+        }
+        LaunchQemu emulator{EmulatorConfig{ports,
+                                           chardev_endpoints,
+                                           {},
+                                           user_paths,
+                                           emulator_paths,
+                                           *avd,
+                                           opts,
+                                           feature_flags,
+                                           gpu_selection,
+                                           std::nullopt,
+                                           {}}};
+
+        auto launch_config = emulator.launch_config();
+        ASSERT_TRUE(launch_config.ok()) << launch_config.status();
+        EXPECT_THAT(launch_config->args,
+                    testing::Contains("virtserialport,chardev=modem,name=modem"));
+        if (test_case.use_socket_modem) {
+            EXPECT_THAT(launch_config->args,
+                        testing::Contains("socket,id=modem,nodelay=on,reconnect-ms=100,"
+                                          "port=5678,host=127.0.0.1,ipv4=on"));
+            EXPECT_THAT(launch_config->args, testing::Not(testing::Contains("null,id=modem")));
+        } else {
+            EXPECT_THAT(launch_config->args, testing::Contains("null,id=modem"));
+            EXPECT_THAT(launch_config->args,
+                        testing::Not(testing::Contains(testing::HasSubstr("socket,id=modem"))));
+            EXPECT_THAT(
+                    launch_config->args,
+                    testing::Not(testing::Contains(testing::HasSubstr("modem_simulator_port="))));
+        }
+    }
+}
+
+TEST_F(LauncherTest, EndToEndApi30SkipsModemSimulatorAndKeepsNullModemPort) {
+    const auto initial_accel = GetCurrentCpuAccelerator();
+    const absl::Cleanup restore_accel = [initial_accel] {
+        ResetCurrentCpuAccelerator(initial_accel);
+    };
+    if (initial_accel == CpuAccelerator::CPU_ACCELERATOR_NONE) {
+        SetCurrentCpuAcceleratorForTesting(CpuAccelerator::CPU_ACCELERATOR_KVM,
+                                           AndroidCpuAcceleration::ANDROID_CPU_ACCELERATION_READY,
+                                           "");
+    }
+
+    auto avd = CreateMockAvd();
+    EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(testing::Return(30));
+    opts.no_netsim = true;
+
+    absl::Notification launched;
+    ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
+
+    auto config_matcher = testing::AllOf(
+            testing::Field(&::goldfish::async::LaunchConfig::exe_path, ExpectedQemuBinary()),
+            testing::Field(
+                    &::goldfish::async::LaunchConfig::args,
+                    testing::AllOf(
+                            testing::Contains("null,id=modem"),
+                            testing::Contains("virtserialport,chardev=modem,name=modem"),
+                            testing::Not(testing::Contains(testing::HasSubstr("socket,id=modem"))),
+                            testing::Not(testing::Contains("netsim-cellular,id=modem")),
+                            testing::Not(testing::Contains(
+                                    testing::HasSubstr("modem_simulator_port="))))));
+
+    ExpectEmulatorLaunch(launched, emulator_exit_cb, nullptr, config_matcher);
+
+    std::thread trigger = TriggerEmulatorExit(launched, emulator_exit_cb);
+
+    int status = RunLauncher(std::move(avd));
+    trigger.join();
     EXPECT_EQ(status, 0);
 }
 

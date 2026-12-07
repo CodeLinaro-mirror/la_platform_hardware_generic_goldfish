@@ -113,14 +113,27 @@ constexpr bool UseVirtioGpu(int api_level, bool minigbm_enabled) {
 // (android.hardware.radio-service.ranchu) works with netsimd's cellular modem.
 // Earlier images abort on the empty operator strings netsimd returns while
 // unregistered (unguarded `operatorNumeric.substr(3)` in getMcc()/getMnc()),
-// so they use the in-process modem simulator, as the classic emulator did.
+// so API 31-36 uses the launcher's in-process modem simulator, and API 24-30
+// uses the plugin's in-process LegacyModem over pipe:qemud:gsm.
 constexpr int kNetsimModemMinApiLevel = 37;
 
-// Whether telephony goes through netsimd's cellular modem (otherwise the
-// launcher starts the in-process modem simulator). `api_level` is
-// `Avd::ApiLevel()`.
+// Whether telephony goes through netsimd's cellular modem (otherwise API 31-36
+// starts the launcher's in-process modem simulator and API 24-30 uses the
+// plugin's in-process LegacyModem). `api_level` is `Avd::ApiLevel()`.
 constexpr bool UseNetsimModem(bool no_netsim_modem_opt, int api_level) {
     return !no_netsim_modem_opt && api_level >= kNetsimModemMinApiLevel;
+}
+
+// Minimum Android API level whose guest RIL talks to the modem over the
+// virtio-serial "modem" port (/dev/vport*p*). Earlier APIs (API 24-30) open
+// the goldfish pipe service "pipe:qemud:gsm", which the plugin serves
+// in-process with LegacyModem.
+constexpr int kVirtioSerialModemMinApiLevel = 31;
+
+// Whether the guest RIL opens "pipe:qemud:gsm" (served in-process by
+// LegacyModem) instead of the virtio-serial "modem" port.
+constexpr bool UsesLegacyGsmPipe(int api_level) {
+    return api_level > 0 && api_level < kVirtioSerialModemMinApiLevel;
 }
 
 // Android 37.2 (26Q4) SDK zips omit vendor-build.prop, so ro.vendor.uwb.dev
