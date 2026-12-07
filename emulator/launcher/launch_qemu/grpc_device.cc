@@ -16,6 +16,8 @@
 
 #include <filesystem>
 #include <initializer_list>
+#include <string_view>
+#include <vector>
 
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -23,6 +25,8 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 
+#include "android/cmdline_definitions.h"
+#include "goldfish/discovery/discovery_cmdline.h"
 #include "goldfish/file/file.h"
 
 namespace android::goldfish {
@@ -77,6 +81,13 @@ std::vector<std::string> GrpcDevice::getQemuParameters(const EmulatorConfig& emu
         params.emplace_back(
                 std::pair{"modem_simulator_port",
                           absl::StrCat(emulator.chardev_endpoints().modem_simulator_host_id)});
+    }
+    if (emulator.opts().tag != nullptr) {
+        std::vector<std::string_view> tags;
+        for (const ParamList* node = emulator.opts().tag; node != nullptr; node = node->next) {
+            tags.emplace_back(node->param != nullptr ? node->param : "");
+        }
+        params.emplace_back("cmdline_tags", ::goldfish::discovery::EncodeCmdlineTags(tags));
     }
 
     auto grpc_params = absl::StrJoin(params, ",", [](std::string* s, const auto& pair) {

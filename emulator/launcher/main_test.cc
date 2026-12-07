@@ -379,5 +379,49 @@ TEST_F(MainTest, QtHideWindowSkipsAndroidCliAndNoGrpcChecks) {
     EXPECT_TRUE(android::base::file::exists(user_dir_ / "userid"));
 }
 
+TEST_F(MainTest, TagFlagDoesNotSuppressDeviceHubChecks) {
+    std::error_code ec;
+    ASSERT_TRUE(fs::remove(android_cli_binary_, ec)) << ec.message();
+
+    {
+        absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kError, ::testing::_,
+                             AllOf(HasSubstr("Android CLI launcher binary is missing"),
+                                   HasSubstr("-no-window"))))
+                .Times(1);
+        log.StartCapturingLogs();
+
+        const MainResult windowed_res = InvokeRunMain(
+                {"-tag", "Studio", "-tag", "experimental", "-no-metrics", "@missing_avd"});
+        log.StopCapturingLogs();
+
+        EXPECT_EQ(windowed_res.exit_code, 1);
+        EXPECT_FALSE(android::base::file::exists(user_dir_ / "userid"));
+    }
+
+    // Putting repeated -tag <value> before -no-window proves all pairs are consumed without
+    // halting option parsing, while -no-window skips Device Hub checks and reaches AVD lookup.
+    {
+        absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kError, ::testing::_,
+                             HasSubstr("Android CLI launcher binary is missing")))
+                .Times(0);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kError, ::testing::_, HasSubstr("unknown option")))
+                .Times(0);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kError, ::testing::_,
+                             HasSubstr("Unknown AVD name [missing_avd]")))
+                .Times(1);
+        log.StartCapturingLogs();
+
+        const MainResult headless_res =
+                InvokeRunMain({"-tag", "Studio", "-tag", "experimental", "-no-window",
+                               "-no-metrics", "@missing_avd"});
+        log.StopCapturingLogs();
+
+        EXPECT_EQ(headless_res.exit_code, 1);
+        EXPECT_TRUE(android::base::file::exists(user_dir_ / "userid"));
+    }
+}
+
 }  // namespace
 }  // namespace android::goldfish

@@ -2,6 +2,20 @@ load("@aemu//tools/clang_tidy:defs.bzl", "clang_tidy_test")
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 
 cc_library(
+    name = "discovery_cmdline",
+    srcs = ["discovery_cmdline.cc"],
+    hdrs = ["include/goldfish/discovery/discovery_cmdline.h"],
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+cc_library(
     name = "emulator_advertisement",
     srcs = ["emulator_advertisement.cc"],
     hdrs = ["include/goldfish/discovery/emulator_advertisement.h"],
@@ -15,6 +29,24 @@ cc_library(
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
+    ],
+)
+
+cc_test(
+    name = "discovery_cmdline_test",
+    size = "small",
+    srcs = ["discovery_cmdline_test.cc"],
+    deps = [
+        ":discovery_cmdline",
+        ":emulator_advertisement",
+        "//emulator/libs/ini_file",
+        "//emulator/libs/process",
+        "//emulator/libs/status_macros:status_matcher_macros",
+        "//emulator/libs/system:test-headers",
+        "//emulator/libs/test:googletest_main",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_matchers",
+        "@abseil-cpp//absl/strings:str_format",
     ],
 )
 
@@ -34,6 +66,8 @@ cc_test(
 clang_tidy_test(
     name = "tidy",
     targets = [
+        ":discovery_cmdline",
+        ":discovery_cmdline_test",
         ":emulator_advertisement",
         ":emulator_advertisement_test",
     ],

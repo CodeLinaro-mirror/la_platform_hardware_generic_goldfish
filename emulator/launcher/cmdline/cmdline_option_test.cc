@@ -159,6 +159,14 @@ int parseOptions(std::vector<const char*> args, AndroidOptions* opts, int* remai
     return result;
 }
 
+std::vector<std::string> ParamListToVector(const ParamList* head) {
+    std::vector<std::string> values;
+    for (const ParamList* node = head; node != nullptr; node = node->next) {
+        values.emplace_back(node->param != nullptr ? node->param : "");
+    }
+    return values;
+}
+
 }  // namespace
 
 TEST(CmdLineOptions, obsoleteOptionsAreIgnored) {
@@ -407,5 +415,135 @@ TEST(CmdLineOptions, androidSerialNoOptionIsParsedAndHelpMatchesCddPattern) {
     const std::string flag_line = list_text.substr(flag_pos, next_line - flag_pos);
     EXPECT_NE(flag_line.find("\"^[a-zA-Z0-9._,-]+$\""), std::string::npos);
     EXPECT_EQ(flag_line.find("^[a-zA-Z0-9._-,]+$"), std::string::npos);
+    stralloc_reset(list_help);
+}
+
+TEST(CmdLineOptions, tagOptionTakesSeparateValueAndPreservesOrderWhenRepeated) {
+    AndroidOptions opts{};
+    int remaining = -1;
+
+    EXPECT_EQ(0, parseOptions({"-tag", "Studio", "-no-window", "@my_avd"}, &opts, &remaining));
+    EXPECT_EQ(0, remaining);
+    EXPECT_EQ(std::vector<std::string>{"Studio"}, ParamListToVector(opts.tag));
+    EXPECT_EQ(1, opts.no_window);
+    EXPECT_EQ(0, opts.qt_hide_window);
+    ASSERT_NE(nullptr, opts.avd);
+    EXPECT_STREQ("my_avd", opts.avd);
+    android_free_options(&opts);
+    EXPECT_EQ(nullptr, opts.tag);
+    EXPECT_EQ(nullptr, opts.avd);
+
+    // Works after other flags and alongside -qt-hide-window.
+    EXPECT_EQ(0, parseOptions({"-qt-hide-window", "-tag", "Studio", "-grpc-use-token"}, &opts,
+                              &remaining));
+    EXPECT_EQ(0, remaining);
+    EXPECT_EQ(1, opts.qt_hide_window);
+    EXPECT_EQ(1, opts.grpc_use_token);
+    EXPECT_EQ(std::vector<std::string>{"Studio"}, ParamListToVector(opts.tag));
+    android_free_options(&opts);
+
+    // Arbitrary values: empty, equals signs, underscores, spaces, quotes, commas, UTF-8, flag-like.
+    for (const char* value :
+         {"", "a=b=c", "foo_bar", "Studio Canary", R"(a,b"c\d)", "测试_🚀_é", "-no-window"}) {
+        EXPECT_EQ(0, parseOptions({"-tag", value}, &opts, &remaining)) << value;
+        EXPECT_EQ(0, remaining) << value;
+        EXPECT_EQ(0, opts.no_window) << value;
+        EXPECT_EQ(std::vector<std::string>{value}, ParamListToVector(opts.tag)) << value;
+        android_free_options(&opts);
+        EXPECT_EQ(nullptr, opts.tag) << value;
+    }
+
+    // Repeated -tag <value> preserves all values in CLI order.
+    EXPECT_EQ(0, parseOptions({"-tag", "Studio", "-tag", "experimental"}, &opts, &remaining));
+    EXPECT_EQ(0, remaining);
+    EXPECT_EQ((std::vector<std::string>{"Studio", "experimental"}), ParamListToVector(opts.tag));
+    android_free_options(&opts);
+    EXPECT_EQ(nullptr, opts.tag);
+
+    EXPECT_EQ(0,
+              parseOptions({"-tag", "First", "-no-window", "-tag", "", "-tag", "Third", "@my_avd"},
+                           &opts, &remaining));
+    EXPECT_EQ(0, remaining);
+    EXPECT_EQ((std::vector<std::string>{"First", "", "Third"}), ParamListToVector(opts.tag));
+    EXPECT_EQ(1, opts.no_window);
+    ASSERT_NE(nullptr, opts.avd);
+    EXPECT_STREQ("my_avd", opts.avd);
+    android_free_options(&opts);
+    EXPECT_EQ(nullptr, opts.tag);
+    EXPECT_EQ(nullptr, opts.avd);
+
+    // Partial list allocations before a subsequent parse error are freed cleanly.
+    EXPECT_EQ(-1,
+              parseOptions({"-tag", "Studio", "-tag", "experimental", "-avd"}, &opts, &remaining));
+    EXPECT_EQ(nullptr, opts.tag);
+}
+
+TEST(CmdLineOptions, tagOptionRejectsOtherSpellingsAndHasHelp) {
+    AndroidOptions opts{};
+    int remaining = -1;
+
+    // A trailing bare -tag fails with a missing-parameter parse error and frees prior options.
+    EXPECT_EQ(-1, parseOptions({"-avd", "my_avd", "-tag", "Studio", "-tag"}, &opts, &remaining));
+    EXPECT_EQ(nullptr, opts.avd);
+    EXPECT_EQ(nullptr, opts.tag);
+    EXPECT_EQ("-tag must be followed by parameter (see -help-tag)", android_last_parse_error());
+
+    // Equals-delimited -tag=<value> is rejected by standard OPT_LIST handling.
+    EXPECT_EQ(0, parseOptions({"-tag=Studio", "-no-window"}, &opts, &remaining));
+    EXPECT_EQ(2, remaining);
+    EXPECT_EQ(nullptr, opts.tag);
+    EXPECT_EQ(0, opts.no_window);
+    EXPECT_EQ("option -tag does not accept '=<value>', use '-tag <value>' instead",
+              android_describe_unparsed_option("-tag=Studio"));
+
+    EXPECT_EQ(0, parseOptions({"-tag="}, &opts, &remaining));
+    EXPECT_EQ(1, remaining);
+    EXPECT_EQ(nullptr, opts.tag);
+    EXPECT_EQ("option -tag does not accept '=<value>', use '-tag <value>' instead",
+              android_describe_unparsed_option("-tag="));
+
+    // The double-dash spellings are unknown options.
+    EXPECT_EQ(0, parseOptions({"--tag=Studio", "-no-window"}, &opts, &remaining));
+    EXPECT_EQ(2, remaining);
+    EXPECT_EQ(nullptr, opts.tag);
+    EXPECT_EQ(0, opts.no_window);
+    EXPECT_EQ("unknown option: --tag=Studio (please use -help for a list of valid options)",
+              android_describe_unparsed_option("--tag=Studio"));
+
+    EXPECT_EQ(0, parseOptions({"--tag", "Studio"}, &opts, &remaining));
+    EXPECT_EQ(2, remaining);
+    EXPECT_EQ(nullptr, opts.tag);
+    EXPECT_EQ("unknown option: --tag (please use -help for a list of valid options)",
+              android_describe_unparsed_option("--tag"));
+
+    // Near misses of "-tag" are unknown options.
+    for (const char* near_miss : {"-tags", "-tagStudio"}) {
+        EXPECT_EQ(0, parseOptions({near_miss, "Studio"}, &opts, &remaining)) << near_miss;
+        EXPECT_EQ(2, remaining) << near_miss;
+        EXPECT_EQ(nullptr, opts.tag) << near_miss;
+    }
+
+    STRALLOC_DEFINE(help);
+    EXPECT_EQ(0, android_help_for_option("tag", help));
+    const std::string help_text(stralloc_cstr(help));
+    EXPECT_NE(help_text.find("-tag <value>"), std::string::npos);
+    EXPECT_NE(help_text.find("-tag Studio"), std::string::npos);
+    EXPECT_NE(help_text.find("repeatable"), std::string::npos);
+    EXPECT_EQ(help_text.find("--tag"), std::string::npos);
+    EXPECT_EQ(help_text.find("-tag="), std::string::npos);
+    stralloc_reset(help);
+
+    // The option list documents "-tag <value>" and does not mention "--tag" or "-tag=".
+    STRALLOC_DEFINE(list_help);
+    android_help_list_options(list_help);
+    const std::string list_text(stralloc_cstr(list_help));
+    const size_t flag_pos = list_text.find("    -tag ");
+    ASSERT_NE(flag_pos, std::string::npos);
+    const size_t next_line = list_text.find('\n', flag_pos);
+    const std::string flag_line = list_text.substr(flag_pos, next_line - flag_pos);
+    EXPECT_NE(flag_line.find("-tag <value>"), std::string::npos);
+    EXPECT_NE(flag_line.find("repeatable"), std::string::npos);
+    EXPECT_EQ(flag_line.find("-tag="), std::string::npos);
+    EXPECT_EQ(flag_line.find("--tag"), std::string::npos);
     stralloc_reset(list_help);
 }
