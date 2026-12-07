@@ -149,8 +149,8 @@ class ManagedAudioTrackSource : public ::webrtc::AudioSourceInterface {
     virtual void OnStop() = 0;
 
   private:
-    mutable absl::Mutex transition_mutex_;
-    mutable absl::Mutex sink_mutex_ ABSL_ACQUIRED_AFTER(transition_mutex_);
+    mutable absl::Mutex transition_mutex_ ABSL_ACQUIRED_BEFORE(sink_mutex_);
+    mutable absl::Mutex sink_mutex_;
     absl::flat_hash_set<::webrtc::AudioTrackSinkInterface*> sinks_ ABSL_GUARDED_BY(sink_mutex_);
     bool explicitly_running_ ABSL_GUARDED_BY(transition_mutex_) = false;
 };
