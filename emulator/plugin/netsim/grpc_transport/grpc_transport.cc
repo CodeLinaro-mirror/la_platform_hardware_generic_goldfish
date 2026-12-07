@@ -79,6 +79,7 @@ absl::Status NetsimTransport::initialize(const ChipConfig& chip_config) {
     device_info->set_build_id(avdprops.build_id);
     device_info->set_variant(avdprops.build_flavor);
     device_info->set_arch(avdprops.avd_abi);
+    device_info->set_avd_path(avdprops.avd_content_path.string());
     if (!avdprops.timezone.empty()) {
         device_info->set_timezone(avdprops.timezone);
     } else if (!avdprops.host_timezone.empty()) {
