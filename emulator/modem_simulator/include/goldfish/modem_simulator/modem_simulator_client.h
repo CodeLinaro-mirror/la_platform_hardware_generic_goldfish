@@ -39,6 +39,7 @@ struct ModemSimulatorClient : public IModemSimulatorClient {
     absl::Status ReceiveSmsUtf8(std::string_view sender, std::string_view message) override;
     absl::Status ReceiveSmsEncoded(std::vector<uint8_t> binary) override;
     absl::Status UpdateClock() override;
+    absl::Status OnSnapshotLoaded() override;
 
     enum class ModemCallState : uint8_t {
         ACTIVE = 0,

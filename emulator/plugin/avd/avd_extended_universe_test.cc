@@ -800,5 +800,33 @@ TEST_F(AvdExtendedUniverseTest, ServesLegacyGsmOnlyForLegacyApisAndTellsModemAbo
     }
 }
 
+TEST_F(AvdExtendedUniverseTest, PostSnapshotLoadCallbacksRunOncePerSnapshotRestoreOnVmResume) {
+    auto qemu_loop =
+            async::ThreadedEventLoop::Create(async::LibuvEventLoop::Create("TestQemuLoopPostLoad"));
+    auto universe = AvdExtendedUniverse::CreateForTesting(
+            MakeTestAvdProps(/*snapshots_enabled=*/true, /*snapshot_version=*/3, /*avd_api=*/35),
+            std::make_unique<display::test::FakeMultiDisplay>(globalEventLoop()),
+            std::move(qemu_loop));
+
+    std::atomic<int> call_count{0};
+    universe->RegisterPostSnapshotLoadCallback([&call_count]() { call_count.fetch_add(1); });
+
+    // Resuming without a preceding snapshot load must not trigger post-snapshot callbacks.
+    universe->NotifyVmResumedForTesting();
+    globalEventLoop()->Flush();
+    EXPECT_EQ(call_count.load(), 0);
+
+    // After OnPostLoad(), resuming VM execution triggers the callback once.
+    ASSERT_THAT(universe->OnPostLoad(), IsOk());
+    universe->NotifyVmResumedForTesting();
+    globalEventLoop()->Flush();
+    EXPECT_EQ(call_count.load(), 1);
+
+    // Subsequent resumes without another snapshot load must not re-fire the callback.
+    universe->NotifyVmResumedForTesting();
+    globalEventLoop()->Flush();
+    EXPECT_EQ(call_count.load(), 1);
+}
+
 }  // namespace
 }  // namespace goldfish::avd

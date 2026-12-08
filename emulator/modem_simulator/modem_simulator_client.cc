@@ -556,4 +556,16 @@ absl::Status ModemSimulatorClient::UpdateClock() {
     return absl::OkStatus();
 }
 
+absl::Status ModemSimulatorClient::OnSnapshotLoaded() {
+    ASSIGN_OR_RETURN(SharedFD socket, ConnectToSimulator(serverPort_));
+
+    using namespace std::literals::string_view_literals;
+    // Send all commands in a single write so ChannelMonitor::ReadCommand()
+    // receives and dispatches the full sequence before the remote client closes.
+    RETURN_IF_ERROR(SendModemRequest(
+            socket, "AT+CREG=2\rAT+CGREG=2\rAT+CEREG=2\rAT+REMOTECFUN=1\r"sv));
+    FlushModemSocket(socket);
+    return absl::OkStatus();
+}
+
 }  // namespace goldfish::modem_simulator

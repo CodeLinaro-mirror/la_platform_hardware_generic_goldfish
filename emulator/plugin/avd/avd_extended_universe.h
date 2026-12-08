@@ -14,9 +14,11 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 #include "absl/status/statusor.h"
 
@@ -79,6 +81,7 @@ struct AvdExtendedUniverse : public AvdUniverse {
     void WaitUntilEventLoopsIdle();
     void ShutdownQemuLoop();
     void OnPreGrpcShutdown() override;
+    void RegisterPostSnapshotLoadCallback(std::function<void()> callback) override;
     async::EventLoop& GetQemuEventLoop() override;
     metrics::MetricsReporter& GetMetricsReporter() override;
     android::goldfish::VmOperations& GetVmOperations() override;
@@ -117,6 +120,11 @@ struct AvdExtendedUniverse : public AvdUniverse {
     absl::Status OnPostLoad() override;
 
     void Reset();
+
+    /**
+     * @brief Simulates QEMU transitioning the VM to running state (for unit tests).
+     */
+    void NotifyVmResumedForTesting();
 
     std::unique_ptr<async::EventLoop> qemu_event_loop;
     std::vector<VCpuEventLoop> qemu_cpu_loops;
@@ -199,6 +207,7 @@ struct AvdExtendedUniverse : public AvdUniverse {
     std::unique_ptr<Notifier, ShutdownNotifierDeleter> shutdown_notifier_;
     bool registered_with_hang_detector_ = false;
     bool snapshot_loaded_ = false;
+    std::vector<std::function<void()>> post_snapshot_load_callbacks_;
     // Created with the universe (before any boot-complete or snapshot-load
     // event can use it) and destroyed last, after everything that queues work.
     const std::unique_ptr<adb::AdbShellRunner> adb_shell_;

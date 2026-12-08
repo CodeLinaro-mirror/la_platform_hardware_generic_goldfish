@@ -419,5 +419,20 @@ TEST(ModemSimulatorClientTest, DeleteUnknownCallReturnsNotFound) {
     EXPECT_THAT(std::string(status.message()), HasSubstr("Use listCalls"));
 }
 
+TEST(ModemSimulatorClientTest, OnSnapshotLoadedReenablesRegistrationUrcsAndRadioPower) {
+    FakeModemServer server;
+    ModemSimulatorClient client(server.port());
+
+    const absl::Status status = client.OnSnapshotLoaded();
+    ASSERT_TRUE(status.ok()) << status;
+
+    const std::string payload = server.WaitForClosedConnectionPayload(0);
+    EXPECT_THAT(payload, HasSubstr("REM0"));
+    EXPECT_THAT(payload, HasSubstr("AT+CREG=2\r"));
+    EXPECT_THAT(payload, HasSubstr("AT+CGREG=2\r"));
+    EXPECT_THAT(payload, HasSubstr("AT+CEREG=2\r"));
+    EXPECT_THAT(payload, HasSubstr("AT+REMOTECFUN=1\r"));
+}
+
 }  // namespace
 }  // namespace goldfish::modem_simulator

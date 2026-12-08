@@ -559,6 +559,16 @@ void grpc_realize(DeviceState* dev, Error** errp) {
     avd::AvdUniverse& avd_universe = goldfish::avd::GetAvd();
     config->grpc_services =
             CreateServices(avd_universe, config->modem_simulator_port, config->netsim_modem);
+    if (config->modem_simulator_port > 0) {
+        const int modem_port = config->modem_simulator_port;
+        avd_universe.RegisterPostSnapshotLoadCallback([modem_port]() {
+            if (auto status = ModemSimulatorClient(modem_port).OnSnapshotLoaded(); !status.ok()) {
+                LOG(WARNING) << "Failed to restore modem simulator state after snapshot load on "
+                                "port "
+                             << modem_port << ": " << status;
+            }
+        });
+    }
     auto interceptors = CreateInterceptors(config->enable_logging, config->idle_timeout);
 
     ::grpc::ServerBuilder builder;
