@@ -2,10 +2,19 @@
 
 **Component:** `hardware/generic/goldfish/emulator/ui/aquarium`  
 **Package Name:** `@android/aquarium`  
-**Target:** React 18/19 Component Library & Headless TypeScript SDK for Android
-Emulator  
+**Target:** Example web app built on the `@android/web` React 18/19 Component
+Library & Headless TypeScript SDK  
 **Backend:** AEMU v2 gRPC Services over `goldfish::grpcweb` & WebRTC
 `Switchboard`
+
+> **Status:** The component library and SDK designed in sections 1-5 moved to
+> `hardware/google/aemu/api/web` (`@aemu//api/web`, npm package `@android/web`).
+> The `DESIGN.md` there describes the current API, where `<EmulatorView />`,
+> `AquariumProvider`, and `AquariumClient` are `<DeviceView />`,
+> `DeviceProvider`, and `DeviceClient`; sections 1-5 below keep the original
+> names. This directory holds only the example app (`example/main.tsx`), and its
+> `package.json` still carries the `@android/aquarium` name. Sections 6 and 7
+> describe the current layout and build.
 
 ---
 
@@ -313,7 +322,7 @@ Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
 ```
 
 - **Proxy Forwarding:**
-  [`goldfish::grpcweb::GrpcWebServer`](file:///Users/jansene/src/emu-main-next/hardware/generic/goldfish/emulator/tools/grpc-web/ARCHITECTURE.md)
+  [`goldfish::grpcweb::GrpcWebServer`](../../tools/grpc-web/ARCHITECTURE.md)
   automatically propagates the `Authorization` header directly into the backend
   `grpc::ClientContext` metadata.
 - **Server-Side Validation:** Emulator authentication interceptors validate the
@@ -417,60 +426,39 @@ function App() {
 
 ```
 hardware/generic/goldfish/emulator/ui/
-├── BUILD.bazel
 └── aquarium/
-    ├── ARCHITECTURE.md                  # Component & protocol specification
-    ├── DESIGN.md                        # React & TypeScript API design
-    ├── BUILD.bazel                      # Bazel build & proto generation
-    ├── package.json                     # @android/aquarium npm manifest
-    ├── tsconfig.json                    # Strict TypeScript configuration
-    ├── vite.config.ts                   # Fast Vite dev server & library packager
-    ├── src/
-    │   ├── index.ts                     # Public package exports
-    │   ├── context/
-    │   │   ├── AquariumContext.ts       # React Context definition
-    │   │   └── AquariumProvider.tsx     # Context Provider component
-    │   ├── hooks/
-    │   │   ├── useAquarium.ts           # Global emulator state & actions
-    │   │   ├── useDisplay.ts            # Video stream & input overlay hook
-    │   │   ├── useHardwareKeys.ts       # Android buttons (Home, Back, Recents)
-    │   │   ├── useSensors.ts            # Posture, hinge angle, and orientation
-    │   │   └── useSnapshots.ts          # Snapshot creation and restore
-    │   ├── components/
-    │   │   ├── Aquarium.tsx             # Root namespace export
-    │   │   ├── Display.tsx              # Interactive WebRTC video screen
-    │   │   ├── ControlBar.tsx           # Standard navigation toolbar
-    │   │   ├── MultiDisplayTabs.tsx     # Secondary screen switcher
-    │   │   ├── AudioControl.tsx         # Volume & microphone toggle
-    │   │   └── SensorsPanel.tsx         # Foldable & sensor controls
-    │   ├── core/
-    │   │   ├── AquariumClient.ts        # Framework-agnostic TS controller
-    │   │   ├── RtcController.ts         # WebRTC PeerConnection & JSEP driver
-    │   │   ├── InputChannel.ts          # v2 InputEvent binary serializer
-    │   │   └── GrpcWebTransport.ts      # gRPC-Web client factory
-    │   └── proto/                       # TypeScript definitions for services_v2
+    ├── BUILD.bazel                      # Links @aemu//api/web:pkg; builds the example and :dist
+    ├── DESIGN.md                        # This document
+    ├── index.html                       # Page shell copied into :dist
+    ├── package.json                     # npm manifest for the example (name: @android/aquarium)
+    ├── package-lock.json
+    ├── pnpm-lock.yaml
+    ├── tsconfig.json                    # TypeScript configuration
+    ├── scripts/
+    │   └── sync_services.sh             # Run by the `services` and `postinstall` npm scripts
     └── example/
-        ├── index.html                   # Interactive browser testing page
-        ├── package.json
-        ├── vite.config.ts
-        └── src/
-            ├── App.tsx                  # Showcase demo application
-            └── main.tsx
+        └── main.tsx                     # Example app; imports from @android/web
+
+hardware/google/aemu/api/web/            # The @android/web library (src/core, src/react)
 ```
 
 ---
 
-## 7. Build System Integration (`Bazel` + `Vite`)
+## 7. Build System Integration (`Bazel`)
 
-1. **Bazel Target:**
-   - Generates TypeScript definitions from `@aemu//protos/services_v2/...` via
-     standard protoc / ts-proto.
-   - Compiles and bundles static production assets into
-     `bazel-bin/emulator/ui/aquarium/dist`.
-2. **Serving from Emulator / Proxy:**
-   - The compiled `dist/` directory can be packaged as a data dependency of
-     `goldfish::grpcweb`, allowing `grpc-web-proxy` or `emulator` to host the
-     full UI at `http://localhost:8080/`.
-3. **NPM Distribution:**
-   - Generates standalone ESM and CJS bundles (`dist/index.mjs`,
-     `dist/index.js`, `dist/index.d.ts`) published as `@android/aquarium`.
+1. **Library (`@aemu//api/web`):**
+   - Built in `hardware/google/aemu`. `:web_node_module` copies
+     `@aemu//api/web:pkg` into `node_modules/@android/web` (`:web_pkg`, alias
+     `:aquarium_pkg`).
+   - `:emulator_services_node_module` copies
+     `@aemu//protos/services_v2:services_v2_ts_proto` into
+     `node_modules/@android/emulator-services`.
+2. **Example App Bundle:**
+   - `ts_project(name = "example")` compiles `example/main.tsx`,
+     `esbuild(name = "bundle")` bundles it into `assets/index.js`, and
+     `copy_to_directory(name = "dist")` adds `index.html`. These targets are not
+     built on Windows.
+3. **Serving:**
+   - `//emulator/tools/aquarium-ui:aquarium-ui` carries `:dist` as runtime data
+     and serves it next to an in-process gRPC-Web proxy
+     (`goldfish::grpcweb::GrpcWebServer`).

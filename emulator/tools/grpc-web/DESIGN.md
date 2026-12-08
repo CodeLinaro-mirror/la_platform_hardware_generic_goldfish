@@ -1,7 +1,7 @@
 # In-Process C++ gRPC-Web Proxy (`emulator/tools/grpc-web`)
 
 **Component**: `hardware/generic/goldfish/emulator/tools/grpc-web`
-**Status**: Draft Architecture Proposal
+**Status**: Implemented (`:grpc_web_protocol`, `:grpc_web_server`, `:grpc-web-proxy`); see [ARCHITECTURE.md](ARCHITECTURE.md) for the targets
 **Target Namespace**: `goldfish::grpcweb`
 
 ---
