@@ -39,6 +39,16 @@ class GuestMemoryAdapter final : public IGuestMemory {
         return ops_.write(ops_.opaque, gpa, src, size);
     }
 
+    void* MapForDma(uint64_t gpa, uint64_t size) override {
+        return (ops_.map_for_dma != nullptr) ? ops_.map_for_dma(ops_.opaque, gpa, size) : nullptr;
+    }
+
+    void UnmapForDma(void* hva, uint64_t size) override {
+        if (ops_.unmap_for_dma != nullptr && hva != nullptr) {
+            ops_.unmap_for_dma(ops_.opaque, hva, size);
+        }
+    }
+
   private:
     GoldfishGuestMemoryOps ops_;
 };

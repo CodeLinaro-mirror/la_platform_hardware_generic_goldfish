@@ -42,7 +42,9 @@ namespace goldfish::legacy {
 namespace {
 
 constexpr uint32_t kPipeSnapshotMagic = 0x47504950U;  // "GPIP"
-constexpr uint32_t kPipeSnapshotVersion = 1U;
+// Version 2 appends each pipe's legacy DMA regions; version 1 has none.
+constexpr uint32_t kPipeSnapshotVersionNoDma = 1U;
+constexpr uint32_t kPipeSnapshotVersion = 2U;
 constexpr size_t kIoChunkSize = size_t{64} * 1024;
 
 // Largest per-pipe snapshot entry excluding the opengles read queue; see the
@@ -951,7 +953,213 @@ GoldfishPipeDevice::~GoldfishPipeDevice() {
         if (slot.handler != nullptr) {
             slot.handler->OnClose();
         }
+        ReleaseDmaRegions(slot.dma_regions);
     }
+}
+
+bool GoldfishPipeDevice::HasOverlappingDmaRegionLocked(int32_t self_pipe_id, uint64_t gpa,
+                                                       uint64_t size) const
+        ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    const uint64_t end = gpa + size;
+    for (const auto& [id, slot] : pipes_) {
+        for (const auto& [existing_gpa, existing] : slot.dma_regions) {
+            if (id == self_pipe_id && existing_gpa == gpa) {
+                continue;
+            }
+            const uint64_t existing_end = existing_gpa + existing.size;
+            if (gpa < existing_end && existing_gpa < end) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+int32_t GoldfishPipeDevice::MapDmaRegion(int32_t pipe_id, uint64_t generation, uint64_t gpa,
+                                         uint64_t size) ABSL_LOCKS_EXCLUDED(mu_) {
+    if (size == 0 || size > kMaxPipeDmaRegionSize) {
+        LOG(WARNING) << "goldfish_pipe: pipe " << pipe_id << " DMA region size 0x" << std::hex
+                     << size << " at 0x" << gpa << " is outside (0, 0x" << kMaxPipeDmaRegionSize
+                     << "]; rejecting kPipeCmdDmaHostMap";
+        return kPipeErrorInval;
+    }
+    if (gpa + size < gpa) {
+        LOG(WARNING) << "goldfish_pipe: pipe " << pipe_id << " DMA region [0x" << std::hex << gpa
+                     << ", +0x" << size << ") overflows 64-bit GPA; rejecting kPipeCmdDmaHostMap";
+        return kPipeErrorInval;
+    }
+    {
+        absl::MutexLock lock(&mu_);
+        auto it = pipes_.find(pipe_id);
+        if (it == pipes_.end() || it->second.generation != generation) {
+            LOG(WARNING) << "goldfish_pipe: pipe " << pipe_id
+                         << " closed or reopened before kPipeCmdDmaHostMap at 0x" << std::hex << gpa
+                         << " (+0x" << size << ")";
+            return kPipeErrorInval;
+        }
+        const PipeDmaRegions& regions = it->second.dma_regions;
+        if (regions.find(gpa) == regions.end() && regions.size() >= kMaxPipeDmaRegionsPerPipe) {
+            LOG(WARNING) << "goldfish_pipe: pipe " << pipe_id << " already has " << regions.size()
+                         << " DMA regions (limit " << kMaxPipeDmaRegionsPerPipe
+                         << "); rejecting kPipeCmdDmaHostMap at 0x" << std::hex << gpa << " (+0x"
+                         << size << ")";
+            return kPipeErrorInval;
+        }
+        if (HasOverlappingDmaRegionLocked(pipe_id, gpa, size)) {
+            LOG(WARNING) << "goldfish_pipe: pipe " << pipe_id << " DMA region [0x" << std::hex
+                         << gpa << ", +0x" << size
+                         << ") overlaps an existing DMA region; rejecting kPipeCmdDmaHostMap";
+            return kPipeErrorInval;
+        }
+    }
+    void* hva = memory_->MapForDma(gpa, size);
+    if (hva == nullptr) {
+        LOG(WARNING) << "goldfish_pipe: pipe " << pipe_id << " DMA region [0x" << std::hex << gpa
+                     << ", +0x" << size << ") is not contiguous guest RAM; rejecting "
+                     << "kPipeCmdDmaHostMap";
+        return kPipeErrorInval;
+    }
+    PipeDmaRegion replaced;
+    enum class AttachResult { kOk, kStalePipe, kLimitExceeded, kOverlap };
+    AttachResult result = AttachResult::kStalePipe;
+    size_t region_count = 0;
+    {
+        absl::MutexLock lock(&mu_);
+        auto it = pipes_.find(pipe_id);
+        if (it != pipes_.end() && it->second.generation == generation) {
+            PipeDmaRegions& regions = it->second.dma_regions;
+            region_count = regions.size();
+            auto existing = regions.find(gpa);
+            if (HasOverlappingDmaRegionLocked(pipe_id, gpa, size)) {
+                result = AttachResult::kOverlap;
+            } else if (existing != regions.end()) {
+                replaced = existing->second;
+                existing->second = PipeDmaRegion{.size = size, .hva = hva};
+                result = AttachResult::kOk;
+            } else if (regions.size() < kMaxPipeDmaRegionsPerPipe) {
+                regions.emplace(gpa, PipeDmaRegion{.size = size, .hva = hva});
+                result = AttachResult::kOk;
+            } else {
+                result = AttachResult::kLimitExceeded;
+            }
+        }
+    }
+    if (result != AttachResult::kOk) {
+        if (result == AttachResult::kLimitExceeded) {
+            LOG(WARNING) << "goldfish_pipe: pipe " << pipe_id << " already has " << region_count
+                         << " DMA regions (limit " << kMaxPipeDmaRegionsPerPipe
+                         << "); rejecting kPipeCmdDmaHostMap at 0x" << std::hex << gpa << " (+0x"
+                         << size << ")";
+        } else if (result == AttachResult::kOverlap) {
+            LOG(WARNING) << "goldfish_pipe: pipe " << pipe_id << " DMA region [0x" << std::hex
+                         << gpa << ", +0x" << size
+                         << ") overlaps an existing DMA region; rejecting kPipeCmdDmaHostMap";
+        } else {
+            LOG(WARNING) << "goldfish_pipe: pipe " << pipe_id
+                         << " closed or reopened during kPipeCmdDmaHostMap at 0x" << std::hex << gpa
+                         << " (+0x" << size << ")";
+        }
+        memory_->UnmapForDma(hva, size);
+        return kPipeErrorInval;
+    }
+    if (replaced.hva != nullptr) {
+        gpu_.UnregisterPipeDmaRegion(gpa);
+        memory_->UnmapForDma(replaced.hva, replaced.size);
+    }
+    gpu_.RegisterPipeDmaRegion(gpa, size, hva, MakeDmaUnlockCallback(pipe_id, generation));
+    return kPipeStatusOk;
+}
+
+int32_t GoldfishPipeDevice::UnmapDmaRegion(int32_t pipe_id, uint64_t generation, uint64_t gpa)
+        ABSL_LOCKS_EXCLUDED(mu_) {
+    PipeDmaRegions removed;
+    {
+        absl::MutexLock lock(&mu_);
+        auto it = pipes_.find(pipe_id);
+        if (it != pipes_.end() && it->second.generation == generation) {
+            auto node = it->second.dma_regions.extract(gpa);
+            if (!node.empty()) {
+                removed.insert(std::move(node));
+            }
+        }
+    }
+    ReleaseDmaRegions(removed);
+    return kPipeStatusOk;
+}
+
+void GoldfishPipeDevice::ReleaseDmaRegions(PipeDmaRegions& regions) ABSL_LOCKS_EXCLUDED(mu_) {
+    for (auto& [gpa, region] : regions) {
+        if (region.hva == nullptr) {
+            continue;
+        }
+        gpu_.UnregisterPipeDmaRegion(gpa);
+        memory_->UnmapForDma(region.hva, region.size);
+        region.hva = nullptr;
+    }
+    regions.clear();
+}
+
+void GoldfishPipeDevice::RemapRestoredDmaRegions() ABSL_LOCKS_EXCLUDED(mu_) {
+    struct MappedRegion {
+        uint64_t gpa = 0;
+        PipeDmaRegion region;
+        int32_t pipe_id = 0;
+        uint64_t generation = 0;
+    };
+    std::vector<MappedRegion> mapped;
+    {
+        absl::MutexLock lock(&mu_);
+        for (auto& [id, slot] : pipes_) {
+            for (auto it = slot.dma_regions.begin(); it != slot.dma_regions.end();) {
+                if (it->second.hva == nullptr) {
+                    it->second.hva = memory_->MapForDma(it->first, it->second.size);
+                }
+                if (it->second.hva == nullptr) {
+                    LOG(WARNING) << "goldfish_pipe: pipe " << id << " restored DMA region [0x"
+                                 << std::hex << it->first << ", +0x" << it->second.size
+                                 << ") is not contiguous guest RAM; dropping it";
+                    it = slot.dma_regions.erase(it);
+                    continue;
+                }
+                mapped.push_back(MappedRegion{.gpa = it->first,
+                                              .region = it->second,
+                                              .pipe_id = id,
+                                              .generation = slot.generation});
+                ++it;
+            }
+        }
+    }
+    for (const MappedRegion& m : mapped) {
+        gpu_.RegisterPipeDmaRegion(m.gpa, m.region.size, m.region.hva,
+                                   MakeDmaUnlockCallback(m.pipe_id, m.generation));
+    }
+}
+
+std::function<void()> GoldfishPipeDevice::MakeDmaUnlockCallback(int32_t pipe_id,
+                                                                uint64_t generation) {
+    std::weak_ptr<WakerState> weak_waker = waker_state_;
+    return [weak_waker, pipe_id, generation]() {
+        if (auto waker = weak_waker.lock()) {
+            absl::MutexLock lock(&waker->mu);
+            if (waker->dev != nullptr) {
+                waker->dev->SignalDmaUnlock(pipe_id, generation);
+            }
+        }
+    };
+}
+
+void GoldfishPipeDevice::SignalDmaUnlock(int32_t pipe_id, uint64_t generation)
+        ABSL_LOCKS_EXCLUDED(mu_) {
+    // The guest never arms kPipeWakeUnlockDma with a WAKE_ON command: the
+    // goldfish_dma_lock() ioctl waits for this wake whenever the host has not
+    // finished reading the region, so signal it unconditionally.
+    absl::MutexLock lock(&mu_);
+    auto it = pipes_.find(pipe_id);
+    if (it == pipes_.end() || it->second.generation != generation) {
+        return;
+    }
+    it->second.signalled_flags |= kPipeWakeUnlockDma;
+    set_irq_(true);
 }
 
 void GoldfishPipeDevice::SignalWakeWithGeneration(int32_t pipe_id, uint64_t generation,
@@ -984,6 +1192,7 @@ uint32_t GoldfishPipeDevice::Read(uint32_t offset) ABSL_LOCKS_EXCLUDED(mu_) {
             if (slot.handler != nullptr) {
                 slot.handler->OnClose();
             }
+            ReleaseDmaRegions(slot.dma_regions);
         }
         return version;
     }
@@ -1091,6 +1300,7 @@ void GoldfishPipeDevice::ExecutePipeCommand(int32_t pipe_id, bool* out_raise_irq
     PipeCommandHeader hdr{};
     std::shared_ptr<IPipeService> handler;
     std::shared_ptr<IPipeService> closed_handler;
+    PipeDmaRegions closed_dma_regions;
     std::vector<GuestIoBuffer> bufs;
     uint32_t read_index = 0;
 
@@ -1177,6 +1387,7 @@ void GoldfishPipeDevice::ExecutePipeCommand(int32_t pipe_id, bool* out_raise_irq
             return;
         case kPipeCmdClose:
             closed_handler = std::move(slot.handler);
+            closed_dma_regions = std::move(slot.dma_regions);
             hdr.status = kPipeStatusOk;
             memory_->Write(cmd_gpa, &hdr, sizeof(hdr));
             pipes_.erase(it);
@@ -1212,14 +1423,9 @@ void GoldfishPipeDevice::ExecutePipeCommand(int32_t pipe_id, bool* out_raise_irq
             break;
         case kPipeCmdDmaHostMap:
         case kPipeCmdDmaHostUnmap:
-            // DMA is not used in API 36.
-            hdr.status = kPipeErrorInval;
-            memory_->Write(cmd_gpa, &hdr, sizeof(hdr));
-            *out_raise_irq = HasSignalledPipesLocked();
-            if (*out_raise_irq) {
-                set_irq_(true);
-            }
-            return;
+            // Legacy pipe DMA (API <= 28 ANDROID_EMU_dma_v1). Mapping and the
+            // IGoldfishGpu registration run below, outside mu_.
+            break;
         default:
             LOG(WARNING) << "goldfish_pipe: unknown command " << hdr.cmd;
             hdr.status = kPipeErrorInval;
@@ -1236,6 +1442,7 @@ void GoldfishPipeDevice::ExecutePipeCommand(int32_t pipe_id, bool* out_raise_irq
         if (closed_handler != nullptr) {
             closed_handler->OnClose();
         }
+        ReleaseDmaRegions(closed_dma_regions);
         return;
     }
 
@@ -1345,6 +1552,23 @@ void GoldfishPipeDevice::ExecutePipeCommand(int32_t pipe_id, bool* out_raise_irq
         const uint32_t total_consumed = written + read_bytes;
         hdr.consumed_size = total_consumed;
         hdr.status = (total_consumed > 0) ? kPipeStatusOk : last_error;
+        break;
+    }
+    case kPipeCmdDmaHostMap:
+    case kPipeCmdDmaHostUnmap: {
+        // { uint64_t dma_paddr; uint64_t sz; } overlays buffers_count and
+        // consumed_size, so writing `hdr` back below leaves them unchanged.
+        uint64_t params[2] = {0, 0};
+        if (!memory_->Read(cmd_gpa + kPipeDmaParamsOffset, params, sizeof(params))) {
+            LOG(WARNING) << "goldfish_pipe: pipe " << pipe_id << " failed to read DMA params at 0x"
+                         << std::hex << (cmd_gpa + kPipeDmaParamsOffset) << " for cmd " << std::dec
+                         << hdr.cmd;
+            hdr.status = kPipeErrorInval;
+            break;
+        }
+        hdr.status = (hdr.cmd == kPipeCmdDmaHostMap)
+                             ? MapDmaRegion(pipe_id, generation, params[0], params[1])
+                             : UnmapDmaRegion(pipe_id, generation, params[0]);
         break;
     }
     default:
@@ -1691,6 +1915,11 @@ absl::Status GoldfishPipeDevice::Save(std::string_view /*snapshot_name*/, archiv
         }
         out << static_cast<uint32_t>(svc.Size());
         WriteDequeArchive(out, svc);
+        // Version 2: legacy pipe DMA regions, re-mapped on load.
+        out << static_cast<uint32_t>(slot.dma_regions.size());
+        for (const auto& [gpa, region] : slot.dma_regions) {
+            out << gpa << region.size;
+        }
     }
     return absl::OkStatus();
 }
@@ -1704,6 +1933,9 @@ absl::Status GoldfishPipeDevice::PreLoad(std::string_view /*snapshot_name*/)
     {
         absl::MutexLock lock(&mu_);
         old_pipes = std::move(pipes_);
+    }
+    for (auto& [id, slot] : old_pipes) {
+        ReleaseDmaRegions(slot.dma_regions);
     }
     old_pipes.clear();
     set_irq_(false);
@@ -1723,10 +1955,10 @@ absl::Status GoldfishPipeDevice::ParseSnapshot(archive::IReader& in, RestoredSta
         return absl::DataLossError(absl::StrCat("goldfish_pipe snapshot magic 0x", absl::Hex(magic),
                                                 " != expected 0x", absl::Hex(kPipeSnapshotMagic)));
     }
-    if (version != kPipeSnapshotVersion) {
-        return absl::FailedPreconditionError(absl::StrCat("goldfish_pipe snapshot version ",
-                                                          version, " is not supported (expected ",
-                                                          kPipeSnapshotVersion, ")"));
+    if (version != kPipeSnapshotVersion && version != kPipeSnapshotVersionNoDma) {
+        return absl::FailedPreconditionError(absl::StrCat(
+                "goldfish_pipe snapshot version ", version, " is not supported (expected ",
+                kPipeSnapshotVersionNoDma, " or ", kPipeSnapshotVersion, ")"));
     }
 
     st = ReadField(in, out->open_buffer_addr, "goldfish_pipe snapshot header");
@@ -1748,6 +1980,7 @@ absl::Status GoldfishPipeDevice::ParseSnapshot(archive::IReader& in, RestoredSta
 
     uint64_t queued_budget = kMaxSnapshotQueuedBytes;
     std::set<uint32_t> seen_opengles_streams;
+    std::map<uint64_t, uint64_t> seen_dma_regions;
     for (uint32_t i = 0; i < pipe_count; ++i) {
         uint32_t raw_id = 0;
         uint64_t cmd_gpa = 0;
@@ -1802,6 +2035,61 @@ absl::Status GoldfishPipeDevice::ParseSnapshot(archive::IReader& in, RestoredSta
             return st;
         }
 
+        PipeDmaRegions dma_regions;
+        if (version >= kPipeSnapshotVersion) {
+            uint32_t region_count = 0;
+            st = ReadField(in, region_count, absl::StrCat("pipe ", pipe_id, " dma_region_count"));
+            if (!st.ok()) {
+                return st;
+            }
+            if (region_count > kMaxPipeDmaRegionsPerPipe) {
+                return ExceedsError(absl::StrCat("pipe ", pipe_id, " dma_region_count"),
+                                    region_count, kMaxPipeDmaRegionsPerPipe);
+            }
+            for (uint32_t r = 0; r < region_count; ++r) {
+                uint64_t gpa = 0;
+                uint64_t size = 0;
+                const std::string region_ctx =
+                        absl::StrCat("pipe ", pipe_id, " dma region ", r, " of ", region_count);
+                st = ReadField(in, gpa, region_ctx);
+                if (st.ok()) st = ReadField(in, size, region_ctx);
+                if (!st.ok()) {
+                    return st;
+                }
+                if (size == 0 || size > kMaxPipeDmaRegionSize) {
+                    return absl::DataLossError(absl::StrCat(region_ctx, " at 0x", absl::Hex(gpa),
+                                                            " size ", size, " is outside [1, ",
+                                                            kMaxPipeDmaRegionSize, "]"));
+                }
+                if (gpa + size < gpa) {
+                    return absl::DataLossError(absl::StrCat(region_ctx, " [0x", absl::Hex(gpa),
+                                                            ", +0x", absl::Hex(size),
+                                                            ") overflows 64-bit GPA"));
+                }
+                if (!dma_regions.emplace(gpa, PipeDmaRegion{.size = size}).second) {
+                    return absl::DataLossError(
+                            absl::StrCat(region_ctx, " repeats gpa 0x", absl::Hex(gpa)));
+                }
+                auto existing = seen_dma_regions.lower_bound(gpa);
+                if (existing != seen_dma_regions.begin()) {
+                    auto prev = std::prev(existing);
+                    if (prev->first + prev->second > gpa) {
+                        return absl::DataLossError(absl::StrCat(
+                                region_ctx, " [0x", absl::Hex(gpa), ", +0x", absl::Hex(size),
+                                ") overlaps [0x", absl::Hex(prev->first), ", +0x",
+                                absl::Hex(prev->second), ")"));
+                    }
+                }
+                if (existing != seen_dma_regions.end() && gpa + size > existing->first) {
+                    return absl::DataLossError(absl::StrCat(
+                            region_ctx, " [0x", absl::Hex(gpa), ", +0x", absl::Hex(size),
+                            ") overlaps [0x", absl::Hex(existing->first), ", +0x",
+                            absl::Hex(existing->second), ")"));
+                }
+                seen_dma_regions.emplace(gpa, size);
+            }
+        }
+
         uint64_t generation = 0;
         {
             absl::MutexLock lock(&mu_);
@@ -1850,6 +2138,7 @@ absl::Status GoldfishPipeDevice::ParseSnapshot(archive::IReader& in, RestoredSta
         slot.handshake_done = (hs_done != 0);
         slot.handshake_buf = std::move(hs_buf);
         slot.handler = std::move(handler);
+        slot.dma_regions = std::move(dma_regions);
         out->pipes.emplace(pipe_id, std::move(slot));
     }
     return absl::OkStatus();
@@ -1879,6 +2168,7 @@ absl::Status GoldfishPipeDevice::Load(std::string_view /*snapshot_name*/, archiv
         pipes_ = std::move(restored.pipes);
         set_irq_(HasSignalledPipesLocked());
     }
+    RemapRestoredDmaRegions();
     return absl::OkStatus();
 }
 
@@ -1942,6 +2232,7 @@ void GoldfishPipeDevice::Reset() ABSL_LOCKS_EXCLUDED(mu_) {
         if (slot.handler != nullptr) {
             slot.handler->OnClose();
         }
+        ReleaseDmaRegions(slot.dma_regions);
     }
 }
 

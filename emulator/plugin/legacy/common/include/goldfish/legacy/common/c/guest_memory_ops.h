@@ -46,6 +46,15 @@ struct GoldfishGuestMemoryOps {
      * RAM. Zero-length writes succeed immediately.
      */
     bool (*write)(void* opaque, uint64_t gpa, const void* src, size_t size);
+
+    /**
+     * @brief Optional. Maps `[gpa, gpa + size)` as one writable host range that stays valid until
+     * `unmap_for_dma`. Returns `NULL` if the range is not one contiguous guest RAM block.
+     */
+    void* (*map_for_dma)(void* opaque, uint64_t gpa, uint64_t size);
+
+    /** @brief Optional. Releases a range returned by `map_for_dma`. */
+    void (*unmap_for_dma)(void* opaque, void* hva, uint64_t size);
 };
 
 #ifdef __cplusplus

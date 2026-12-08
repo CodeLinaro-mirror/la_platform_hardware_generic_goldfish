@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
+#include "absl/log/check.h"
 #include "absl/synchronization/mutex.h"
 
 #include "goldfish/legacy/common/i_guest_memory.h"
@@ -48,6 +49,35 @@ class FakeGuestMemory : public IGuestMemory {
         return true;
     }
 
+    void* MapForDma(uint64_t gpa, uint64_t size) ABSL_LOCKS_EXCLUDED(mu_) override {
+        absl::MutexLock lock(&mu_);
+        if (size == 0 || gpa + size > ram_.size() || gpa + size < gpa) {
+            return nullptr;
+        }
+        ++dma_mappings_;
+        return ram_.data() + gpa;
+    }
+
+    void UnmapForDma(void* hva, uint64_t /*size*/) ABSL_LOCKS_EXCLUDED(mu_) override {
+        absl::MutexLock lock(&mu_);
+        if (hva != nullptr) {
+            DCHECK_GT(dma_mappings_, 0u);
+            --dma_mappings_;
+        }
+    }
+
+    /** @brief Number of `MapForDma()` mappings not yet released. */
+    size_t ActiveDmaMappings() ABSL_LOCKS_EXCLUDED(mu_) {
+        absl::MutexLock lock(&mu_);
+        return dma_mappings_;
+    }
+
+    /** @brief Host pointer of guest address `gpa` inside the fake RAM. */
+    uint8_t* HostPtr(uint64_t gpa) ABSL_LOCKS_EXCLUDED(mu_) {
+        absl::MutexLock lock(&mu_);
+        return ram_.data() + gpa;
+    }
+
     template <typename T>
     void Put(uint64_t gpa, const T& val) ABSL_LOCKS_EXCLUDED(mu_) {
         Write(gpa, &val, sizeof(T));
@@ -62,6 +92,7 @@ class FakeGuestMemory : public IGuestMemory {
 
   private:
     std::vector<uint8_t> ram_ ABSL_GUARDED_BY(mu_);
+    size_t dma_mappings_ ABSL_GUARDED_BY(mu_) = 0;
     absl::Mutex mu_;
 };
 

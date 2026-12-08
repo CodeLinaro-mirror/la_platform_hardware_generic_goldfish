@@ -419,7 +419,12 @@ HostCallbacks* RenderLibBridge::Current() { return Target(); }
 gfxstream_dma_ops RenderLibBridge::DmaOps() {
     return gfxstream_dma_ops{
         .get_host_addr = &DmaGetHostAddr,
-        .unlock = [](uint64_t) {},
+        .unlock =
+                [](uint64_t gpa) {
+                    if (HostCallbacks* target = Target()) {
+                        target->UnlockDmaHostAddr(gpa);
+                    }
+                },
     };
 }
 

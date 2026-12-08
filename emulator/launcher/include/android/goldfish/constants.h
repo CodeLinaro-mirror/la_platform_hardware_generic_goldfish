@@ -109,6 +109,39 @@ constexpr bool UseVirtioGpu(int api_level, bool minigbm_enabled) {
     return api_level >= kVirtioReadyApiLevel || minigbm_enabled;
 }
 
+// Highest Android API level whose legacy goldfish GPU guests use pipe DMA
+// (GlDma / ANDROID_EMU_dma_v1) and CMA instead of GlDirectMem.
+constexpr int kLegacyPipeDmaMaxApiLevel = 28;
+
+// First Android API level whose kernel (Linux 3.18+) honors the `@0-4G` range
+// in `cma=<size>@0-4G` (added in Linux 3.15). Earlier API 24-25 guests ship
+// Linux 3.10, which ignores `@0-4G` and places CMA at the top of RAM; on
+// i440fx x86_64, RAM above 3 GiB is mapped above 4 GiB (past the 0xc0000000
+// PCI hole), where `dma_generic_alloc_coherent` hits `BUG: Bad page state`
+// on 32-bit `goldfish_dma_mmap` allocations.
+constexpr int kLegacyPipeDmaLowRamMinApiLevel = 24;
+constexpr int kLegacyPipeDmaCmaRangeMinApiLevel = 26;
+constexpr uint64_t kLegacyPipeDmaLowRamMaxBytes = 3ULL * 1024ULL * 1024ULL * 1024ULL;
+
+// Clamps guest RAM to 3 GiB on API 24-25 so all guest RAM (and Linux 3.10's
+// CMA pool) stays below the 0xc0000000 PCI hole (< 4 GiB).
+constexpr uint64_t ClampLegacyPipeDmaRamBytes(int api_level, uint64_t guest_ram_bytes) {
+    if (api_level >= kLegacyPipeDmaLowRamMinApiLevel &&
+        api_level < kLegacyPipeDmaCmaRangeMinApiLevel &&
+        guest_ram_bytes > kLegacyPipeDmaLowRamMaxBytes) {
+        return kLegacyPipeDmaLowRamMaxBytes;
+    }
+    return guest_ram_bytes;
+}
+
+// Whether a guest uses legacy pipe DMA (GlDma) and requires kernel CMA.
+// On API 24-25 (Linux 3.10), MemoryDevice clamps guest RAM via
+// ClampLegacyPipeDmaRamBytes so CMA always lands below 4 GiB.
+constexpr bool UseLegacyPipeDma(int api_level, bool minigbm_enabled) {
+    return !UseVirtioGpu(api_level, minigbm_enabled) && api_level > 0 &&
+           api_level <= kLegacyPipeDmaMaxApiLevel;
+}
+
 // Minimum Android API level whose goldfish radio HAL
 // (android.hardware.radio-service.ranchu) works with netsimd's cellular modem.
 // Earlier images abort on the empty operator strings netsimd returns while

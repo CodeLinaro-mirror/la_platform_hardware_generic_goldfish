@@ -50,6 +50,27 @@ class IGuestMemory {
      *         any portion is unmapped or overflows.
      */
     virtual bool Write(uint64_t gpa, const void* src, size_t size) = 0;
+
+    /**
+     * @brief Maps `[gpa, gpa + size)` of guest RAM into host memory for long-lived DMA access.
+     *
+     * The mapping stays valid until `UnmapForDma()` and may be used from any thread. The range
+     * must be backed by one contiguous host mapping (a single guest RAM block).
+     *
+     * @param gpa Starting guest physical address.
+     * @param size Number of bytes to map; must be non-zero.
+     * @return Writable host pointer to `gpa`, or `nullptr` if the range is not contiguous guest
+     *         RAM, overflows, or the implementation does not support persistent mappings.
+     */
+    virtual void* MapForDma(uint64_t /*gpa*/, uint64_t /*size*/) { return nullptr; }
+
+    /**
+     * @brief Releases a mapping returned by `MapForDma()`.
+     *
+     * @param hva Host pointer returned by `MapForDma()`; ignored if `nullptr`.
+     * @param size The `size` passed to `MapForDma()`.
+     */
+    virtual void UnmapForDma(void* /*hva*/, uint64_t /*size*/) {}
 };
 
 }  // namespace goldfish::legacy
