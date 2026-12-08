@@ -25,13 +25,14 @@
 #include "absl/base/thread_annotations.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 
 #include "android/emulation/control/emulator_grpc_client.h"
 #include "android/status/status_macros.h"
-#include "emulator/plugin/netsim/netsim_connection_internal.h"
 #include "goldfish/avd/avd_info.h"
+#include "goldfish/avd/avd_properties.h"
 #include "goldfish/tools/aemu_version.h"
 #include "netsim/common.pb.h"
 #include "netsim/packet_streamer.grpc.pb.h"
@@ -41,8 +42,10 @@
 
 namespace goldfish::netsim {
 
-NetsimTransport::NetsimTransport(PacketTransport::RecvCallback recv_cb)
-        : mRecvCb(std::move(recv_cb)) {}
+NetsimTransport::NetsimTransport(PacketTransport::RecvCallback recv_cb,
+                                 GrpcClientProvider get_connected_grpc_client)
+        : mRecvCb(std::move(recv_cb))
+        , mGetConnectedGrpcClient(std::move(get_connected_grpc_client)) {}
 
 NetsimTransport::~NetsimTransport() {
     cancel();
@@ -62,6 +65,17 @@ void NetsimTransport::cancel() {
 }
 
 absl::Status NetsimTransport::initialize(const ChipConfig& chip_config) {
+    if (!mRecvCb) {
+        return absl::InvalidArgumentError(
+                "NetsimTransport::initialize failed: recv_cb callback is empty; "
+                "pass a non-empty RecvCallback to NetsimTransport");
+    }
+    if (!mGetConnectedGrpcClient) {
+        return absl::InvalidArgumentError(
+                "NetsimTransport::initialize failed: get_connected_grpc_client callback is empty; "
+                "pass a valid client provider or use the default netsim connection");
+    }
+
     ::netsim::startup::Chip chip = BuildStartupChip(chip_config);
     mKind = chip_config.kind;
     mKindName = ::netsim::common::ChipKind_Name(chip.kind());
@@ -88,8 +102,13 @@ absl::Status NetsimTransport::initialize(const ChipConfig& chip_config) {
 
     // Hold the ptr until we're done initializing, after that the stub has access to the channel.
     ASSIGN_OR_RETURN(
-            std::shared_ptr<android::emulation::control::EmulatorGrpcClientBase> grpc_client,
-            get_connected_netsim_grpc_client());
+            std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient> grpc_client,
+            mGetConnectedGrpcClient());
+    if (!grpc_client) {
+        return absl::InternalError(
+                "NetsimTransport::initialize failed: get_connected_grpc_client returned a null "
+                "client; ensure the provider returns a connected BlockingEmulatorGrpcClient");
+    }
 
     ASSIGN_OR_RETURN(mPacketStreamerStub, grpc_client->Stub<::netsim::packet::PacketStreamer>());
 
@@ -209,10 +228,6 @@ void NetsimTransport::OnDone(const ::grpc::Status& s) {
                      << mStreamPacketsContext->peer() << " is gone due to " << s.error_message();
     }
     mDone.Notify();
-}
-
-std::unique_ptr<PacketTransport> CreatePacketTransport(PacketTransport::RecvCallback recv_cb) {
-    return std::make_unique<NetsimTransport>(std::move(recv_cb));
 }
 
 }  // namespace goldfish::netsim

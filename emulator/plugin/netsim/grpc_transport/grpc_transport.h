@@ -22,10 +22,14 @@
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 
+#include "android/emulation/control/emulator_grpc_client.h"
+#include "emulator/plugin/netsim/netsim_connection_internal.h"
 #include "emulator/plugin/netsim/packet_transport.h"
 #include "netsim/packet_streamer.grpc.pb.h"
 #include "netsim/packet_streamer.pb.h"
@@ -36,7 +40,32 @@ class NetsimTransport : public PacketTransport,
                         public grpc::ClientBidiReactor<::netsim::packet::PacketRequest,
                                                        ::netsim::packet::PacketResponse> {
   public:
-    explicit NetsimTransport(PacketTransport::RecvCallback recv_cb);
+    /**
+     * @brief Factory invoked by `initialize()` to obtain a connected netsimd gRPC client.
+     *
+     * On `absl::OkStatus()`, the returned `shared_ptr` must be non-null and in the
+     * `ConnectionState::kConnected` state; returning null fails `initialize()` with
+     * `absl::InternalError`. Invoked synchronously on the caller thread of `initialize()`
+     * without holding `mWritelock` or `mReadlock`.
+     */
+    using GrpcClientProvider = absl::AnyInvocable<absl::StatusOr<
+            std::shared_ptr<android::emulation::control::BlockingEmulatorGrpcClient>>()>;
+
+    /**
+     * @brief Constructs a transport that streams packets over gRPC to netsimd.
+     *
+     * @param recv_cb Callback invoked for inbound packets without holding `mWritelock` or
+     *                `mReadlock`. Must be non-empty; an empty callback fails `initialize()`
+     *                with `absl::InvalidArgumentError`.
+     * @param get_connected_grpc_client Factory invoked during `initialize()` to supply a connected
+     *                                  non-null `BlockingEmulatorGrpcClient`; defaults to
+     *                                  `get_connected_netsim_grpc_client` and is overridden by
+     *                                  tests. An empty provider fails `initialize()` with
+     *                                  `absl::InvalidArgumentError`.
+     */
+    explicit NetsimTransport(
+            PacketTransport::RecvCallback recv_cb,
+            GrpcClientProvider get_connected_grpc_client = &get_connected_netsim_grpc_client);
     ~NetsimTransport() override;
 
     absl::Status initialize(const ChipConfig& chip) override
@@ -57,6 +86,7 @@ class NetsimTransport : public PacketTransport,
     void NextWrite_locked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mWritelock);
 
     PacketTransport::RecvCallback mRecvCb;
+    GrpcClientProvider mGetConnectedGrpcClient;
 
     std::string mKindName;
     ChipKind mKind{ChipKind::kBluetooth};
