@@ -27,7 +27,6 @@
 
 #include "goldfish/async/event_loop.h"
 #include "goldfish/avd_universe/gps/location.h"
-#include "goldfish/devices/qemud/qemud.h"
 
 namespace goldfish::devices::gps {
 
@@ -176,10 +175,16 @@ class GpsDevice : public IGpsDevice, public std::enable_shared_from_this<GpsDevi
     }
 
   private:
+    // Sends one NMEA sentence as raw bytes, without the 4-hex-digit qemud
+    // length header. Every goldfish GNSS HAL reads the `qemud:gps` pipe as a
+    // plain NMEA byte stream. The legacy `gps.ranchu` HAL (API 24-29,
+    // device/generic/goldfish/gps/gps_qemu.c) does not skip bytes before '$',
+    // so a length header turns "$GPGGA" into "0044$GPGGA" and every sentence
+    // is dropped as unknown. The newer HALs (API 30+) skip to '$' and accept
+    // raw sentences too.
     void SendImpl(std::string_view msg) {
-        auto encoded = qemud::EncodeQemudPacket(msg);
-        VLOG(2) << "Sending " << encoded;
-        Socket()->Send(std::move(encoded));
+        VLOG(2) << "Sending " << msg;
+        Socket()->Send(msg);
     }
 
     void OneSecondTick() {
