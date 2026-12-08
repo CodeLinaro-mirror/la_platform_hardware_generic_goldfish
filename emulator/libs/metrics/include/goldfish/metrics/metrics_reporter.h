@@ -38,23 +38,14 @@ constexpr int kMetricsWriterDebugVlogLevel = 5;
 
 class MetricsReporter final {
   public:
-    /// How often the worker thread calls MetricsWriter::Flush() for writers that
-    /// batch and upload events periodically. Matches emu-main-dev's
-    /// AsyncMetricsReporter::kFlushIntervalMs.
-    static constexpr absl::Duration kFlushInterval = absl::Minutes(20);
-
     /// Total time budget given to the writer's remaining uploads once Shutdown()
     /// starts. Matches emu-main-dev's AsyncMetricsReporter::kExitUploadBudget.
     static constexpr absl::Duration kExitUploadBudget = absl::Seconds(2);
 
-    MetricsReporter() : MetricsReporter(Uuid::Generate()) {}
-    explicit MetricsReporter(Uuid session_id);
-
-    /// Constructs a reporter with a custom periodic flush interval (for tests).
+    /// Constructs a reporter for @p session_id.
     ///
     /// @param session_id Session UUID attached to reported events.
-    /// @param flush_interval Positive interval between MetricsWriter::Flush() calls.
-    MetricsReporter(Uuid session_id, absl::Duration flush_interval);
+    explicit MetricsReporter(Uuid session_id);
 
     ~MetricsReporter();
     MetricsReporter(const MetricsReporter&) = delete;
@@ -109,10 +100,9 @@ class MetricsReporter final {
     void SetBaseFields(android_studio::AndroidStudioEvent& event);
     void LogEventForDebug(const MetricsEvent& event) const;
 
-    void Run(MetricsWriter* writer) ABSL_LOCKS_EXCLUDED(mutex_);
+    void Run(MetricsWriter* writer, absl::Duration flush_interval) ABSL_LOCKS_EXCLUDED(mutex_);
 
     const std::string session_id_;
-    const absl::Duration flush_interval_;
     google::protobuf::TextFormat::Printer debug_printer_;
 
     absl::Mutex shutdown_mutex_;

@@ -50,6 +50,7 @@
 #include "goldfish/metrics/metrics_reporter.h"
 #include "goldfish/metrics/studio_stats_wrapper.h"
 #include "goldfish/metrics/testing/fake_metrics_writer.h"
+#include "goldfish/metrics/uuid.h"
 #include "goldfish/storage/storage_capacity.h"
 #include "vulkan/vulkan.h"
 
@@ -115,7 +116,7 @@ class PrelaunchTest : public ::testing::Test {
     HardwareConfig hw_{};
     NiceMock<MockAvd> avd_;
     FeatureFlags feature_flags_;
-    ::goldfish::metrics::MetricsReporter reporter_;
+    ::goldfish::metrics::MetricsReporter reporter_{::goldfish::metrics::Uuid::Generate()};
     FakeMetricsWriter* metrics_writer_ = nullptr;
 };
 

@@ -27,6 +27,7 @@
 #include "goldfish/async/testing/fake_async_socket.h"
 #include "goldfish/async/threaded_event_loop.h"
 #include "goldfish/metrics/metrics_reporter.h"
+#include "goldfish/metrics/uuid.h"
 #include "goldfish/network/endpoint.h"
 
 namespace goldfish::telnet {
@@ -74,7 +75,7 @@ class LegacyConsoleControllerTest : public ::testing::Test {
         }
     }
 
-    goldfish::metrics::MetricsReporter metrics_reporter_;
+    goldfish::metrics::MetricsReporter metrics_reporter_{goldfish::metrics::Uuid::Generate()};
     std::unique_ptr<ThreadedEventLoop> loop_;
     std::unique_ptr<absl::Notification> test_done_;
     std::thread watchdog_;

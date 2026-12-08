@@ -36,6 +36,7 @@
 #include "goldfish/file/file.h"
 #include "goldfish/metrics/metrics_reporter.h"
 #include "goldfish/metrics/testing/fake_metrics_writer.h"
+#include "goldfish/metrics/uuid.h"
 #include "hypervisor_service.grpc.pb.h"
 #include "hypervisor_service_mock.grpc.pb.h"
 #include "snapshot_service.grpc.pb.h"
@@ -137,7 +138,7 @@ class LegacyConsoleBridgeTest : public ::testing::Test {
     std::filesystem::path test_home_;
     std::filesystem::path discovery_dir_;
     std::string token_path_;
-    goldfish::metrics::MetricsReporter metrics_reporter_;
+    goldfish::metrics::MetricsReporter metrics_reporter_{goldfish::metrics::Uuid::Generate()};
     FakeMetricsWriter* metrics_writer_ = nullptr;
     std::unique_ptr<LegacyConsoleBridge> bridge_;
 };

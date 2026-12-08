@@ -20,6 +20,8 @@
 #include <zlib.h>
 
 #include <cstring>
+#include <memory>
+#include <string>
 
 #include "absl/base/log_severity.h"
 #include "absl/base/thread_annotations.h"
@@ -31,10 +33,10 @@
 #include "absl/time/time.h"
 
 #include "android/base/testing/test_system.h"
-#include "goldfish/async/testing/test_event_loop.h"
 #include "goldfish/http/web_server.h"
 #include "goldfish/metrics/configure_metrics_writer.h"
 #include "goldfish/metrics/metrics_reporter.h"
+#include "goldfish/metrics/uuid.h"
 #include "goldfish/tools/aemu_version.h"
 #include "google_logs_publishing.pb.h"
 #include "google_logs_response.pb.h"
@@ -177,7 +179,6 @@ class PlaystoreMetricsWriterTest : public ::testing::Test {
     void SetUp() override {
         test_system_ = std::make_unique<android::base::TestSystem>("/tmp", "/home", "/appdata");
         test_system_->SetUnixTime(1000000);
-        event_loop_ = goldfish::async::testing::TestEventLoop::Create();
     }
 
     void VerifyRequest(const std::string& body, const std::string& expected_user,
@@ -198,7 +199,6 @@ class PlaystoreMetricsWriterTest : public ::testing::Test {
     }
 
     std::unique_ptr<android::base::TestSystem> test_system_;
-    std::unique_ptr<goldfish::async::testing::TestEventLoop> event_loop_;
 };
 
 TEST_F(PlaystoreMetricsWriterTest, SendDataToServer) {
@@ -405,14 +405,27 @@ TEST_F(PlaystoreMetricsWriterTest, FirstUploadFailureWarnsOnce) {
     server.Stop();
 }
 
+class FastFlushPlaystoreMetricsWriter final : public PlaystoreMetricsWriter {
+  public:
+    FastFlushPlaystoreMetricsWriter(const std::string& playstore_url, const std::string& user_id,
+                                    absl::Duration flush_interval)
+            : PlaystoreMetricsWriter(playstore_url, user_id), flush_interval_(flush_interval) {}
+
+    absl::Duration FlushInterval() const override { return flush_interval_; }
+
+  private:
+    const absl::Duration flush_interval_;
+};
+
 // MetricsReporter flushes the writer on its worker thread: events are uploaded while the emulator
 // runs, not only when it exits.
 TEST_F(PlaystoreMetricsWriterTest, ReporterUploadsEveryFlushInterval) {
     TestHttpServer server;
     server.Start();
     {
-        MetricsReporter reporter(Uuid::Generate(), absl::Milliseconds(20));
-        ConfigureMetricsWriter(reporter, PlaystoreConfig(server.GetUrl()), *event_loop_);
+        MetricsReporter reporter(Uuid::Generate());
+        reporter.SetWriter(std::make_unique<FastFlushPlaystoreMetricsWriter>(
+                server.GetUrl(), "test-user", absl::Milliseconds(20)));
         ReportPing(reporter);
         EXPECT_TRUE(server.WaitForRequests(1, absl::Seconds(5)));
     }
@@ -422,17 +435,17 @@ TEST_F(PlaystoreMetricsWriterTest, ReporterUploadsEveryFlushInterval) {
     VerifyRequest(server.GetLastRequestBody(), "test-user", 1);
 }
 
-// The writer has no timer on the event loop any more: the launcher's loop also runs the console,
-// and QEMU's loop must answer within 15 s. Time passing on the loop uploads nothing.
-TEST_F(PlaystoreMetricsWriterTest, NoUploadFromTheEventLoop) {
+// MetricsReporter::Flush() drains queued events to Write() without triggering an immediate upload;
+// the writer's destructor uploads remaining buffered events at exit.
+TEST_F(PlaystoreMetricsWriterTest, ReporterFlushDoesNotUploadBeforeInterval) {
     TestHttpServer server;
     server.Start();
     {
-        MetricsReporter reporter;  // Flushes every 20 minutes of real time: not during this test.
-        ConfigureMetricsWriter(reporter, PlaystoreConfig(server.GetUrl()), *event_loop_);
+        MetricsReporter reporter(
+                Uuid::Generate());  // Flushes every 20 minutes of real time: not during this test.
+        ConfigureMetricsWriter(reporter, PlaystoreConfig(server.GetUrl()));
         ReportPing(reporter);
         reporter.Flush();
-        event_loop_->AdvanceClock(absl::Minutes(60));
         EXPECT_EQ(server.GetRequestCount(), 0);
     }  // The writer's destructor sends the event.
     server.Stop();
@@ -445,8 +458,9 @@ TEST_F(PlaystoreMetricsWriterTest, NoUploadFromTheEventLoop) {
 TEST_F(PlaystoreMetricsWriterTest, ShutdownCancelsStalledPeriodicUploadWithinBudget) {
     TestHttpServer server;
     server.Start("", TestHttpServer::Mode::kNeverRespond);
-    MetricsReporter reporter(Uuid::Generate(), absl::Milliseconds(20));
-    ConfigureMetricsWriter(reporter, PlaystoreConfig(server.GetUrl()), *event_loop_);
+    MetricsReporter reporter(Uuid::Generate());
+    reporter.SetWriter(std::make_unique<FastFlushPlaystoreMetricsWriter>(
+            server.GetUrl(), "test-user", absl::Milliseconds(20)));
     ReportPing(reporter);
     // The worker thread is now waiting for the server's answer.
     ASSERT_TRUE(server.WaitForRequests(1, absl::Seconds(5)));
@@ -466,8 +480,8 @@ TEST_F(PlaystoreMetricsWriterTest, ShutdownSendsQueuedEventsOnce) {
     TestHttpServer server;
     server.Start();
     {
-        MetricsReporter reporter;
-        ConfigureMetricsWriter(reporter, PlaystoreConfig(server.GetUrl()), *event_loop_);
+        MetricsReporter reporter(Uuid::Generate());
+        ConfigureMetricsWriter(reporter, PlaystoreConfig(server.GetUrl()));
         for (int i = 0; i < 3; ++i) {
             ReportPing(reporter);
         }

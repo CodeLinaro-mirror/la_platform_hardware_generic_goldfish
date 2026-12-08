@@ -544,9 +544,6 @@ MainResult RunMain(int argc, char** argv) {
     options.call_previous_handler = true;
     absl::InstallFailureSignalHandler(options);
 
-    // `event_loop` must outlive `reporter` because StudioFileMetricsWriter
-    // registers a repeating timer on `event_loop` and cancels it when
-    // `reporter` is destroyed (including on early returns).
     auto event_loop = ::goldfish::async::LibuvEventLoop::Create("LauncherLoop");
     auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(session_id);
 
@@ -570,7 +567,7 @@ MainResult RunMain(int argc, char** argv) {
                 ::goldfish::metrics::StudioFileMetricsWriter::FinalizeAbandonedSessionFiles(
                         metrics_writer_config.studio_spool_dir);
     }
-    ::goldfish::metrics::ConfigureMetricsWriter(*reporter, metrics_writer_config, *event_loop);
+    ::goldfish::metrics::ConfigureMetricsWriter(*reporter, metrics_writer_config);
     for (const auto& session_id : crashed_metrics_sessions) {
         LOG(WARNING) << "Reporting crashed metrics session: " << session_id;
         reporter->Report([&session_id](android_studio::AndroidStudioEvent& event) {
