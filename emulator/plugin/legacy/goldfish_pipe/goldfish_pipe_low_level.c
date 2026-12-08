@@ -47,6 +47,7 @@
 
 #include "goldfish/legacy/common/c/device_env.h"
 #include "goldfish/legacy/common/c/mmio_core.h"
+#include "goldfish/legacy/common/c/reset_policy.h"
 #include "goldfish/legacy/goldfish_gpu/goldfish_gpu_c_api.h"
 #include "goldfish_pipe.h"
 
@@ -518,7 +519,6 @@ static void goldfish_pipe_clear_pending_frames(struct GoldfishPipeState* s) {
 }
 
 static void goldfish_pipe_reset_hold(Object* obj, ResetType type) {
-    (void)type;
     struct GoldfishPipeState* s = GOLDFISH_PIPE(obj);
     if (!s->deletable_registered) {
         // Register in reset_hold (after CLI -device creation) rather than
@@ -526,6 +526,11 @@ static void goldfish_pipe_reset_hold(Object* obj, ResetType type) {
         // goldfish_pipe before goldfish-address-space and avdstart.
         s->deletable_registered = true;
         add_deletable_object(obj);
+    }
+    if (goldfish_reset_keeps_guest_state(type)) {
+        // ACPI S3 wakeup: the guest keeps using its open pipes and the
+        // command/signal buffers it registered at probe time.
+        return;
     }
     goldfish_pipe_clear_pending_frames(s);
     assert(s->core.reset != NULL);

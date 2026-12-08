@@ -35,6 +35,7 @@ cc_library(
     deps = [
         ":goldfish_events",
         "//emulator/libs/logging:absl_c_bridge",
+        "//emulator/plugin/legacy/common:reset_policy",
         "//emulator/plugin/virtio-input-android:config",
         "@qemu//:qemu-headers-exported",
     ],

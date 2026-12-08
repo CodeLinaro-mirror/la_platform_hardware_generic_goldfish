@@ -43,6 +43,7 @@
 
 #include "goldfish/legacy/common/c/device_env.h"
 #include "goldfish/legacy/common/c/mmio_core.h"
+#include "goldfish/legacy/common/c/reset_policy.h"
 #include "goldfish_sync.h"
 
 /** @brief QOM type name for the Goldfish Sync `SysBusDevice`. */
@@ -215,11 +216,14 @@ static void goldfish_sync_unrealize(DeviceState* dev) {
 }
 
 static void goldfish_sync_reset_hold(Object* obj, ResetType type) {
-    (void)type;
     struct GoldfishSyncState* s = GOLDFISH_SYNC(obj);
     if (!s->deletable_registered) {
         s->deletable_registered = true;
         add_deletable_object(obj);
+    }
+    if (goldfish_reset_keeps_guest_state(type)) {
+        // ACPI S3 wakeup: the guest keeps its sync timelines and fences.
+        return;
     }
     assert(s->core.reset != NULL);
     s->core.reset(s->core.core);

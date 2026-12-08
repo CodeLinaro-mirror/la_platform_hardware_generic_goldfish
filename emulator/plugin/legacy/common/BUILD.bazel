@@ -1,4 +1,4 @@
-load("@rules_cc//cc:defs.bzl", "cc_library")
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -12,6 +12,24 @@ cc_library(
         "include/goldfish/legacy/common/c/mmio_core.h",
     ],
     includes = ["include"],
+)
+
+# Which QEMU reset types the C11 QOM shims must treat as "keep guest state" (S3 wakeup).
+cc_library(
+    name = "reset_policy",
+    hdrs = ["include/goldfish/legacy/common/c/reset_policy.h"],
+    includes = ["include"],
+    deps = ["@qemu//:qemu-headers-exported"],
+)
+
+cc_test(
+    name = "reset_policy_test",
+    size = "small",
+    srcs = ["reset_policy_test.c"],
+    deps = [
+        ":reset_policy",
+        "@qemu//:qemu-headers-exported",
+    ],
 )
 
 cc_library(

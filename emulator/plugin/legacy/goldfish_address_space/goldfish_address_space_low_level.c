@@ -61,6 +61,7 @@
 
 #include "goldfish/legacy/common/c/device_env.h"
 #include "goldfish/legacy/common/c/mmio_core.h"
+#include "goldfish/legacy/common/c/reset_policy.h"
 #include "goldfish_address_space.h"
 
 #if defined(__APPLE__) && defined(__arm64__)
@@ -613,6 +614,11 @@ static void goldfish_address_space_exit(PCIDevice* pci_dev) {
 static void goldfish_address_space_reset_hold(Object* obj, ResetType type) {
     if (s_parent_reset_phases.hold != NULL) {
         s_parent_reset_phases.hold(obj, type);
+    }
+    if (goldfish_reset_keeps_guest_state(type)) {
+        // ACPI S3 wakeup: the guest PCI core restores config space on resume,
+        // but the driver keeps its allocated blocks and shared host mappings.
+        return;
     }
     GoldfishAddressSpacePciState* s = GOLDFISH_ADDRESS_SPACE_PCI(obj);
     assert(s->core.reset != NULL);

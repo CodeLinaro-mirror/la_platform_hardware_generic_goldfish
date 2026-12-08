@@ -22,6 +22,8 @@
 #include "hw/core/sysbus.h"
 #include "monitor/monitor.h"
 #include "migration/vmstate.h"
+
+#include "goldfish/legacy/common/c/reset_policy.h"
 // IWYU pragma: end_keepnext run
 // clang-format on
 
@@ -375,7 +377,10 @@ static void goldfish_battery_realize(DeviceState* dev, Error** errp) {
  * guest driver state.
  */
 static void goldfish_battery_reset_hold(Object* obj, ResetType type) {
-    (void)type;
+    if (goldfish_reset_keeps_guest_state(type)) {
+        // ACPI S3 wakeup: the guest driver does not re-enable its interrupts.
+        return;
+    }
     struct goldfish_battery_state* s = GOLDFISH_BATTERY(obj);
 
     s->int_status = 0;
