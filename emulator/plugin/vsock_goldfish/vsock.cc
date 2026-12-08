@@ -287,10 +287,10 @@ struct GoldfishVirtioVsockDevice {
         EnqueuePendingStreamLocked(stream);
     }
 
-    void EraseStreamLocked(Streams::const_iterator stream_i)
+    Streams::iterator EraseStreamLocked(Streams::const_iterator stream_i)
             ABSL_EXCLUSIVE_LOCKS_REQUIRED(mStateMutex) {
         RemoveMaybePendingStreamLocked(const_cast<VsockStream&>(*stream_i));
-        mStreams.erase(stream_i);
+        return mStreams.erase(stream_i);
     }
 
     void EraseStreamLocked(VsockStream& stream) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mStateMutex) {
@@ -375,6 +375,7 @@ struct GoldfishVirtioVsockDevice {
             ABSL_EXCLUSIVE_LOCKS_REQUIRED(mStateMutex) {
         DEBUG_MSG("this=%p stream=%p callOnUnplug=%d, sendOp=%d", this, &stream, callOnUnplug,
                   sendOp);
+        stream.isConnected = false;
         RemoveMaybePendingStreamLocked(stream);
 
         if (callOnUnplug) {
@@ -517,6 +518,32 @@ struct GoldfishVirtioVsockDevice {
         clearLocked();
     }
 
+    /// Drops every stream the guest driver knew about, because a virtio device
+    /// reset (guest reboot or driver re-probe) wipes the guest side of them.
+    ///
+    /// Without this, a host-initiated stream whose OP_REQUEST reached the old
+    /// guest kernel never gets OP_RESPONSE or OP_RST, so its plug waits
+    /// forever (e.g. the host adb server keeps a connected but `offline`
+    /// transport after `adb reboot`). Streams whose OP_REQUEST is still
+    /// queued were never seen by the guest; they stay queued and are sent to
+    /// the new driver once its queues are ready. Host listeners are kept.
+    void resetGuestStreamsLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mStateMutex) {
+        mOrphanPackets.clear();
+        mHostEvents.clear();
+        for (auto streamI = mStreams.begin(); streamI != mStreams.end();) {
+            VsockStream& stream = const_cast<VsockStream&>(*streamI);
+            if ((stream.sendOpMask & (1U << VIRTIO_VSOCK_OP_REQUEST)) != 0) {
+                ++streamI;
+                continue;
+            }
+            // recycleStreamLocked() drops mStateMutex around OnUnplug();
+            // EraseStreamLocked() unlinks any pending-list entry and returns
+            // the successor in the current set.
+            recycleStreamLocked(stream, true, VIRTIO_VSOCK_OP_INVALID);
+            streamI = EraseStreamLocked(streamI);
+        }
+    }
+
     void realize(void* const dev, const GoldfishVirtIOVSockDevAPI* const devApi) {
         DEBUG_MSG("this=%p, dev=%p, devApi=%p", this, dev, devApi);
 
@@ -538,6 +565,12 @@ struct GoldfishVirtioVsockDevice {
         if (status & VIRTIO_CONFIG_S_NEEDS_RESET) {
             DEBUG_MSG("this=%p, status=S_NEEDS_RESET", this);
             clear();
+        } else if (status == 0) {
+            // virtio_reset() (system reset on guest reboot) and the guest driver
+            // probe both write status 0.
+            DEBUG_MSG("this=%p, status=0 (device reset)", this);
+            const absl::MutexLock lock(mStateMutex);
+            resetGuestStreamsLocked();
         } else if (status & VIRTIO_CONFIG_S_DRIVER_OK) {
             DEBUG_MSG("this=%p, status=S_DRIVER_OK", this);
         } else {
