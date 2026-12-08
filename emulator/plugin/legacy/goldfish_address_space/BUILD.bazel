@@ -43,6 +43,7 @@ cc_library(
     deps = [
         ":goldfish_address_space",
         "//emulator/plugin/legacy/common:c_hdrs",
+        "//emulator/plugin/legacy/common:reset_policy",
         "@qemu//:aemu_func_defs",
         "@qemu//:qemu-headers-exported",
     ],
