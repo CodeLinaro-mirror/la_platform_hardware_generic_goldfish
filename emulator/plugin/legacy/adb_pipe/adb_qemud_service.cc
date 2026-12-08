@@ -175,6 +175,16 @@ void AdbQemudService::UnregisterPipe(AdbQemudPipePlug* plug) {
     }
 }
 
+bool AdbQemudService::GuestReplyOverdue() const {
+    DCHECK(client_loop_->IsOnLoopThread());
+    return guest_reply_overdue_;
+}
+
+void AdbQemudService::SetGuestReplyOverdue(bool overdue) {
+    DCHECK(client_loop_->IsOnLoopThread());
+    guest_reply_overdue_ = overdue;
+}
+
 std::unique_ptr<devices::cable::IDataSniffer> AdbQemudService::CreateSniffer(
         uint16_t guest_port) const {
     const uint16_t host_port = listen_port() != 0 ? listen_port() : adb_port_;

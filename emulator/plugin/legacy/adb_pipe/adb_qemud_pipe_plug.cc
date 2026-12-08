@@ -26,6 +26,7 @@
 #include "absl/status/status.h"
 #include "absl/strings/numbers.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/time.h"
 
 #include "goldfish/adb/adb_message_logger.h"
 #include "goldfish/async/async_socket.h"
@@ -140,6 +141,12 @@ AdbQemudPipePlug::AdbQemudPipePlug(Private, std::shared_ptr<AdbQemudService> ser
 
 AdbQemudPipePlug::~AdbQemudPipePlug() {
     service_->client_loop()->Dispose(std::move(host_socket_));
+    if (guest_reply_timer_ != nullptr && !service_->client_loop()->IsOnLoopThread()) {
+        // Only a plug that was never closed still has a timer. Dropping it off
+        // the client loop would wait for the loop, which may itself be waiting
+        // for this thread.
+        service_->client_loop()->Post([timer = std::move(guest_reply_timer_)] {}).IgnoreError();
+    }
 }
 
 void AdbQemudPipePlug::OnConnect() {
@@ -220,6 +227,7 @@ bool AdbQemudPipePlug::BindHostSocket(std::shared_ptr<async::AsyncSocket> host_s
 
 void AdbQemudPipePlug::CloseHostSocket() {
     DCHECK(service_->client_loop()->IsOnLoopThread());
+    guest_reply_timer_.reset();
     if (host_socket_ != nullptr) {
         auto socket = std::move(host_socket_);
         socket->Close();
@@ -371,10 +379,25 @@ void AdbQemudPipePlug::ForwardToGuest(std::string_view data) {
         sniffer_->ToSocket(data.data(), data.size());
     }
     Socket()->Send(data);
+    if (!guest_replied_ && guest_reply_timer_ == nullptr && !service_->GuestReplyOverdue()) {
+        // A weak reference: the pending timer must not keep the plug alive.
+        guest_reply_timer_ = service_->client_loop()->ScheduleDelayed(
+                [weak_self = weak_from_this()] {
+                    if (auto self = weak_self.lock()) {
+                        self->OnGuestReplyTimeout();
+                    }
+                },
+                kGuestReplyTimeout);
+    }
 }
 
 void AdbQemudPipePlug::ForwardToHost(std::string_view data) {
     DCHECK(service_->client_loop()->IsOnLoopThread());
+    if (!guest_replied_) {
+        guest_replied_ = true;
+        guest_reply_timer_.reset();
+        service_->SetGuestReplyOverdue(false);
+    }
     if (auth_retry_detector_) {
         const AuthRetryDetector::Verdict verdict = auth_retry_detector_->ObserveToHost(data);
         if (verdict != AuthRetryDetector::Verdict::kUndecided) {
@@ -401,6 +424,25 @@ void AdbQemudPipePlug::ForwardToHost(std::string_view data) {
         SetState(State::kClosed);
         Socket()->Close();
     }
+}
+
+void AdbQemudPipePlug::OnGuestReplyTimeout() {
+    DCHECK(service_->client_loop()->IsOnLoopThread());
+    // The guest's first bytes and the end of the connection both stop the timer.
+    DCHECK(!guest_replied_);
+    DCHECK(state() == State::kProxyingData);
+    // No further connection starts being timed until adbd has answered one, so
+    // a guest that is only slow is not disconnected again and again. A timer
+    // that is already running keeps running: its connection may be waiting on a
+    // pipe that the guest never reads.
+    service_->SetGuestReplyOverdue(true);
+    // Closing both ends, as when the host disconnects, makes host adb reconnect
+    // through the next waiting pipe.
+    LOG(WARNING) << "AdbQemudPipePlug: guest adbd on port " << guest_port()
+                 << " sent nothing within " << absl::FormatDuration(kGuestReplyTimeout)
+                 << " after the first bytes from host adb were forwarded to it; closing the "
+                    "connection so that host adb reconnects through the guest's next pipe";
+    OnHostClosed();
 }
 
 void RegisterAdbQemudService(devices::IConnectorRegistry* registry, async::EventLoop* client_loop,
