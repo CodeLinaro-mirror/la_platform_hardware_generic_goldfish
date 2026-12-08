@@ -276,6 +276,7 @@ cc_library(
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
     ],
 )
 
@@ -1199,7 +1200,6 @@ cc_test(
         "@abseil-cpp//absl/base:log_severity",
         "@abseil-cpp//absl/cleanup",
         "@abseil-cpp//absl/log:globals",
-        "@abseil-cpp//absl/log:scoped_mock_log",
         "@abseil-cpp//absl/status:status_matchers",
         "@abseil-cpp//absl/strings",
     ],
@@ -1510,6 +1510,7 @@ clang_tidy_test(
         ":trampoline",
         "//emulator/launcher/cmdline",
         "//emulator/launcher/launch_qemu:gpu_device",
+        "//emulator/launcher/launch_qemu:snapshot_device",
     ],
     tidy_config_file = "//:clang_tidy_config",
 )

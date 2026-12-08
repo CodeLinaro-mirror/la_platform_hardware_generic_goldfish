@@ -19,6 +19,7 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 
+#include "android/base/studio_log_sink.h"
 #include "android/status/status_macros.h"
 #include "goldfish/file/file.h"
 #include "goldfish/fsimage/qcow2.h"
@@ -52,19 +53,32 @@ absl::Status SnapshotDevice::initialize(const EmulatorConfig& emulator) {
                 return absl::FailedPreconditionError(
                         "Unable to load snapshot: the VM-state image was recreated");
             }
-            LOG(WARNING) << "VM-state image was recreated, performing cold boot.";
+            USER_MESSAGE(WARNING)
+                    << "The emulator is performing a cold boot because the saved state "
+                       "could not be loaded: the VM-state image was recreated.";
             load_status_ = LoadStatus::kSkippedOldSnapshot;
-        } else if (store.IsCompatible(snapshot_name_)) {
-            LOG(INFO) << "Loading '" << snapshot_name_ << "' ...";
         } else {
-            const std::string reason = describe_incompatibility(store, snapshot_name_);
-            if (strict_snapshot_load_) {
-                return absl::FailedPreconditionError(
-                        absl::StrCat("Unable to load snapshot: ", reason));
+            const absl::StatusOr<int> found_version = store.ReadVersion(snapshot_name_);
+            if (found_version.ok() && *found_version == store.Version()) {
+                LOG(INFO) << "Loading '" << snapshot_name_ << "' ...";
+            } else {
+                const std::string reason = describe_incompatibility(found_version, store.Version());
+                if (strict_snapshot_load_) {
+                    return absl::FailedPreconditionError(
+                            absl::StrCat("Unable to load snapshot: ", reason));
+                }
+                if (!absl::IsNotFound(found_version.status())) {
+                    USER_MESSAGE(WARNING)
+                            << "The emulator is performing a cold boot because snapshot '"
+                            << snapshot_name_ << "' could not be loaded (" << reason << ").";
+                } else {
+                    // Missing version metadata is expected on a fresh or wiped AVD's first boot;
+                    // log normally instead of showing a Studio USER_WARNING banner.
+                    LOG(WARNING) << "Snapshot '" << snapshot_name_ << "' is not loadable ("
+                                 << reason << "), performing cold boot.";
+                }
+                load_status_ = LoadStatus::kSkippedOldSnapshot;
             }
-            LOG(WARNING) << "Snapshot '" << snapshot_name_ << "' is not loadable (" << reason
-                         << "), performing cold boot.";
-            load_status_ = LoadStatus::kSkippedOldSnapshot;
         }
     } else {
         if (strict_snapshot_load_) {
@@ -104,15 +118,17 @@ absl::Status SnapshotDevice::initialize(const EmulatorConfig& emulator) {
     return absl::OkStatus();
 }
 
-std::string SnapshotDevice::describe_incompatibility(const SnapshotStore& store,
-                                                     std::string_view name) {
-    const absl::StatusOr<int> found = store.ReadVersion(name);
-    if (!found.ok()) {
-        return absl::StrCat("snapshot version missing: ", found.status().message());
+std::string SnapshotDevice::describe_incompatibility(const absl::StatusOr<int>& found_version,
+                                                     int expected_version) {
+    if (!found_version.ok()) {
+        const std::string_view prefix = absl::IsNotFound(found_version.status())
+                                                ? "snapshot version missing: "
+                                                : "snapshot version unreadable: ";
+        return absl::StrCat(prefix, found_version.status().message());
     }
-    return absl::StrCat(
-            "snapshot version ", *found, " != ", store.Version(), ": ",
-            ::goldfish::snapshot::DescribeSnapshotVersionMismatch(*found, store.Version()));
+    return absl::StrCat("snapshot version ", *found_version, " != ", expected_version, ": ",
+                        ::goldfish::snapshot::DescribeSnapshotVersionMismatch(*found_version,
+                                                                              expected_version));
 }
 
 absl::StatusOr<bool> SnapshotDevice::prepare_vmstate_image(const SnapshotStore& store) {

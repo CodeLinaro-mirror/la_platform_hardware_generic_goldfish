@@ -103,10 +103,11 @@ class SnapshotDevice : public Device {
     // existing qcow2 image, so that listing and deleting snapshots still see
     // the VM state, and never creates or replaces one.
     absl::StatusOr<bool> prepare_vmstate_image(const ::goldfish::snapshot::SnapshotStore& store);
-    // Why snapshot `name` is not loadable by `store` (version file missing,
-    // or which fields of the version differ), for logs and errors.
-    static std::string describe_incompatibility(const ::goldfish::snapshot::SnapshotStore& store,
-                                                std::string_view name);
+    // Why a snapshot with `found_version` (from `store.ReadVersion()`) is not
+    // loadable at `expected_version` (version file missing, or which fields of
+    // the version differ), for logs and errors.
+    static std::string describe_incompatibility(const absl::StatusOr<int>& found_version,
+                                                int expected_version);
 
     std::string snapshot_name_;
     std::filesystem::path vmstate_image_;
