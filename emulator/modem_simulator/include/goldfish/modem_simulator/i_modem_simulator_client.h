@@ -234,6 +234,19 @@ struct IModemSimulatorClient {
     virtual absl::Status ReceiveSmsUtf8(std::string_view sender, std::string_view message) = 0;
     virtual absl::Status ReceiveSmsEncoded(std::vector<uint8_t> binary) = 0;
     virtual absl::Status UpdateClock() = 0;
+
+    /**
+     * @brief Restores modem backend state after a VM snapshot load completes.
+     *
+     * On a cross-process snapshot load (for example `-loadvm`), a freshly launched
+     * in-process `ModemSimulator` starts with radio power off and unsolicited
+     * registration URCs disabled, while the restored guest RIL assumes cold-boot
+     * initialization has already run. Backends that need post-load synchronization
+     * override this method; the default implementation is a no-op.
+     *
+     * @return OkStatus on success, or an error if the backend could not be reached.
+     */
+    virtual absl::Status OnSnapshotLoaded() { return absl::OkStatus(); }
 };
 
 }  // namespace goldfish::modem_simulator

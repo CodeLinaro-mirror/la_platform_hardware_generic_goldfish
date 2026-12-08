@@ -192,6 +192,23 @@ void AvdExtendedUniverse::OnVmStateChanged(void* opaque, bool running, RunState 
     if (running && self->snapshot_loaded_) {
         self->snapshot_loaded_ = false;
         self->input_dispatcher_->OnSnapshotLoaded();
+        if (!self->post_snapshot_load_callbacks_.empty()) {
+            auto callbacks = self->post_snapshot_load_callbacks_;
+            if (auto status = globalEventLoop()->Post([callbacks = std::move(callbacks)]() {
+                    for (const auto& cb : callbacks) {
+                        cb();
+                    }
+                });
+                !status.ok()) {
+                LOG(WARNING) << "Failed to schedule post-snapshot-load callbacks: " << status;
+            }
+        }
+    }
+}
+
+void AvdExtendedUniverse::RegisterPostSnapshotLoadCallback(std::function<void()> callback) {
+    if (callback) {
+        post_snapshot_load_callbacks_.push_back(std::move(callback));
     }
 }
 
@@ -929,6 +946,10 @@ absl::Status AvdExtendedUniverse::OnPostLoad() {
 
 void AvdExtendedUniverse::Reset() {
     GetMultiDisplay().Reset();
+}
+
+void AvdExtendedUniverse::NotifyVmResumedForTesting() {
+    OnVmStateChanged(this, /*running=*/true, RUN_STATE_RUNNING);
 }
 
 }  // namespace goldfish::avd

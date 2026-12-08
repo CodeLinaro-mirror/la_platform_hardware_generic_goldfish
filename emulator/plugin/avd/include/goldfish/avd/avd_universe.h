@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -135,6 +136,19 @@ struct AvdUniverse : public snapshottable::Snapshottable {
      * do so when destroyed. Does nothing by default.
      */
     virtual void OnPreGrpcShutdown() {}
+
+    /**
+     * @brief Registers a callback to run on the global event loop after a snapshot
+     *        load completes and the VM resumes running.
+     *
+     * Does nothing by default (fakes/tests without snapshot lifecycle hooks).
+     *
+     * @param callback Invoked asynchronously on the global event loop after each
+     *        snapshot restore resumes VM execution.
+     */
+    virtual void RegisterPostSnapshotLoadCallback(std::function<void()> callback) {
+        (void)callback;
+    }
 
     void SetGenericSnapshotInProgress(bool in_progress) {
         generic_snapshot_in_progress_ = in_progress;
