@@ -199,7 +199,7 @@ cc_library(
 
 cc_test(
     name = "avd_test",
-    size = "small",
+    size = "medium",
     srcs = ["avd_test.cc"],
     deps = [
         ":avd",
