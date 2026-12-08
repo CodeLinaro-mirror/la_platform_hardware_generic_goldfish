@@ -93,6 +93,8 @@ class FakeGoldfishGpu : public IGoldfishGpu {
         return absl::UnimplementedError("unused");
     }
     void CloseAsg(const AsgBlob& /*blob*/) override {}
+    void RunDeallocationCallbacksInRange(uint64_t /*gpa*/, uint64_t /*size*/) override {}
+    void DrainDeallocationCallbacks() override {}
     void SetTimelineIncCallback(TimelineIncCallback /*callback*/) override {}
     void TriggerHostWait(uint64_t /*glsync_handle*/, uint64_t /*thread_handle*/,
                          uint64_t /*guest_timeline_handle*/) override {}

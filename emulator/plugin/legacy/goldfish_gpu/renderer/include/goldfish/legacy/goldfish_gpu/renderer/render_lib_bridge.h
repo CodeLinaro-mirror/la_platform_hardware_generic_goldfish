@@ -46,6 +46,18 @@ class HostCallbacks {
     virtual void* ResolveDmaHostAddr(uint64_t gpa) = 0;
     // The renderer finished reading the DMA buffer at `gpa` (gfxstream_dma_ops::unlock).
     virtual void UnlockDmaHostAddr(uint64_t gpa) = 0;
+    /// Registers a one-shot callback invoked when `gpa` is deallocated or
+    /// drained. `callback` may be null (ignored); `context` may be null.
+    virtual void RegisterDeallocationCallback(
+            void* context, uint64_t gpa, address_space_device_deallocation_callback_t callback) = 0;
+    /// Pops and runs all deallocation callbacks registered for `gpa` without
+    /// holding internal locks.
+    virtual void RunDeallocationCallbacks(uint64_t gpa) = 0;
+    /// Returns a constant non-zero sentinel (`UINT64_MAX`, matching
+    /// `PCI_BAR_UNMAPPED`) so gfxstream's `VkDecoderGlobalState` enables
+    /// callback-coordinated direct-map cleanup. Not the live BAR 1 base (which
+    /// comes from `GoldfishAddressSpaceDevice::EffectivePhysStart()`).
+    virtual uint64_t GetAddressSpacePhysAddrStart() const = 0;
 
     // goldfish_sync timelines.
     virtual uint64_t CreateSyncTimeline() = 0;

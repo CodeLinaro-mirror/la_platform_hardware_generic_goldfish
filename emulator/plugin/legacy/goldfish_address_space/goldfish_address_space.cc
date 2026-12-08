@@ -261,8 +261,8 @@ class GraphicsAsgSubdevice final : public IAddressSpaceSubdevice {
         if (!bar1->Map(*bar_off, blob->external_addr, alloc_size)) {
             LOG(ERROR) << "goldfish_address_space: BAR 1 Map failed for ASG ring+buffer "
                        << "(offset=" << *bar_off << ", size=" << alloc_size
-                       << ", end=" << (*bar_off + alloc_size)
-                       << ", bar1_size=" << bar1->Size() << ")";
+                       << ", end=" << (*bar_off + alloc_size) << ", bar1_size=" << bar1->Size()
+                       << ")";
             allocator->Free(*bar_off);
             gpu.CloseAsg(*blob);
             return nullptr;
@@ -1126,9 +1126,8 @@ class SharedSlotsPool {
                 uint64_t span_size = 0;
                 uint32_t owner_id = 0;
                 bool is_free = false;
-                RETURN_IF_ERROR(ReadFields(
-                        r, absl::StrCat("shared_slots block ", i, " span ", s), rel_off, span_size,
-                        owner_id, is_free));
+                RETURN_IF_ERROR(ReadFields(r, absl::StrCat("shared_slots block ", i, " span ", s),
+                                           rel_off, span_size, owner_id, is_free));
                 if (rel_off != expected_rel) {
                     return absl::DataLossError(absl::StrCat(
                             "shared_slots block ", i, " span ", s, " rel_off ", rel_off,
@@ -1147,8 +1146,7 @@ class SharedSlotsPool {
                 }
                 expected_rel += span_size;
                 block.spans.emplace(
-                        rel_off,
-                        SubSpan{.size = span_size, .owner_id = owner_id, .free = is_free});
+                        rel_off, SubSpan{.size = span_size, .owner_id = owner_id, .free = is_free});
             }
             if (expected_rel != size) {
                 return absl::DataLossError(absl::StrCat("shared_slots block ", i, " spans cover ",
@@ -1534,10 +1532,10 @@ GoldfishAddressSpaceDevice::GoldfishAddressSpaceDevice(std::unique_ptr<IGuestMem
 }
 
 GoldfishAddressSpaceDevice::~GoldfishAddressSpaceDevice() {
+    TeardownAllSubdevices();
     user_memory_link_->device.store(nullptr, std::memory_order_release);
     gpu_.SetMemoryMappingCallbacks(nullptr, nullptr, nullptr);
     gpu_.SetBar1AccessCallbacks(nullptr, nullptr);
-    TeardownAllSubdevices();
 }
 
 uint64_t GoldfishAddressSpaceDevice::EffectivePhysStart() const {
@@ -1561,6 +1559,10 @@ void GoldfishAddressSpaceDevice::TeardownAllSubdevices() {
     handles_.clear();
     shared_slots_pool_->Reset();
 
+    // Run gfxstream direct-map deallocation callbacks first while BAR 1 unmap
+    // callbacks are still connected so DirectMapState entries retire cleanly;
+    // then sweep any residual non-callback mappings (such as gralloc).
+    gpu_.DrainDeallocationCallbacks();
     for (const auto& [gpa, mapping] : user_mappings_) {
         bar1_->Unmap(mapping.bar_offset);
     }
@@ -1755,6 +1757,10 @@ void GoldfishAddressSpaceDevice::ExecuteCommand(uint32_t cmd) {
             if (slot.subdevice != nullptr) {
                 slot.subdevice->OnGuestBlockDeallocate(block_offset_, *guest_size);
             }
+        }
+        const uint64_t phys_start = EffectivePhysStart();
+        if (block_offset_ <= std::numeric_limits<uint64_t>::max() - phys_start) {
+            gpu_.RunDeallocationCallbacksInRange(phys_start + block_offset_, *guest_size);
         }
         UnmapUserMappingsInRange(block_offset_, *guest_size);
         if (!allocator_.Free(block_offset_)) {
@@ -2042,8 +2048,7 @@ absl::Status GoldfishAddressSpaceDevice::LoadStateImpl(archive::IReader& r, bool
     RETURN_IF_ERROR(ReadFields(r, "bar1 span_count", min_align, span_count));
     const uint64_t max_spans = MaxSnapshotRecords(bar1_->Size(), host_page_size_);
     if (span_count > max_spans) {
-        return absl::DataLossError(
-                absl::StrCat("span_count ", span_count, " exceeds ", max_spans));
+        return absl::DataLossError(absl::StrCat("span_count ", span_count, " exceeds ", max_spans));
     }
     std::vector<Bar1Allocator::Span> spans;
     for (uint32_t i = 0; i < span_count; ++i) {
@@ -2089,8 +2094,7 @@ absl::Status GoldfishAddressSpaceDevice::LoadStateImpl(archive::IReader& r, bool
         uint32_t h = 0;
         uint64_t ping_gpa = 0;
         uint32_t raw_type = 0;
-        RETURN_IF_ERROR(
-                ReadFields(r, absl::StrCat("handle record ", i), h, ping_gpa, raw_type));
+        RETURN_IF_ERROR(ReadFields(r, absl::StrCat("handle record ", i), h, ping_gpa, raw_type));
         const auto type = static_cast<AddressSpaceSubdeviceType>(raw_type);
         if (h == 0U) {
             return absl::DataLossError(absl::StrCat("handle record ", i, " has handle 0"));
