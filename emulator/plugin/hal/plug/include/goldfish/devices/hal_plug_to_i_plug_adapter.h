@@ -207,9 +207,8 @@ class HalPlugToIPlugAdapter : public cable::IPlug,
     // Held on the client loop around every HalPlug callback and on the QEMU
     // thread for the duration of SaveStateToSnapshot(). Never held while
     // calling into the vsock layer, so it cannot invert with its state lock.
-    // Acquired before receive_buffer_mutex_ when both are needed.
-    mutable absl::Mutex callback_mutex_;
-    mutable absl::Mutex receive_buffer_mutex_ ABSL_ACQUIRED_AFTER(callback_mutex_);
+    mutable absl::Mutex callback_mutex_ ABSL_ACQUIRED_BEFORE(receive_buffer_mutex_);
+    mutable absl::Mutex receive_buffer_mutex_;
 };
 
 }  // namespace goldfish::devices

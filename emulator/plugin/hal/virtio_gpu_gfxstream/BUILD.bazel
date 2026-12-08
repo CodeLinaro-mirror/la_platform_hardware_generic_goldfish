@@ -211,7 +211,9 @@ _FAKE_INCOMPLETE_RLOCATION = select({
         } | extra_env,
         deps = [
             ":gfxstream_backend_loader",
+            "//emulator/libs/system",
             "//emulator/libs/system:bazel_info",
+            "//emulator/libs/system:test-headers",
             "//emulator/libs/test:googletest_main",
             "@glib//glib",
             "@glib//gmodule",
@@ -238,6 +240,7 @@ cc_test(
         ":gfxstream_renderer",
         ":gfxstream_renderer_headers",
         "//emulator/libs/system:bazel_info",
+        "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
         "@glib//glib",
         "@glib//gmodule",

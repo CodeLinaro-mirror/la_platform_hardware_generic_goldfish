@@ -43,6 +43,7 @@
 #include "emulator/crashreport/undef_crashpad_logging_macros.h"
 // clang-format on
 
+#include "absl/base/no_destructor.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
@@ -56,8 +57,8 @@
 #include "android/crashreport/crash_reporter.h"
 #include "android/crashreport/crash_uploader.h"
 #include "android/process/process.h"
+#include "android/status/status_macros.h"
 #include "goldfish/file/file.h"
-#include "goldfish/file/private_dir.h"
 #include "goldfish/tools/aemu_version.h"
 
 #ifdef _WIN32
@@ -77,6 +78,8 @@ namespace fs = std::filesystem;
 constexpr char kCrashUrl[] = CRASHURL;
 
 namespace {
+
+constexpr std::string_view kCrashpadDatabase = "emu-dev-crash-" VERSION ".db";
 
 std::string_view ProcessTypeToString(ProcessType process_type) {
     switch (process_type) {
@@ -146,7 +149,350 @@ fs::path LookupReportPath(CrashReportDatabase& db, const CrashReportDatabase::Re
     return fs::path(fallback.file_path.value());
 }
 
+struct OpenedDatabase {
+    std::shared_ptr<CrashReportDatabase> database;
+    fs::path path;
+};
+
+absl::StatusOr<OpenedDatabase> OpenDatabase(const fs::path& database_directory) {
+    ASSIGN_OR_RETURN(fs::path database_path, CheckDatabaseDirectory(database_directory));
+    auto database =
+            std::shared_ptr<CrashReportDatabase>(CrashReportDatabase::InitializeWithoutCreating(
+                    ::base::FilePath(database_path.native())));
+    if (!database) {
+        return absl::UnknownError(absl::StrCat(
+                "Cannot open crash report database '", database_path.string(),
+                "'. Check directory permissions and remove any stale database lock files."));
+    }
+    return OpenedDatabase{
+        .database = std::move(database),
+        .path = std::move(database_path),
+    };
+}
+
+absl::Status DatabaseErrorToStatus(CrashReportDatabase::OperationStatus status,
+                                   std::string_view operation, const fs::path& database_path) {
+    switch (status) {
+    case CrashReportDatabase::kNoError:
+        return absl::OkStatus();
+    case CrashReportDatabase::kReportNotFound:
+        return absl::NotFoundError(absl::StrCat("Crash report database '", database_path.string(),
+                                                "' failed during ", operation,
+                                                ": report not found."));
+    case CrashReportDatabase::kBusyError:
+        return absl::UnavailableError(absl::StrCat("Crash report database '",
+                                                   database_path.string(), "' is busy during ",
+                                                   operation, "."));
+    case CrashReportDatabase::kFileSystemError:
+        return absl::InternalError(absl::StrCat("Filesystem error in crash report database '",
+                                                database_path.string(), "' during ", operation,
+                                                "."));
+    case CrashReportDatabase::kDatabaseError:
+        return absl::DataLossError(absl::StrCat("Metadata error in crash report database '",
+                                                database_path.string(), "' during ", operation,
+                                                "."));
+    case CrashReportDatabase::kCannotRequestUpload:
+        return absl::FailedPreconditionError(
+                absl::StrCat("Crash report database '", database_path.string(),
+                             "' rejected upload request during ", operation, "."));
+    }
+    return absl::UnknownError(absl::StrCat("Unexpected error (", static_cast<int>(status),
+                                           ") in crash report database '", database_path.string(),
+                                           "' during ", operation, "."));
+}
+
+// Keep CrashpadClient alive through process exit (including static destructors,
+// atexit handlers, and ExitWithStudioFatalMessage()) so the Windows
+// heap-corruption VEH stays registered without LIFO teardown.
+internal::CrashHandler& ProcessCrashHandler() {
+    static absl::NoDestructor<internal::CrashHandler> s_handler;
+    return *s_handler;
+}
+
+void ProcessReport(std::shared_ptr<CrashReportDatabase> db,
+                   const CrashReportDatabase::Report& report) {
+    using namespace std::chrono_literals;
+    static constexpr std::chrono::seconds kBackoff[] = {0s, 2s, 4s, 8s, 16s, 32s, 64s, 128s, 256s};
+    auto status = UploadResult::kSuccess;
+    CrashReportDatabase::Report updated_report;
+
+    for (const auto delay : kBackoff) {
+        std::this_thread::sleep_for(delay);
+        db->LookUpCrashReport(report.uuid, &updated_report);
+        LOG(INFO) << "Attempting to send crashreport " << updated_report.uuid.ToString() << " to "
+                  << kCrashUrl;
+        if (!updated_report.uploaded) {
+            db->RequestUpload(report.uuid);
+            status = ProcessPendingReport(db.get(), report);
+        } else {
+            status = UploadResult::kSuccess;
+        }
+        if (status != UploadResult::kRetry) {
+            break;
+        }
+    }
+
+    if (status == UploadResult::kSuccess) {
+        if (db->LookUpCrashReport(report.uuid, &updated_report) ==
+            CrashReportDatabase::OperationStatus::kNoError) {
+            LOG(INFO) << "Report " << updated_report.uuid.ToString()
+                      << " is available remotely as: " << updated_report.id;
+        }
+    } else if (status == UploadResult::kSkippedOptOut) {
+        const fs::path local_path = LookupReportPath(*db, report);
+        LOG(INFO) << "Skipped uploading crash report " << report.uuid.ToString() << " at '"
+                  << local_path.string() << "': " << UploadResultToString(status)
+                  << " (run 'crashreport --erase' to delete all local reports).";
+    } else {
+        const fs::path local_path = LookupReportPath(*db, report);
+        const std::string_view next_step =
+                status == UploadResult::kRetry
+                        ? "Check network connectivity and retry with 'crashreport --upload', "
+                          "or run 'crashreport --erase' to delete all local reports."
+                        : "Inspect with 'crashreport --list' or run 'crashreport --erase' to "
+                          "delete all local reports.";
+        LOG(WARNING) << "Failed to upload crash report " << report.uuid.ToString() << " from '"
+                     << local_path.string() << "' to " << kCrashUrl << ": "
+                     << UploadResultToString(status) << ". " << next_step;
+    }
+}
+
 }  // namespace
+
+namespace internal {
+
+CrashHandler::CrashHandler() = default;
+CrashHandler::~CrashHandler() = default;
+
+bool CrashHandler::Active() const {
+    return client_ != nullptr;
+}
+
+bool CrashHandler::LaunchCrashpadHandler(crashpad::CrashpadClient& client,
+                                         const fs::path& handler_path,
+                                         const fs::path& database_path,
+                                         const std::map<std::string, std::string>& annotations,
+                                         std::vector<std::string> args) {
+    return client.StartHandler(::base::FilePath(handler_path.native()),
+                               ::base::FilePath(database_path.native()), ::base::FilePath(),
+                               /*url=*/std::string(), annotations, std::move(args), true, false);
+}
+
+absl::Status CrashHandler::Start(const CrashHandlerConfig& config) {
+    if (client_ != nullptr) {
+        return absl::FailedPreconditionError("Crash handler is already started.");
+    }
+    if (handler_start_attempted_) {
+        return absl::FailedPreconditionError(
+                "Crash handler startup already failed; retrying is unsafe because Crashpad "
+                "mutates process-global handlers.");
+    }
+
+    if (!System::Get()->GetEnableCrashReporting()) {
+        LOG(INFO) << "Crash reporting is disabled, not reporting crashes.";
+        return absl::OkStatus();
+    }
+
+    ASSIGN_OR_RETURN(OpenedDatabase opened, OpenDatabase(config.database_directory));
+    if (config.handler_path.empty()) {
+        return absl::NotFoundError(absl::StrCat(
+                "Crash handler not found. Pass CrashHandlerConfig::handler_path or set ",
+                kCrashpadHandlerEnvVar, " to the crashpad_handler executable."));
+    }
+    if (!android::base::file::is_file(config.handler_path)) {
+        return absl::NotFoundError(
+                absl::StrCat("Crash handler '", config.handler_path.string(),
+                             "' does not exist or is not a file. Verify that the crashpad_handler "
+                             "executable is installed or set ",
+                             kCrashpadHandlerEnvVar, "."));
+    }
+
+    if (opened.database->GetSettings()) {
+        opened.database->GetSettings()->SetUploadsEnabled(false);
+    }
+    const std::string_view consent_str = config.upload_consent.has_value()
+                                                 ? ConsentToString(*config.upload_consent)
+                                                 : std::string_view{};
+    CrashReporter::Get().SetAnnotation(kUploadConsentAnnotation, consent_str);
+    System::Get()->EnvSet(std::string(kUploadConsentEnvVar), std::string(consent_str));
+    VLOG(1) << "Using database: " << opened.path.string();
+
+    auto annotations = std::map<std::string, std::string>{
+        {"prod", "AndroidEmulator"},
+        {"ver", std::string(goldfish::version::GetEmulatorFullVersion())}};
+    if (const std::string_view process_type = ProcessTypeToString(config.process_type);
+        !process_type.empty()) {
+        annotations.emplace(std::string(kAnnotationProcessType), std::string(process_type));
+    }
+    if (!config.session_id.empty()) {
+        annotations.emplace(std::string(kAnnotationSessionId), config.session_id);
+    }
+
+    VLOG(1) << "Starting crashpad-handler: " << config.handler_path.string();
+    // Pass --no-periodic-tasks so child handlers do not run Crashpad's
+    // 128 MiB / 365-day background PruneCrashReportThread alongside
+    // UploadCrashReports()'s 64 MiB / 7-day pruner.
+    std::vector<std::string> args = {"--no-rate-limit", "--no-periodic-tasks"};
+#ifdef __APPLE__
+    args.emplace_back(absl::StrCat("--monitor-pid=", System::Get()->GetCurrentProcessPid()));
+#endif
+    // Disable indirectly referenced memory capture on Windows to prevent minidump bloat.
+    // This avoids scanning thread stacks for pointers and capturing arbitrary memory pages,
+    // significantly reducing disk I/O and upload payload sizes.
+    crashpad::CrashpadInfo* crashpad_info = crashpad::CrashpadInfo::GetCrashpadInfo();
+    if (crashpad_info) {
+        crashpad_info->set_gather_indirectly_referenced_memory(crashpad::TriState::kDisabled, 0);
+    }
+    // No upload URL, so crashpad_handler never uploads on its own: reports only leave
+    // through ProcessPendingReport(), which scrubs PII and honors upload_consent.
+    handler_start_attempted_ = true;
+    auto client = std::make_unique<crashpad::CrashpadClient>();
+    const bool active = LaunchCrashpadHandler(*client, config.handler_path, opened.path,
+                                              annotations, std::move(args));
+
+    VLOG(1) << "Status of handler: " << (active ? "active" : "inactive");
+    // StartHandler() does not say why it failed.
+    if (!active) {
+        return absl::UnknownError(absl::StrCat(
+                "crashpad_handler '", config.handler_path.string(),
+                "' did not start for crash report database '", opened.path.string(),
+                "'. Verify that the executable exists, has execute permissions, and its "
+                "dependencies can be resolved."));
+    }
+
+    client_ = std::move(client);
+    return absl::OkStatus();
+}
+
+absl::Status UploadCrashReportsFromDatabase(
+        std::shared_ptr<CrashReportDatabase> database, const fs::path& database_path,
+        Consent consent, const absl::flat_hash_set<std::string>& retain_session_ids) {
+    CHECK(database != nullptr);
+    if (!System::Get()->GetEnableCrashReporting()) {
+        LOG(INFO) << "Crash reporting is disabled, not uploading crash reports.";
+        return absl::OkStatus();
+    }
+
+    LOG(INFO) << "Storing crashdata in: " << database_path.string() << ", detection is "
+              << (ProcessCrashHandler().Active() ? "enabled" : "disabled")
+              << " for process: " << base::Process::Me()->pid();
+    if (consent == Consent::ALWAYS) {
+        LOG(INFO) << "Crash reports will be uploaded to: " << kCrashUrl;
+    }
+
+    std::vector<crashpad::UUID> to_remove;
+    absl::flat_hash_set<std::string> protected_uuids;
+
+    std::vector<CrashReportDatabase::Report> completed_reports;
+    if (const CrashReportDatabase::OperationStatus status =
+                database->GetCompletedReports(&completed_reports);
+        status != CrashReportDatabase::kNoError) {
+        return DatabaseErrorToStatus(status, "GetCompletedReports", database_path);
+    }
+    for (const auto& report : completed_reports) {
+        if (report.uploaded) {
+            to_remove.push_back(report.uuid);
+            continue;
+        }
+        if (!retain_session_ids.empty()) {
+            const auto params = ReadMinidumpAnnotations(fs::path(report.file_path.value()));
+            if (params.ok()) {
+                if (const auto it = params->find(kAnnotationSessionId);
+                    it != params->end() && retain_session_ids.contains(it->second)) {
+                    protected_uuids.insert(report.uuid.ToString());
+                }
+            }
+        }
+    }
+
+    std::vector<CrashReportDatabase::Report> pending_reports;
+    if (const CrashReportDatabase::OperationStatus status =
+                database->GetPendingReports(&pending_reports);
+        status != CrashReportDatabase::kNoError) {
+        return DatabaseErrorToStatus(status, "GetPendingReports", database_path);
+    }
+    for (const auto& report : pending_reports) {
+        const fs::path minidump_path(report.file_path.value());
+        const auto params = ReadMinidumpAnnotations(minidump_path);
+        if (!params.ok()) {
+            database->SkipReportUpload(
+                    report.uuid, crashpad::Metrics::CrashSkippedReason::kPrepareForUploadFailed);
+            const fs::path local_path = LookupReportPath(*database, report);
+            LOG(WARNING) << "Cannot read annotations from crash report " << report.uuid.ToString()
+                         << " at '" << local_path.string() << "': " << params.status()
+                         << ". Keeping local dump without uploading (run "
+                            "'crashreport --erase' to delete all local reports).";
+            continue;
+        }
+
+        if (!retain_session_ids.empty()) {
+            if (const auto it = params->find(kAnnotationSessionId);
+                it != params->end() && retain_session_ids.contains(it->second)) {
+                protected_uuids.insert(report.uuid.ToString());
+                continue;
+            }
+        }
+
+        if (!IsUploadEligible(*params)) {
+            const auto tag_it = params->find(std::string(kUploadConsentAnnotation));
+            const std::string_view tag =
+                    tag_it == params->end() ? "<missing>" : std::string_view(tag_it->second);
+            database->SkipReportUpload(report.uuid,
+                                       crashpad::Metrics::CrashSkippedReason::kUploadsDisabled);
+            const fs::path local_path = LookupReportPath(*database, report);
+            LOG(INFO) << "Retaining crash report " << report.uuid.ToString() << " locally at '"
+                      << local_path.string() << "' without uploading (upload_consent='" << tag
+                      << "'; retained up to " << kMaxCrashReportAgeDays << " days / "
+                      << kMaxCrashDatabaseSizeMiB
+                      << " MiB; run 'crashreport --erase' to delete all local reports).";
+            continue;
+        }
+
+        switch (consent) {
+        case Consent::ALWAYS: {
+            protected_uuids.insert(report.uuid.ToString());
+            std::shared_ptr<CrashReportDatabase> db = database;
+            std::thread upload(
+                    [db = std::move(db), report]() { ProcessReport(std::move(db), report); });
+            upload.detach();
+            break;
+        }
+        case Consent::NEVER:
+            LOG(INFO) << "Upload consent is disabled; retaining crash report "
+                      << report.uuid.ToString() << " locally at '" << minidump_path.string()
+                      << "' without uploading (retained up to " << kMaxCrashReportAgeDays
+                      << " days / " << kMaxCrashDatabaseSizeMiB
+                      << " MiB; run 'crashreport --erase' to delete all local reports).";
+            break;
+        case Consent::ASK:
+            LOG(INFO) << "Deferring crash report " << report.uuid.ToString() << " at '"
+                      << minidump_path.string()
+                      << "' until upload consent is configured (retained up to "
+                      << kMaxCrashReportAgeDays << " days / " << kMaxCrashDatabaseSizeMiB
+                      << " MiB; run 'crashreport --upload' to upload manually or "
+                         "'crashreport --erase' to delete all local reports).";
+            break;
+        }
+    }
+
+    for (const auto& report : to_remove) {
+        database->DeleteReport(report);
+    }
+
+    if (const size_t pruned =
+                PruneDatabaseWithProtectedUuids(database.get(), kMaxCrashReportAgeDays,
+                                                kMaxCrashDatabaseSizeMiB * 1024U, protected_uuids);
+        pruned > 0) {
+        LOG(INFO) << "Pruned " << pruned
+                  << " local crash report(s) exceeding retention limits (max age: "
+                  << kMaxCrashReportAgeDays
+                  << " days, max database size: " << kMaxCrashDatabaseSizeMiB << " MiB) from "
+                  << database_path.string();
+    }
+    return absl::OkStatus();
+}
+
+}  // namespace internal
 
 std::string_view ConsentToString(Consent consent) {
     switch (consent) {
@@ -173,347 +519,12 @@ std::optional<Consent> ParseConsent(std::string_view value) {
     return std::nullopt;
 }
 
-class CrashSystemImpl : public CrashSystem {
-  public:
-    CrashSystemImpl() : client_(std::make_unique<crashpad::CrashpadClient>()) {}
-
-    bool Active() const override { return database_ != nullptr; }
-
-    void SetUploadConsent(Consent consent) override {
-        const std::string_view consent_str = ConsentToString(consent);
-        CrashReporter::Get().SetAnnotation(kUploadConsentAnnotation, consent_str);
-        System::Get()->EnvSet(std::string(kUploadConsentEnvVar), std::string(consent_str));
-    }
-
-    absl::Status Initialize(const Config& config) override {
-        if (database_) {
-            return absl::FailedPreconditionError("Crash reporting is already initialized.");
-        }
-        // Record upload_consent as an updatable module annotation and child env
-        // var immediately so both this process's dumps and spawned child
-        // processes carry the consent tag from startup.
-        if (config.upload_consent.has_value()) {
-            SetUploadConsent(*config.upload_consent);
-        }
-
-        if (!System::Get()->GetEnableCrashReporting()) {
-            LOG(INFO) << "Crash reporting is disabled, not reporting crashes.";
-            return absl::OkStatus();
-        }
-
-        if (config.handler_path.empty()) {
-            return absl::NotFoundError(absl::StrCat(
-                    "Crash handler not found. Pass CrashSystem::Config::handler_path or set ",
-                    kCrashpadHandlerEnvVar, " to the crashpad_handler executable."));
-        }
-        auto database_path = CheckDatabaseDirectory(config.database_directory);
-        if (!database_path.ok()) {
-            return database_path.status();
-        }
-        database_path_ = *std::move(database_path);
-        auto metrics_path = ::base::FilePath();
-        auto annotations = std::map<std::string, std::string>{
-            {"prod", "AndroidEmulator"},
-            {"ver", std::string(goldfish::version::GetEmulatorFullVersion())}};
-        if (const std::string_view process_type = ProcessTypeToString(config.process_type);
-            !process_type.empty()) {
-            annotations.emplace(std::string(kAnnotationProcessType), std::string(process_type));
-        }
-        if (!config.session_id.empty()) {
-            annotations.emplace(std::string(kAnnotationSessionId), config.session_id);
-        }
-
-        VLOG(1) << "Starting crashpad-handler: " << config.handler_path.string();
-        auto file_path = ::base::FilePath(database_path_.native());
-        // Pass --no-periodic-tasks so child handlers do not run Crashpad's
-        // 128 MiB / 365-day background PruneCrashReportThread alongside
-        // UploadEntries()'s 64 MiB / 7-day pruner.
-        std::vector<std::string> args = {"--no-rate-limit", "--no-periodic-tasks"};
-#ifdef __APPLE__
-        args.emplace_back(absl::StrCat("--monitor-pid=", System::Get()->GetCurrentProcessPid()));
-#endif
-        // Disable indirectly referenced memory capture on Windows to prevent minidump bloat.
-        // This avoids scanning thread stacks for pointers and capturing arbitrary memory pages,
-        // significantly reducing disk I/O and upload payload sizes.
-        crashpad::CrashpadInfo* crashpad_info = crashpad::CrashpadInfo::GetCrashpadInfo();
-        if (crashpad_info) {
-            crashpad_info->set_gather_indirectly_referenced_memory(crashpad::TriState::kDisabled,
-                                                                   0);
-        }
-        // No upload URL, so crashpad_handler never uploads on its own: reports only leave
-        // through ProcessPendingReport(), which scrubs PII and honors upload_consent.
-        const bool active = client_->StartHandler(::base::FilePath(config.handler_path.native()),
-                                                  file_path, metrics_path, /*url=*/std::string(),
-                                                  annotations, std::move(args), true, false);
-
-        VLOG(1) << "Status of handler: " << (active ? "active" : "inactive");
-        // StartHandler() and CrashReportDatabase::Initialize() do not say why they failed.
-        if (!active) {
-            return absl::UnknownError(absl::StrCat(
-                    "crashpad_handler '", config.handler_path.string(),
-                    "' did not start for crash report database '", database_path_.string(),
-                    "'. Verify that the executable exists, has execute permissions, and its "
-                    "dependencies can be resolved."));
-        }
-
-        database_ =
-                std::shared_ptr<CrashReportDatabase>(CrashReportDatabase::Initialize(file_path));
-        if (!database_) {
-            return absl::UnknownError(absl::StrCat(
-                    "Cannot open crash report database '", database_path_.string(),
-                    "'. Check directory permissions and remove any stale database lock files."));
-        }
-        if (database_->GetSettings()) {
-            database_->GetSettings()->SetUploadsEnabled(false);
-        }
-
-        VLOG(1) << "Using database: " << database_path_.string();
-        return absl::OkStatus();
-    }
-
-    // Retrieves crash reports from the database, deduplicated by session ID.
-    //
-    // If multiple crash reports exist for the same session ID, this method
-    // keeps only the most relevant one: it prioritizes crashes from the "qemu"
-    // process, and falls back to keeping the most recent crash if there is a tie.
-    // Reports without a valid session ID annotation are ignored.
-    absl::flat_hash_map<std::string, CrashReportInfo> GetReportsBySession() override {
-        if (!database_) {
-            return {};
-        }
-
-        // Rank reports to prioritize crashes from the "qemu" process.
-        // If there is a tie (both are "qemu" or both are not),
-        // fall back to keeping the most recently created report.
-        const auto rank = [](const CrashReportInfo& r) {
-            return std::pair{r.process_type == ProcessType::kQemu, r.creation_time};
-        };
-
-        absl::flat_hash_map<std::string, CrashReportInfo> by_session;
-        for (const auto& report : GetAllReports(*database_)) {
-            const fs::path minidump_path(report.file_path.value());
-            auto params = ReadMinidumpAnnotations(minidump_path);
-            if (!params.ok()) {
-                LOG(WARNING) << "Skipping unreadable minidump: " << params.status();
-                continue;
-            }
-            const auto session_it = params->find(kAnnotationSessionId);
-            if (session_it == params->end() || session_it->second.empty()) {
-                continue;
-            }
-
-            std::string session_id = std::move(session_it->second);
-            CrashReportInfo info{
-                .uuid = report.uuid.ToString(),
-                .creation_time = report.creation_time,
-                .minidump_path = minidump_path,
-            };
-            if (const auto proc_it = params->find(kAnnotationProcessType);
-                proc_it != params->end()) {
-                info.process_type = ParseProcessType(proc_it->second);
-            }
-
-            const auto [where, inserted] = by_session.insert({std::move(session_id), {}});
-            if (inserted || (rank(info) >= rank(where->second))) {
-                where->second = std::move(info);
-            }
-        }
-        return by_session;
-    }
-
-    void UploadEntries(Consent consent,
-                       const absl::flat_hash_set<std::string>& retain_session_ids) override {
-        if (!database_) {
-            LOG(INFO) << "Crash database unavailable, or not initialized, we will not report any "
-                         "crashes.";
-            return;
-        }
-
-        LOG(INFO) << "Storing crashdata in: " << database_path_.string()
-                  << ", detection is enabled for process: " << base::Process::Me()->pid();
-        if (consent == Consent::ALWAYS) {
-            LOG(INFO) << "Crash reports will be uploaded to: " << kCrashUrl;
-        }
-
-        std::vector<crashpad::UUID> to_remove;
-        absl::flat_hash_set<std::string> protected_uuids;
-
-        std::vector<CrashReportDatabase::Report> completed_reports;
-        database_->GetCompletedReports(&completed_reports);
-        for (const auto& report : completed_reports) {
-            if (report.uploaded) {
-                to_remove.push_back(report.uuid);
-                continue;
-            }
-            if (!retain_session_ids.empty()) {
-                const auto params = ReadMinidumpAnnotations(fs::path(report.file_path.value()));
-                if (params.ok()) {
-                    if (const auto it = params->find(kAnnotationSessionId);
-                        it != params->end() && retain_session_ids.contains(it->second)) {
-                        protected_uuids.insert(report.uuid.ToString());
-                    }
-                }
-            }
-        }
-
-        std::vector<CrashReportDatabase::Report> pending_reports;
-        database_->GetPendingReports(&pending_reports);
-        for (const auto& report : pending_reports) {
-            const fs::path minidump_path(report.file_path.value());
-            const auto params = ReadMinidumpAnnotations(minidump_path);
-            if (!params.ok()) {
-                database_->SkipReportUpload(
-                        report.uuid,
-                        crashpad::Metrics::CrashSkippedReason::kPrepareForUploadFailed);
-                const fs::path local_path = LookupReportPath(*database_, report);
-                LOG(WARNING) << "Cannot read annotations from crash report "
-                             << report.uuid.ToString() << " at '" << local_path.string()
-                             << "': " << params.status()
-                             << ". Keeping local dump without uploading (run "
-                                "'crashreport --erase' to delete all local reports).";
-                continue;
-            }
-
-            if (!retain_session_ids.empty()) {
-                if (const auto it = params->find(kAnnotationSessionId);
-                    it != params->end() && retain_session_ids.contains(it->second)) {
-                    protected_uuids.insert(report.uuid.ToString());
-                    continue;
-                }
-            }
-
-            if (!IsUploadEligible(*params)) {
-                const auto tag_it = params->find(std::string(kUploadConsentAnnotation));
-                const std::string_view tag =
-                        tag_it == params->end() ? "<missing>" : std::string_view(tag_it->second);
-                database_->SkipReportUpload(
-                        report.uuid, crashpad::Metrics::CrashSkippedReason::kUploadsDisabled);
-                const fs::path local_path = LookupReportPath(*database_, report);
-                LOG(INFO) << "Retaining crash report " << report.uuid.ToString() << " locally at '"
-                          << local_path.string() << "' without uploading (upload_consent='" << tag
-                          << "'; retained up to " << kMaxCrashReportAgeDays << " days / "
-                          << kMaxCrashDatabaseSizeMiB
-                          << " MiB; run 'crashreport --erase' to delete all local reports).";
-                continue;
-            }
-
-            switch (consent) {
-            case Consent::ALWAYS: {
-                protected_uuids.insert(report.uuid.ToString());
-                std::shared_ptr<CrashReportDatabase> db = database_;
-                std::thread upload(
-                        [db = std::move(db), report]() { ProcessReport(std::move(db), report); });
-                upload.detach();
-                break;
-            }
-            case Consent::NEVER:
-                LOG(INFO) << "Upload consent is disabled; retaining crash report "
-                          << report.uuid.ToString() << " locally at '" << minidump_path.string()
-                          << "' without uploading (retained up to " << kMaxCrashReportAgeDays
-                          << " days / " << kMaxCrashDatabaseSizeMiB
-                          << " MiB; run 'crashreport --erase' to delete all local reports).";
-                break;
-            case Consent::ASK:
-                LOG(INFO) << "Deferring crash report " << report.uuid.ToString() << " at '"
-                          << minidump_path.string()
-                          << "' until upload consent is configured (retained up to "
-                          << kMaxCrashReportAgeDays << " days / " << kMaxCrashDatabaseSizeMiB
-                          << " MiB; run 'crashreport --upload' to upload manually or "
-                             "'crashreport --erase' to delete all local reports).";
-                break;
-            }
-        }
-
-        for (const auto& report : to_remove) {
-            database_->DeleteReport(report);
-        }
-
-        if (const size_t pruned = PruneDatabaseWithProtectedUuids(
-                    database_.get(), kMaxCrashReportAgeDays, kMaxCrashDatabaseSizeMiB * 1024U,
-                    protected_uuids);
-            pruned > 0) {
-            LOG(INFO) << "Pruned " << pruned
-                      << " local crash report(s) exceeding retention limits (max age: "
-                      << kMaxCrashReportAgeDays
-                      << " days, max database size: " << kMaxCrashDatabaseSizeMiB << " MiB) from "
-                      << database_path_.string();
-        }
-    }
-
-  private:
-    static std::vector<CrashReportDatabase::Report> GetAllReports(CrashReportDatabase& db) {
-        std::vector<CrashReportDatabase::Report> reports;
-        std::vector<CrashReportDatabase::Report> pending_reports;
-        db.GetCompletedReports(&reports);
-        db.GetPendingReports(&pending_reports);
-        reports.insert(reports.end(), std::make_move_iterator(pending_reports.begin()),
-                       std::make_move_iterator(pending_reports.end()));
-        return reports;
-    }
-
-    static void ProcessReport(std::shared_ptr<CrashReportDatabase> db,
-                              const CrashReportDatabase::Report& report) {
-        using namespace std::chrono_literals;
-        static constexpr std::chrono::seconds kBackoff[] = {0s,  2s,  4s,   8s,  16s,
-                                                            32s, 64s, 128s, 256s};
-        auto status = UploadResult::kSuccess;
-        CrashReportDatabase::Report updated_report;
-
-        for (const auto delay : kBackoff) {
-            std::this_thread::sleep_for(delay);
-            db->LookUpCrashReport(report.uuid, &updated_report);
-            LOG(INFO) << "Attempting to send crashreport " << updated_report.uuid.ToString()
-                      << " to " << kCrashUrl;
-            if (!updated_report.uploaded) {
-                db->RequestUpload(report.uuid);
-                status = ProcessPendingReport(db.get(), report);
-            } else {
-                status = UploadResult::kSuccess;
-            }
-            if (status != UploadResult::kRetry) {
-                break;
-            }
-        }
-
-        if (status == UploadResult::kSuccess) {
-            if (db->LookUpCrashReport(report.uuid, &updated_report) ==
-                CrashReportDatabase::OperationStatus::kNoError) {
-                LOG(INFO) << "Report " << updated_report.uuid.ToString()
-                          << " is available remotely as: " << updated_report.id;
-            }
-        } else if (status == UploadResult::kSkippedOptOut) {
-            const fs::path local_path = LookupReportPath(*db, report);
-            LOG(INFO) << "Skipped uploading crash report " << report.uuid.ToString() << " at '"
-                      << local_path.string() << "': " << UploadResultToString(status)
-                      << " (run 'crashreport --erase' to delete all local reports).";
-        } else {
-            const fs::path local_path = LookupReportPath(*db, report);
-            const std::string_view next_step =
-                    status == UploadResult::kRetry
-                            ? "Check network connectivity and retry with 'crashreport --upload', "
-                              "or run 'crashreport --erase' to delete all local reports."
-                            : "Inspect with 'crashreport --list' or run 'crashreport --erase' to "
-                              "delete all local reports.";
-            LOG(WARNING) << "Failed to upload crash report " << report.uuid.ToString() << " from '"
-                         << local_path.string() << "' to " << kCrashUrl << ": "
-                         << UploadResultToString(status) << ". " << next_step;
-        }
-    }
-
-    std::unique_ptr<crashpad::CrashpadClient> client_;
-    std::shared_ptr<CrashReportDatabase> database_;
-    fs::path database_path_;
-};
-
-constexpr std::string_view kCrashpadDatabase = "emu-dev-crash-" VERSION ".db";
-
-absl::StatusOr<CrashSystem::Config> CrashSystem::Config::FromEnv(ProcessType process_type) {
+absl::StatusOr<CrashHandlerConfig> CrashHandlerConfig::FromEnv(ProcessType process_type) {
     auto* sys = System::Get();
     const std::string database_directory = sys->EnvGet(kCrashDatabaseEnvVar);
     if (database_directory.empty() && sys->GetEnableCrashReporting()) {
         return absl::FailedPreconditionError(absl::StrCat(
-                kCrashDatabaseEnvVar,
-                " is not set; cannot initialize child crash reporting. Set ",
+                kCrashDatabaseEnvVar, " is not set; cannot initialize child crash reporting. Set ",
                 kCrashDatabaseEnvVar, " to an existing crash report database directory."));
     }
     std::optional<Consent> upload_consent;
@@ -525,16 +536,97 @@ absl::StatusOr<CrashSystem::Config> CrashSystem::Config::FromEnv(ProcessType pro
                             "upload_consent unset so automatic uploads fail closed.";
         }
     }
-    return Config{
-        .handler_path = sys->EnvGet(kCrashpadHandlerEnvVar),
+    return CrashHandlerConfig{
         .database_directory = database_directory,
+        .handler_path = sys->EnvGet(kCrashpadHandlerEnvVar),
         .process_type = process_type,
         .session_id = sys->EnvGet(kMetricsSessionIdEnvVar),
         .upload_consent = upload_consent,
     };
 }
 
-fs::path CrashSystem::ResolveDatabaseDirectory(const fs::path& temp_directory) {
+absl::Status StartCrashHandler(const CrashHandlerConfig& config) {
+    return ProcessCrashHandler().Start(config);
+}
+
+absl::Status StartCrashHandlerFromEnv(ProcessType process_type) {
+    ASSIGN_OR_RETURN(CrashHandlerConfig config, CrashHandlerConfig::FromEnv(process_type));
+    return StartCrashHandler(config);
+}
+
+absl::Status UploadCrashReports(const fs::path& database_directory, Consent upload_consent,
+                                const absl::flat_hash_set<std::string>& retain_session_ids) {
+    if (!System::Get()->GetEnableCrashReporting()) {
+        LOG(INFO) << "Crash reporting is disabled, not uploading crash reports.";
+        return absl::OkStatus();
+    }
+    ASSIGN_OR_RETURN(OpenedDatabase opened, OpenDatabase(database_directory));
+    if (opened.database->GetSettings()) {
+        opened.database->GetSettings()->SetUploadsEnabled(false);
+    }
+    return internal::UploadCrashReportsFromDatabase(std::move(opened.database), opened.path,
+                                                    upload_consent, retain_session_ids);
+}
+
+absl::StatusOr<absl::flat_hash_map<std::string, CrashReportInfo>> GetCrashReportsBySession(
+        const fs::path& database_directory) {
+    ASSIGN_OR_RETURN(OpenedDatabase opened, OpenDatabase(database_directory));
+    VLOG(1) << "Reading crash reports (read-only): " << opened.path.string();
+
+    std::vector<CrashReportDatabase::Report> reports;
+    if (const CrashReportDatabase::OperationStatus status =
+                opened.database->GetCompletedReports(&reports);
+        status != CrashReportDatabase::kNoError) {
+        return DatabaseErrorToStatus(status, "GetCompletedReports", opened.path);
+    }
+    std::vector<CrashReportDatabase::Report> pending_reports;
+    if (const CrashReportDatabase::OperationStatus status =
+                opened.database->GetPendingReports(&pending_reports);
+        status != CrashReportDatabase::kNoError) {
+        return DatabaseErrorToStatus(status, "GetPendingReports", opened.path);
+    }
+    reports.insert(reports.end(), std::make_move_iterator(pending_reports.begin()),
+                   std::make_move_iterator(pending_reports.end()));
+
+    // Rank reports to prioritize crashes from the "qemu" process.
+    // If there is a tie (both are "qemu" or both are not),
+    // fall back to keeping the most recently created report.
+    const auto rank = [](const CrashReportInfo& r) {
+        return std::pair{r.process_type == ProcessType::kQemu, r.creation_time};
+    };
+
+    absl::flat_hash_map<std::string, CrashReportInfo> by_session;
+    for (const auto& report : reports) {
+        const fs::path minidump_path(report.file_path.value());
+        auto params = ReadMinidumpAnnotations(minidump_path);
+        if (!params.ok()) {
+            LOG(WARNING) << "Skipping unreadable minidump: " << params.status();
+            continue;
+        }
+        const auto session_it = params->find(kAnnotationSessionId);
+        if (session_it == params->end() || session_it->second.empty()) {
+            continue;
+        }
+
+        std::string session_id = std::move(session_it->second);
+        CrashReportInfo info{
+            .uuid = report.uuid.ToString(),
+            .creation_time = report.creation_time,
+            .minidump_path = minidump_path,
+        };
+        if (const auto proc_it = params->find(kAnnotationProcessType); proc_it != params->end()) {
+            info.process_type = ParseProcessType(proc_it->second);
+        }
+
+        const auto [where, inserted] = by_session.insert({std::move(session_id), {}});
+        if (inserted || (rank(info) >= rank(where->second))) {
+            where->second = std::move(info);
+        }
+    }
+    return by_session;
+}
+
+fs::path ResolveDatabaseDirectory(const fs::path& temp_directory) {
     if (std::string database_directory = System::Get()->EnvGet(kCrashDatabaseEnvVar);
         !database_directory.empty()) {
         return fs::path(std::move(database_directory));
@@ -545,15 +637,14 @@ fs::path CrashSystem::ResolveDatabaseDirectory(const fs::path& temp_directory) {
     return temp_directory / kCrashpadDatabase;
 }
 
-absl::StatusOr<fs::path> CrashSystem::CheckDatabaseDirectory(const fs::path& database_path) {
+absl::StatusOr<fs::path> CheckDatabaseDirectory(const fs::path& database_path) {
     namespace file = android::base::file;
     if (database_path.empty()) {
         return absl::InvalidArgumentError(absl::StrCat(
-                "Crash report database directory is empty. Pass "
-                "CrashSystem::Config::database_directory or set ",
+                "Crash report database directory is empty. Pass a valid database directory or set ",
                 kCrashDatabaseEnvVar, "."));
     }
-    const fs::path clean_input = file::StripTrailingSeparators(database_path);
+    const fs::path clean_input = file::strip_trailing_separators(database_path);
     auto absolute_path = file::make_absolute(clean_input);
     if (!absolute_path.ok()) {
         return absl::Status(
@@ -561,7 +652,7 @@ absl::StatusOr<fs::path> CrashSystem::CheckDatabaseDirectory(const fs::path& dat
                 absl::StrCat("Cannot resolve crash report database path '", database_path.string(),
                              "': ", absolute_path.status().message()));
     }
-    const fs::path clean_abs = file::StripTrailingSeparators(*absolute_path);
+    const fs::path clean_abs = file::strip_trailing_separators(*absolute_path);
     if (file::is_link(clean_input) || file::is_link(clean_abs)) {
         return absl::FailedPreconditionError(
                 absl::StrCat("Refusing to use symlink '", clean_abs.string(),
@@ -583,7 +674,7 @@ absl::StatusOr<fs::path> CrashSystem::CheckDatabaseDirectory(const fs::path& dat
     return clean_abs;
 }
 
-absl::StatusOr<absl::flat_hash_map<std::string, std::string>> CrashSystem::ReadMinidumpAnnotations(
+absl::StatusOr<absl::flat_hash_map<std::string, std::string>> ReadMinidumpAnnotations(
         const fs::path& minidump_path) {
     crashpad::FileReader reader;
     if (!reader.Open(::base::FilePath(minidump_path.native()))) {
@@ -598,15 +689,6 @@ absl::StatusOr<absl::flat_hash_map<std::string, std::string>> CrashSystem::ReadM
     auto params = crashpad::BreakpadHTTPFormParametersFromMinidump(&snapshot);
     return absl::flat_hash_map<std::string, std::string>(std::make_move_iterator(params.begin()),
                                                          std::make_move_iterator(params.end()));
-}
-
-std::unique_ptr<CrashSystem> CrashSystem::Create() {
-    return std::make_unique<CrashSystemImpl>();
-}
-
-CrashSystem& CrashSystem::Get() {
-    static CrashSystemImpl s_crash_system;
-    return s_crash_system;
 }
 
 }  // namespace android::crashreport

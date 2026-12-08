@@ -388,6 +388,137 @@ TEST_F(VsockSnapshotFlagsTest, CorruptedSnapshotRejectedGracefully) {
     }
 }
 
+// Counts OnUnplug() calls, i.e. the device telling the host side that the
+// stream is gone.
+class UnplugCountingPlug : public IPlug {
+  public:
+    void SetSocket(SocketPtr socket) { socket_ = std::move(socket); }
+    int unplugs() const { return unplugs_; }
+
+    void OnConnect() override {}
+
+    SocketPtr OnUnplug() override {
+        ++unplugs_;
+        return std::move(socket_);
+    }
+
+    bool OnReceive(const void* /*data*/, size_t /*size*/) override { return true; }
+
+    bool SupportsLoadingFromSnapshot() const override { return false; }
+
+  private:
+    int unplugs_ = 0;
+    SocketPtr socket_;
+};
+
+TEST_F(VsockSnapshotFlagsTest, DeviceResetUnplugsStreamsKnownToGuest) {
+    // Connected stream (e.g. a live adb session before `adb reboot`).
+    auto connected_plug = std::make_shared<UnplugCountingPlug>();
+    connected_plug->SetSocket(Connect(kGuestPort, connected_plug));
+    const uint32_t connected_host_port = CompleteHandshake(kGuestPort, /*guest_buf_alloc=*/65536);
+
+    // Stream whose OP_REQUEST reached the guest, but the guest reset before
+    // answering (the adb server reconnecting while the guest reboots).
+    auto requested_plug = std::make_shared<UnplugCountingPlug>();
+    requested_plug->SetSocket(Connect(kGuestPort + 1, requested_plug));
+    ASSERT_EQ(packets_.back().hdr.op, VIRTIO_VSOCK_OP_REQUEST);
+    const uint32_t requested_host_port = packets_.back().hdr.src_port;
+
+    packets_.clear();
+    goldfish_virtio_vsock_set_status(impl_, 0);
+
+    EXPECT_EQ(connected_plug->unplugs(), 1);
+    EXPECT_EQ(requested_plug->unplugs(), 1);
+    // The new guest never knew these streams: nothing is sent for them.
+    EXPECT_TRUE(packets_.empty());
+
+    // Late packets for the dropped streams are answered with OP_RST instead of
+    // being delivered to (or completing) a stale stream.
+    struct virtio_vsock_hdr late_resp = {
+        .src_cid = kGuestCid,
+        .dst_cid = kHostCid,
+        .src_port = kGuestPort + 1,
+        .dst_port = requested_host_port,
+        .len = 0,
+        .type = VIRTIO_VSOCK_TYPE_STREAM,
+        .op = VIRTIO_VSOCK_OP_RESPONSE,
+        .flags = 0,
+        .buf_alloc = 65536,
+        .fwd_cnt = 0,
+    };
+    goldfish_virtio_vsock_accept_guest_to_host_control(impl_, &late_resp);
+    goldfish_virtio_vsock_handle_host_to_guest(impl_);
+    ASSERT_EQ(packets_.size(), 1U);
+    EXPECT_EQ(packets_[0].hdr.op, VIRTIO_VSOCK_OP_RST);
+    EXPECT_EQ(packets_[0].hdr.src_port, requested_host_port);
+    EXPECT_NE(connected_host_port, requested_host_port);
+    EXPECT_EQ(requested_plug->unplugs(), 1);
+}
+
+TEST_F(VsockSnapshotFlagsTest, DeviceResetKeepsStreamsWhoseRequestWasNotSent) {
+    // The host connects while the guest queues are not ready (e.g. between
+    // the system reset and the new guest driver probe).
+    vq_full_ = true;
+    auto plug = std::make_shared<UnplugCountingPlug>();
+    plug->SetSocket(Connect(kGuestPort, plug));
+    EXPECT_TRUE(packets_.empty());
+
+    goldfish_virtio_vsock_set_status(impl_, 0);
+    EXPECT_EQ(plug->unplugs(), 0);
+
+    // Once the new driver is ready the queued OP_REQUEST goes out.
+    vq_full_ = false;
+    goldfish_virtio_vsock_handle_host_to_guest(impl_);
+    ASSERT_EQ(packets_.size(), 1U);
+    EXPECT_EQ(packets_[0].hdr.op, VIRTIO_VSOCK_OP_REQUEST);
+    EXPECT_EQ(packets_[0].hdr.dst_port, kGuestPort);
+    (void)CompleteHandshake(kGuestPort, /*guest_buf_alloc=*/65536);
+    EXPECT_EQ(plug->unplugs(), 0);
+}
+
+TEST_F(VsockSnapshotFlagsTest, NonZeroStatusDoesNotDropStreams) {
+    auto plug = std::make_shared<UnplugCountingPlug>();
+    plug->SetSocket(Connect(kGuestPort, plug));
+    (void)CompleteHandshake(kGuestPort, /*guest_buf_alloc=*/65536);
+
+    // virtio_vmstate_change() re-applies the current (non-zero) status on
+    // VM stop/resume; that must not look like a reset.
+    goldfish_virtio_vsock_set_status(impl_, VIRTIO_CONFIG_S_ACKNOWLEDGE | VIRTIO_CONFIG_S_DRIVER |
+                                                    VIRTIO_CONFIG_S_FEATURES_OK |
+                                                    VIRTIO_CONFIG_S_DRIVER_OK);
+    EXPECT_EQ(plug->unplugs(), 0);
+}
+
+TEST_F(VsockSnapshotFlagsTest, DeviceResetHandlesSendAsyncDuringOnUnplug) {
+    class SendOnUnplugPlug : public IPlug {
+      public:
+        void SetSocket(SocketPtr socket) { socket_ = std::move(socket); }
+        void OnConnect() override {}
+        SocketPtr OnUnplug() override {
+            const std::string late = "late";
+            socket_->SendAsync(late.data(), late.size());
+            return std::move(socket_);
+        }
+        bool OnReceive(const void* /*data*/, size_t /*size*/) override { return true; }
+        bool SupportsLoadingFromSnapshot() const override { return false; }
+
+      private:
+        SocketPtr socket_;
+    };
+
+    auto plug = std::make_shared<SendOnUnplugPlug>();
+    plug->SetSocket(Connect(kGuestPort, plug));
+    (void)CompleteHandshake(kGuestPort, /*guest_buf_alloc=*/65536);
+
+    vq_full_ = true;
+    goldfish_virtio_vsock_set_status(impl_, 0);
+
+    vq_full_ = false;
+    packets_.clear();
+    EXPECT_EQ(goldfish_virtio_vsock_handle_host_to_guest(impl_), 0);
+    EXPECT_TRUE(packets_.empty());
+}
+
 class RecordingPlug : public IPlug {
   public:
     explicit RecordingPlug(std::string* received_out = nullptr) : received_out_(received_out) {}

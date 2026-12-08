@@ -28,6 +28,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -38,6 +39,7 @@
 
 #include "absl/base/no_destructor.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -60,6 +62,7 @@
 #include "goldfish/legacy/goldfish_gpu/snapshot/snapshot_phase_tracker.h"
 #include "goldfish/legacy/goldfish_gpu/snapshot/snapshot_streams.h"
 #include "goldfish/legacy/goldfish_gpu/transport/asg_blob_table.h"
+#include "goldfish/legacy/goldfish_gpu/transport/deallocation_callback_table.h"
 #include "goldfish/legacy/goldfish_gpu/transport/opengles_pipe_table.h"
 #include "goldfish/legacy/goldfish_gpu/verify/goldfish_gpu_verifier.h"
 #include "render-utils/RenderLib.h"
@@ -459,6 +462,12 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
             // longer block on them; finish them before the renderer goes away.
             FlushProcessCleanupLoop();
         }
+        dealloc_callbacks_.Drain();
+
+        {
+            absl::MutexLock lock(&pipe_dma_mu_);
+            pipe_dma_regions_.clear();
+        }
 
         if (!destroy_renderer) {
             // Process exit (see the comment above): destroying the Renderer
@@ -789,6 +798,7 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
 
         renderer->preLoad();
         FlushProcessCleanupLoop();
+        dealloc_callbacks_.Drain();
         if (absl::Status st = VerifyState(VerifyPhase::kPreLoad, snapshot_name); !st.ok()) {
             ResumeAfterSnapshot();
             return st;
@@ -1044,6 +1054,12 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
                     .IgnoreError();
         }
     }
+
+    void RunDeallocationCallbacksInRange(uint64_t gpa, uint64_t size) override {
+        dealloc_callbacks_.RunInRange(gpa, size);
+    }
+
+    void DrainDeallocationCallbacks() override { dealloc_callbacks_.Drain(); }
 
     void SetTimelineIncCallback(TimelineIncCallback callback) ABSL_LOCKS_EXCLUDED(mu_) override {
         absl::MutexLock lock(&mu_);
@@ -1459,12 +1475,100 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
     }
 
     void* ResolveDmaHostAddr(uint64_t gpa) ABSL_LOCKS_EXCLUDED(mu_) override {
+        {
+            // Legacy pipe DMA regions (kPipeCmdDmaHostMap) live in guest RAM.
+            absl::MutexLock lock(&pipe_dma_mu_);
+            auto it = pipe_dma_regions_.upper_bound(gpa);
+            if (it != pipe_dma_regions_.begin()) {
+                --it;
+                const uint64_t offset = gpa - it->first;
+                if (offset < it->second.size) {
+                    return static_cast<uint8_t*>(it->second.hva) + offset;
+                }
+            }
+        }
         ResolveDmaHostAddrCallback cb;
         {
             absl::MutexLock lock(&mu_);
             cb = resolve_dma_cb_;
         }
         return cb ? cb(gpa) : nullptr;
+    }
+
+    void RegisterPipeDmaRegion(uint64_t gpa, uint64_t size, void* hva,
+                               std::function<void()> on_unlock)
+            ABSL_LOCKS_EXCLUDED(pipe_dma_mu_) override {
+        if (size == 0 || hva == nullptr || gpa + size < gpa) {
+            return;
+        }
+        absl::MutexLock lock(&pipe_dma_mu_);
+        // Enforce pairwise-disjoint intervals so upper_bound(gpa) lookups in
+        // ResolveDmaHostAddr / UnlockDmaHostAddr never hide an enclosing region.
+        auto it = pipe_dma_regions_.lower_bound(gpa);
+        if (it != pipe_dma_regions_.begin()) {
+            auto prev = std::prev(it);
+            if (prev->first + prev->second.size > gpa) {
+                LOG(WARNING) << "goldfish_gpu: rejecting overlapping pipe DMA region [0x"
+                             << std::hex << gpa << ", +0x" << size << ") colliding with [0x"
+                             << prev->first << ", +0x" << prev->second.size << ")";
+                return;
+            }
+        }
+        if (it != pipe_dma_regions_.end() && gpa + size > it->first) {
+            LOG(WARNING) << "goldfish_gpu: rejecting overlapping pipe DMA region [0x" << std::hex
+                         << gpa << ", +0x" << size << ") colliding with [0x" << it->first
+                         << ", +0x" << it->second.size << ")";
+            return;
+        }
+        const bool inserted =
+                pipe_dma_regions_
+                        .emplace(gpa, PipeDmaRegion{.size = size,
+                                                    .hva = hva,
+                                                    .on_unlock = std::move(on_unlock)})
+                        .second;
+        DCHECK(inserted);
+    }
+
+    void UnlockDmaHostAddr(uint64_t gpa) ABSL_LOCKS_EXCLUDED(pipe_dma_mu_) override {
+        std::function<void()> on_unlock;
+        {
+            absl::MutexLock lock(&pipe_dma_mu_);
+            auto it = pipe_dma_regions_.upper_bound(gpa);
+            if (it == pipe_dma_regions_.begin()) {
+                return;
+            }
+            --it;
+            if (gpa - it->first >= it->second.size) {
+                return;
+            }
+            on_unlock = it->second.on_unlock;
+        }
+        if (on_unlock) {
+            on_unlock();
+        }
+    }
+
+    void UnregisterPipeDmaRegion(uint64_t gpa) ABSL_LOCKS_EXCLUDED(pipe_dma_mu_) override {
+        absl::MutexLock lock(&pipe_dma_mu_);
+        pipe_dma_regions_.erase(gpa);
+    }
+
+    void RegisterDeallocationCallback(
+            void* context, uint64_t gpa,
+            address_space_device_deallocation_callback_t callback) override {
+        static_assert(std::is_same_v<DeallocationCallbackTable::Callback,
+                                     address_space_device_deallocation_callback_t>);
+        dealloc_callbacks_.Register(context, gpa, callback);
+    }
+
+    void RunDeallocationCallbacks(uint64_t gpa) override { dealloc_callbacks_.Run(gpa); }
+
+    uint64_t GetAddressSpacePhysAddrStart() const override {
+        // Constant non-zero sentinel (matching QEMU PCI_BAR_UNMAPPED, ~0ULL):
+        // VkDecoderGlobalState checks != 0 to select callback-coordinated
+        // direct-map cleanup; the live BAR 1 base comes from
+        // GoldfishAddressSpaceDevice::EffectivePhysStart().
+        return std::numeric_limits<uint64_t>::max();
     }
 
     // Verifies state invariants across the component tables and the snapshot
@@ -1613,6 +1717,17 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
     TimelineIncCallback timeline_inc_cb_ ABSL_GUARDED_BY(mu_);
     gfxstream_sync_trigger_wait_t trigger_wait_fn_ ABSL_GUARDED_BY(mu_) = nullptr;
 
+    // Guest RAM regions announced by goldfish_pipe for legacy DMA, keyed by GPA.
+    // Own lock (not mu_) because render threads resolve DMA addresses while
+    // other GoldfishGpu paths hold mu_.
+    struct PipeDmaRegion {
+        uint64_t size = 0;
+        void* hva = nullptr;
+        std::function<void()> on_unlock;
+    };
+    absl::Mutex pipe_dma_mu_;
+    std::map<uint64_t, PipeDmaRegion> pipe_dma_regions_ ABSL_GUARDED_BY(pipe_dma_mu_);
+
     // Snapshot state.
     SnapshotPhaseTracker phase_ ABSL_GUARDED_BY(mu_);
     gfxstream::ITextureLoaderPtr active_texture_loader_ ABSL_GUARDED_BY(mu_);
@@ -1632,6 +1747,7 @@ class GoldfishGpu final : public IGoldfishGpu, public HostCallbacks {
 
     // Components with their own locks (see the file comment).
     AsgBlobTable asgs_;
+    DeallocationCallbackTable dealloc_callbacks_;
     OpenglesPipeTable pipes_;
     PostedFrameCache frame_cache_;
     PostedFrameCache secondary_frame_cache_;

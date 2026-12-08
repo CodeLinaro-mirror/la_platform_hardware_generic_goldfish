@@ -17,15 +17,19 @@
 #include <thread>
 
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/str_format.h"
 #include "absl/synchronization/mutex.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
-#include "android/base/testing/test_system.h"
+#include "android/base/system.h"
+#include "android/status/status_matcher_macros.h"
 #include "goldfish/async/libuv_event_loop.h"
 #include "goldfish/async/libuv_socket_factory.h"
 #include "goldfish/async/testing/test_event_loop.h"
 #include "goldfish/devices/test_connector_registry.h"
+#include "goldfish/file/scoped_temp_dir.h"
 #include "goldfish/network/endpoint.h"
 #include "goldfish/network/un_endpoint.h"
 
@@ -34,7 +38,6 @@ namespace goldfish::devices::unix_pipe {
 using absl_testing::IsOk;
 using testing::Not;
 
-using android::base::TestSystem;
 using async::testing::TestEventLoop;
 using goldfish::async::AsyncSocket;
 using goldfish::async::LibuvAsyncSocketFactory;
@@ -49,6 +52,13 @@ using namespace std::literals::string_view_literals;
 
 class UnixPipeTest : public ::testing::Test {
     void SetUp() override {
+#ifndef _WIN32
+        // AF_UNIX paths must fit in sockaddr_un::sun_path (~104-108 bytes),
+        // which Bazel's $TEST_TMPDIR can exceed.
+        auto dir = android::base::file::ScopedTempDir::Create("/tmp", "un");
+        ASSERT_THAT(dir, absl_testing::IsOk());
+        tmp_dir_ = *std::move(dir);
+#endif
         client_loop_ = LibuvEventLoop::Create();
         client_loop_thread_ = std::thread([this] { (void)client_loop_->Run(); });
         qemu_loop_ = TestEventLoop::Create();
@@ -94,6 +104,24 @@ class UnixPipeTest : public ::testing::Test {
     }
 
   protected:
+    absl::StatusOr<Endpoint> MakeUnixEndpoint(std::string_view name) const {
+#ifdef _WIN32
+        const std::string un_path =
+                absl::StrFormat("\\\\.\\pipe\\UnixPipeTest_%s_%u", name,
+                                android::base::System::GetCurrentProcessPid());
+#else
+        const std::filesystem::path un_path = tmp_dir_.Path() / name;
+#endif
+        auto un_ep = UnEndpoint::Create(un_path);
+        if (!un_ep.ok()) {
+            return un_ep.status();
+        }
+        return Endpoint(*std::move(un_ep));
+    }
+
+#ifndef _WIN32
+    android::base::file::ScopedTempDir tmp_dir_;
+#endif
     std::unique_ptr<LibuvEventLoop> client_loop_;
     std::thread client_loop_thread_;
     std::unique_ptr<TestEventLoop> qemu_loop_;
@@ -109,15 +137,7 @@ struct DeviceState {
 };
 
 TEST_F(UnixPipeTest, echo_over_host_side) {
-#ifdef _WIN32
-    const std::string un_path(absl::StrFormat("\\\\.\\pipe\\UnixPipeTest_echo_over_host_side_%d",
-                                              GetCurrentProcessId()));
-#else
-    android::base::TestTempDir tmpdir("UnixPipeTest");
-    const std::filesystem::path un_path = tmpdir.MakeSubPath("echo_over_host_side");
-#endif
-
-    const auto endpoint = Endpoint(*UnEndpoint::Create(un_path));
+    ASSERT_OK_AND_ASSIGN(const Endpoint endpoint, MakeUnixEndpoint("echo"));
 
     std::vector<ScopedAsyncSocket> clients;
     std::mutex clients_mutex;
@@ -179,15 +199,7 @@ TEST_F(UnixPipeTest, echo_over_host_side) {
 }
 
 TEST_F(UnixPipeTest, close_on_host) {
-#ifdef _WIN32
-    const std::string un_path(
-            absl::StrFormat("\\\\.\\pipe\\UnixPipeTest_%d", GetCurrentProcessId()));
-#else
-    android::base::TestTempDir tmpdir("UnixPipeTest");
-    const std::filesystem::path un_path = tmpdir.MakeSubPath("close_on_host");
-#endif
-
-    const auto endpoint = Endpoint(*UnEndpoint::Create(un_path));
+    ASSERT_OK_AND_ASSIGN(const Endpoint endpoint, MakeUnixEndpoint("close"));
 
     std::vector<ScopedAsyncSocket> clients;
     std::mutex clients_mutex;
@@ -287,15 +299,7 @@ class LifecycleConnectorRegistry : public TestConnectorRegistry {
 // connection, which can happen before the guest connection is established. That data must reach
 // the guest once OnConnect() is delivered instead of being written to the null socket.
 TEST_F(UnixPipeTest, host_data_sent_before_on_connect_reaches_guest) {
-#ifdef _WIN32
-    const std::string un_path(absl::StrFormat(
-            "\\\\.\\pipe\\UnixPipeTest_host_data_before_on_connect_%d", GetCurrentProcessId()));
-#else
-    android::base::TestTempDir tmpdir("UnixPipeTest");
-    const std::filesystem::path un_path = tmpdir.MakeSubPath("host_data_before_on_connect");
-#endif
-
-    const auto endpoint = Endpoint(*UnEndpoint::Create(un_path));
+    ASSERT_OK_AND_ASSIGN(const Endpoint endpoint, MakeUnixEndpoint("early_data"));
 
     LifecycleConnectorRegistry registry;
     IUnixPipe::RegisterDevice(&registry, client_loop_.get(), qemu_loop_.get());
@@ -366,15 +370,7 @@ TEST_F(UnixPipeTest, host_data_sent_before_on_connect_reaches_guest) {
 // If the host sends data and closes the AF_UNIX connection before OnConnect(), the guest must
 // still get the data and then have its connection closed.
 TEST_F(UnixPipeTest, host_close_before_on_connect_closes_guest) {
-#ifdef _WIN32
-    const std::string un_path(absl::StrFormat(
-            "\\\\.\\pipe\\UnixPipeTest_host_close_before_on_connect_%d", GetCurrentProcessId()));
-#else
-    android::base::TestTempDir tmpdir("UnixPipeTest");
-    const std::filesystem::path un_path = tmpdir.MakeSubPath("host_close_before_on_connect");
-#endif
-
-    const auto endpoint = Endpoint(*UnEndpoint::Create(un_path));
+    ASSERT_OK_AND_ASSIGN(const Endpoint endpoint, MakeUnixEndpoint("early_close"));
 
     LifecycleConnectorRegistry registry;
     IUnixPipe::RegisterDevice(&registry, client_loop_.get(), qemu_loop_.get());

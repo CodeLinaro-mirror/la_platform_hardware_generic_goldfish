@@ -46,6 +46,7 @@
 #include "goldfish/network/dns_resolver.h"
 #include "goldfish/network/endpoint.h"
 #include "goldfish/vsock/connect.h"
+#include "host_to_guest_connection.h"
 #include "vsock_port_fwd_internal.h"
 
 // clang-format off
@@ -86,6 +87,7 @@ using goldfish::devices::HalPlugFactory;
 using goldfish::devices::cable::IPlug;
 using goldfish::devices::cable::SocketPtr;
 using goldfish::network::Endpoint;
+using goldfish::vsock::HostToGuestConnection;
 
 std::optional<std::vector<Endpoint>> ResolveForwarderEndpointsOrSetError(const std::string& address,
                                                                          Error** errp) {
@@ -108,107 +110,6 @@ void SetPortProperty(Visitor* v, const char* name, int* port, Error** errp) {
     }
     *port = static_cast<int>(value);
 }
-
-/// @note all calls are on the clientEventloop, nothing is on the qemu event
-/// loop.
-class HostToGuestConnection : public goldfish::devices::HalPlug,
-                              public std::enable_shared_from_this<HostToGuestConnection> {
-  public:
-    explicit HostToGuestConnection(std::shared_ptr<goldfish::async::AsyncSocket> hostSocket)
-            : mHostSocket(std::move(hostSocket)) {
-        DCHECK(mHostSocket->GetLoop()->IsOnLoopThread() &&
-               "The constructor should run on the event loop of the sockets.");
-    }
-
-    ~HostToGuestConnection() override { VLOG(1) << "Completed HostToGuestConnection."; }
-
-    static std::shared_ptr<HostToGuestConnection> create(
-            std::shared_ptr<goldfish::async::AsyncSocket> hostSocket) {
-        auto connection = std::make_shared<HostToGuestConnection>(std::move(hostSocket));
-        connection->mSelf = connection->shared_from_this();
-        connection->mHostSocket->SetOnReadCallbackNoFlowControl(
-                [pThis = connection.get()](std::string_view data, absl::Status status) {
-                    pThis->onSocketReadCallback(data, status);
-                });
-        connection->mHostSocket->SetOnCloseCallback(
-                [pThis = connection.get()]() { pThis->onSocketCloseCallback(); });
-        return connection;
-    }
-
-    void onSocketReadCallback(std::string_view data, absl::Status status) {
-        if (!status.ok()) {
-            LOG(WARNING) << "Host (" << *mHostSocket << ") read failure, due to: " << status;
-            Socket()->Close();
-            return;
-        }
-
-        if (mGuestConnected) {
-            VLOG(VLOG_TRACE) << "Host (" << *mHostSocket << ") forwarding: (" << data.size() << ") "
-                             << data;
-            Socket()->Send(data);
-        } else {
-            VLOG(VLOG_TRACE) << "Host (" << *mHostSocket << ") storing: (" << data.size() << ") "
-                             << data;
-            mHostBuffer.append(data);
-        }
-    }
-
-    void onSocketCloseCallback() {
-        VLOG(1) << "Host (" << *mHostSocket
-                << ") closed, closing vsock, ref: " << mSelf.use_count();
-        mHostClosed.store(true, std::memory_order_release);
-        Socket()->Close();
-
-        // Okay, we are ready to be deleted.
-        mSelf.reset();
-    }
-
-    bool IsHostClosed() const { return mHostClosed.load(std::memory_order_acquire); }
-
-    void OnConnect() override {
-        if (mHostClosed.load(std::memory_order_acquire)) {
-            Socket()->Close();
-            return;
-        }
-        VLOG(1) << "Guest (vsock) connected";
-        mGuestConnected = true;
-        if (!mHostBuffer.empty()) {
-            /// @note we are on the client loop, so no-one is touching mHostBuffer.
-            VLOG(1) << "Guest (vsock) receiving initial data: (" << mHostBuffer.size()
-                    << ") :" << mHostBuffer;
-            Socket()->Send(mHostBuffer);
-            mHostBuffer.clear();
-        }
-    }
-
-    void OnReceive(std::string_view data) override {
-        VLOG(VLOG_TRACE) << "Guest (vsock) forwarding: " << data << " to: " << *mHostSocket;
-        if (!mHostSocket->Send(data.data(), data.size()).ok()) {
-            Socket()->Close();
-        }
-    }
-
-    void OnClose() override {
-        VLOG(1) << "Guest (vsock) closed, closing: " << *mHostSocket;
-        mHostSocket->Close();
-    }
-
-    const std::shared_ptr<goldfish::async::AsyncSocket> getHostSocket() const {
-        return mHostSocket;
-    }
-
-  protected:
-    void AbslStringifyImpl(absl::FormatSink& s) const override {
-        absl::Format(&s, "[HostToGuestConnection guest:%v, host:%v]", *Socket(), *mHostSocket);
-    }
-
-  private:
-    std::shared_ptr<goldfish::async::AsyncSocket> mHostSocket;
-    std::shared_ptr<HostToGuestConnection> mSelf;
-    std::string mHostBuffer;
-    std::atomic<bool> mHostClosed{false};
-    bool mGuestConnected{false};
-};
 
 /**
  * @brief This class implements a proxy that forwards traffic between a TCP port
@@ -274,7 +175,8 @@ class VSockProxyImpl {
                                     << ": guest port " << mDevice->guest_port << " is not ready";
                             return false;
                         }
-                        auto hostToGuest = HostToGuestConnection::create(std::move(hostSocket));
+                        auto hostToGuest = HostToGuestConnection::create(
+                                std::move(hostSocket), goldfish::vsock::kGuestConnectTimeout);
                         // Capture a weak lifetime token because this task is posted
                         // from mClientLoop and may execute on mQemuLoop after close()
                         // and deletion of VSockProxyImpl on mQemuLoop.
@@ -349,6 +251,10 @@ class VSockProxyImpl {
     }
 
     bool incomingConnectionOnQemuThread(std::shared_ptr<HostToGuestConnection> hostToGuest) {
+        if (hostToGuest->IsHostClosed()) {
+            VLOG(1) << "Host socket closed before vsock connect; skipping.";
+            return false;
+        }
         auto weakHostSocket =
                 std::weak_ptr<goldfish::async::AsyncSocket>(hostToGuest->getHostSocket());
         auto onFlowControlEvent = [weakHostSocket = std::move(weakHostSocket)](bool enableReading) {
@@ -359,10 +265,20 @@ class VSockProxyImpl {
 
         VLOG(1) << "Received an incoming connection socket connection!";
         auto adapter = HalPlugFactory::Connect(
-                mDevice->guest_port, [hostToGuest = std::move(hostToGuest)] { return hostToGuest; },
-                mClientLoop, &mQemuLoop, std::move(onFlowControlEvent),
-                mDevice->data_sniffer_factory);
+                mDevice->guest_port, [hostToGuest] { return hostToGuest; }, mClientLoop, &mQemuLoop,
+                std::move(onFlowControlEvent), mDevice->data_sniffer_factory);
+        if (!adapter) {
+            VLOG(1) << "Failed to connect vsock adapter for guest port " << mDevice->guest_port;
+            mClientLoop->Post([hostToGuest = std::move(hostToGuest)] { hostToGuest->OnClose(); })
+                    .IgnoreError();
+            return false;
+        }
         VLOG(1) << "Adapter registered: " << adapter;
+        mClientLoop
+                ->Post([hostToGuest = std::move(hostToGuest)] {
+                    hostToGuest->OnConnectionEstablished();
+                })
+                .IgnoreError();
         return true;
     }
 

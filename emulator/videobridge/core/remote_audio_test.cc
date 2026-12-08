@@ -44,6 +44,7 @@
 #include <memory>
 #include <numbers>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -291,8 +292,7 @@ double PowerAt(const std::vector<int16_t>& samples, double frequency_hz) {
     double before_previous = 0;
     for (int16_t sample : samples) {
         const double current = sample + coefficient * previous - before_previous;
-        before_previous = previous;
-        previous = current;
+        before_previous = std::exchange(previous, current);
     }
     return previous * previous + before_previous * before_previous -
            coefficient * previous * before_previous;

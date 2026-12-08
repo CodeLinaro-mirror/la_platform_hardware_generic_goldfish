@@ -18,7 +18,6 @@ cc_library(
     ],
     deps = [
         "//emulator/libs/file",
-        "//emulator/libs/file:private_dir",
         "//emulator/libs/system",
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/log:check",
@@ -42,7 +41,6 @@ cc_test(
         "//emulator/libs/test:googletest_main",
         "@abseil-cpp//absl/base:log_severity",
         "@abseil-cpp//absl/log:scoped_mock_log",
-        "@abseil-cpp//absl/status:status_matchers",
         "@abseil-cpp//absl/strings",
     ],
 )

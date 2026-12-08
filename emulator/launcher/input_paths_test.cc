@@ -17,8 +17,14 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 #include <filesystem>
 #include <fstream>
+#include <string>
+#include <string_view>
 
 #if defined(__aarch64__) && defined(__linux__)
 #include "absl/base/log_severity.h"
@@ -155,6 +161,12 @@ TEST_F(InputPathsTest, ResolveUserPathsMarksSharedUserDirectoryWhenNotOverridden
     EXPECT_EQ(non_ascii_paths.tmp_directory, non_ascii_tmp);
     EXPECT_TRUE(base::file::is_dir(non_ascii_tmp));
     EXPECT_EQ(non_ascii_paths.netsim_discovery_directory, non_ascii_netsim);
+
+    for (const std::string_view suffix : {"/", "/."}) {
+        sys_->EnvSet("ANDROID_EMULATOR_HOME", shared_user_dir.string() + std::string(suffix));
+        ASSERT_OK_AND_ASSIGN(const UserPaths trailing_paths, ResolveUserPaths(tmp_->Path(), false));
+        EXPECT_TRUE(trailing_paths.is_shared_user_directory);
+    }
 }
 
 TEST_F(InputPathsTest, ResolveUserPathsFailsWhenTmpDirectoryIsRegularFile) {
@@ -200,6 +212,114 @@ TEST_F(InputPathsTest, ResolveUserPathsFallsBackToTmpDirectoryWhenHomeIsEmpty) {
     EXPECT_EQ(paths.user_directory, fallback_tmp);
     EXPECT_FALSE(paths.is_shared_user_directory);
     EXPECT_EQ(paths.avd_directory, fallback_tmp / "avd");
+}
+
+TEST_F(InputPathsTest, ResolveUserPathsHardensDiscoveryDirectory) {
+    const fs::path user_dir = tmp_->Path() / "user_home";
+    const fs::path avd_root = tmp_->Path() / "avd_root";
+    const fs::path runtime_dir = tmp_->Path() / "runtime";
+    tmp_->MakeSubDir("user_home");
+    tmp_->MakeSubDir("avd_root");
+    tmp_->MakeSubDir("runtime");
+
+    fs::path base = runtime_dir;
+#if defined(_WIN32)
+    base /= "Temp";
+#elif defined(__APPLE__)
+    base /= "Library" / fs::path("Caches") / "TemporaryItems";
+#endif
+    const fs::path want = base / "avd" / "running";
+    ASSERT_OK(base::file::mkdir_recursive(want, 0755));
+    base::file::chmod(want, 0055).IgnoreError();
+
+    sys_->EnvSet("ANDROID_EMULATOR_HOME", user_dir.string());
+    sys_->EnvSet("ANDROID_AVD_HOME", avd_root.string());
+    sys_->EnvSet("XDG_RUNTIME_DIR", runtime_dir.string());
+    sys_->EnvSet("HOME", runtime_dir.string());
+    sys_->EnvSet("LOCALAPPDATA", runtime_dir.string());
+
+    ASSERT_OK_AND_ASSIGN(const UserPaths paths, ResolveUserPaths(tmp_->Path(), false));
+    EXPECT_EQ(paths.discovery_directory, want);
+    EXPECT_TRUE(base::file::is_dir(want));
+#ifdef _WIN32
+    EXPECT_THAT(base::file::mode(want),
+                absl_testing::IsOkAndHolds(
+                        testing::Truly([](unsigned mode) { return (mode & 0700) == 0700; })));
+#else
+    EXPECT_THAT(base::file::mode(base / "avd"),
+                absl_testing::IsOkAndHolds(
+                        testing::Truly([](unsigned mode) { return (mode & 0777) == 0700U; })));
+    EXPECT_THAT(base::file::mode(want),
+                absl_testing::IsOkAndHolds(
+                        testing::Truly([](unsigned mode) { return (mode & 0777) == 0700U; })));
+#endif
+}
+
+#ifndef _WIN32
+TEST_F(InputPathsTest, ResolveUserPathsKeepsAvdStoreModeInUserDirDiscoveryFallback) {
+#ifdef __linux__
+    if (base::file::exists(fs::path("/run/user") /
+                           std::to_string(static_cast<unsigned int>(::getuid())))) {
+        GTEST_SKIP() << "Host /run/user/<uid> exists; fallback prefers it.";
+    }
+#endif
+    const fs::path home = tmp_->Path() / "home";
+    const fs::path avd_store = home / ".android" / "avd";
+    ASSERT_OK(base::file::mkdir_recursive(avd_store, 0750));
+    ASSERT_OK(base::file::chmod(avd_store, 0750));
+
+    sys_->SetHomeDirectory(home);
+    for (const char* var : {"XDG_RUNTIME_DIR", "HOME", "LOCALAPPDATA", "ANDROID_EMULATOR_HOME",
+                            "ANDROID_PREFS_ROOT", "ANDROID_SDK_HOME", "ANDROID_AVD_HOME"}) {
+        sys_->EnvSet(var, "");
+    }
+
+    ASSERT_OK_AND_ASSIGN(const UserPaths paths, ResolveUserPaths(tmp_->Path(), false));
+    EXPECT_EQ(paths.discovery_directory, avd_store / "running");
+    EXPECT_THAT(base::file::mode(avd_store),
+                absl_testing::IsOkAndHolds(
+                        testing::Truly([](unsigned mode) { return (mode & 0777) == 0750U; })));
+    EXPECT_THAT(base::file::mode(paths.discovery_directory),
+                absl_testing::IsOkAndHolds(
+                        testing::Truly([](unsigned mode) { return (mode & 0777) == 0700U; })));
+
+    for (const std::string_view suffix : {"/", "/."}) {
+        const fs::path custom_home = tmp_->Path() / (suffix == "/" ? "custom_slash" : "custom_dot");
+        const fs::path custom_avd_store = custom_home / "avd";
+        ASSERT_OK(base::file::mkdir_recursive(custom_avd_store, 0750));
+        ASSERT_OK(base::file::chmod(custom_avd_store, 0750));
+        sys_->EnvSet("ANDROID_EMULATOR_HOME", custom_home.string() + std::string(suffix));
+
+        ASSERT_OK_AND_ASSIGN(const UserPaths custom_paths, ResolveUserPaths(tmp_->Path(), false));
+        EXPECT_EQ(custom_paths.discovery_directory.lexically_normal(),
+                  custom_avd_store / "running");
+        EXPECT_THAT(base::file::mode(custom_avd_store),
+                    absl_testing::IsOkAndHolds(
+                            testing::Truly([](unsigned mode) { return (mode & 0777) == 0750U; })));
+        EXPECT_THAT(base::file::mode(custom_paths.discovery_directory),
+                    absl_testing::IsOkAndHolds(
+                            testing::Truly([](unsigned mode) { return (mode & 0777) == 0700U; })));
+    }
+}
+#endif
+
+TEST_F(InputPathsTest, ResolveUserPathsFailsWhenDiscoveryDirectoryIsRegularFile) {
+    const fs::path user_dir = tmp_->Path() / "user_home";
+    const fs::path avd_root = tmp_->Path() / "avd_root";
+    const fs::path blocking_file = tmp_->Path() / "not_a_dir";
+    tmp_->MakeSubDir("user_home");
+    tmp_->MakeSubDir("avd_root");
+    WriteToFile(blocking_file, "blocking file");
+
+    sys_->EnvSet("ANDROID_EMULATOR_HOME", user_dir.string());
+    sys_->EnvSet("ANDROID_AVD_HOME", avd_root.string());
+    sys_->EnvSet("XDG_RUNTIME_DIR", blocking_file.string());
+    sys_->EnvSet("HOME", blocking_file.string());
+    sys_->EnvSet("LOCALAPPDATA", blocking_file.string());
+
+    EXPECT_THAT(ResolveUserPaths(tmp_->Path(), false),
+                absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition,
+                                       testing::HasSubstr(blocking_file.string())));
 }
 
 TEST_F(InputPathsTest, ResolveSystemImagePaths) {

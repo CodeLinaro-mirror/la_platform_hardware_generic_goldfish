@@ -30,7 +30,6 @@
 
 #include <errno.h>
 #include <glib.h>
-#include <glib/gstdio.h>
 
 #include <atomic>
 #include <string>
@@ -40,6 +39,8 @@
 #include "gtest/gtest.h"
 
 #include "android/base/bazel_info.h"
+#include "android/base/system.h"
+#include "android/base/testing/test_temp_dir.h"
 
 namespace {
 
@@ -67,17 +68,21 @@ TEST(GfxstreamBackendLoaderTest, Fake) {
     const std::string src_path = android::base::Bazel::RunfilesPath(rlocation);
     ASSERT_TRUE(g_file_test(src_path.c_str(), G_FILE_TEST_EXISTS)) << src_path;
 
-    // Copy the fake library into a non-ASCII UTF-8 directory so Windows and
-    // POSIX both exercise UTF-8 path loading end-to-end.
-    char* utf8_dir = g_dir_make_tmp("gfxstream_loader_测试_🚀_é_XXXXXX", nullptr);
-    ASSERT_NE(utf8_dir, nullptr);
-    char* dst_path = g_build_filename(utf8_dir, kBackendLibraryName, nullptr);
+    // Copy the fake library into a non-ASCII UTF-8 directory when the active
+    // code page is UTF-8 (falling back to an ASCII prefix on legacy non-UTF-8
+    // Windows bots so concurrent load and symbol-resolution coverage still runs).
+    const char* dir_prefix = android::base::System::IsUtf8CodePage()
+                                     ? "gfxstream_loader_测试_🚀_é"
+                                     : "gfxstream_loader";
+    android::base::TestTempDir scoped_utf8_dir(dir_prefix);
+    const std::string utf8_dir = scoped_utf8_dir.PathString();
+    char* dst_path = g_build_filename(utf8_dir.c_str(), kBackendLibraryName, nullptr);
     char* contents = nullptr;
     gsize length = 0;
     ASSERT_TRUE(g_file_get_contents(src_path.c_str(), &contents, &length, nullptr));
     ASSERT_TRUE(g_file_set_contents(dst_path, contents, static_cast<gssize>(length), nullptr));
     g_free(contents);
-    ASSERT_TRUE(g_setenv("ANDROID_EMULATOR_LIBRARY_DIR", utf8_dir, TRUE));
+    ASSERT_TRUE(g_setenv("ANDROID_EMULATOR_LIBRARY_DIR", utf8_dir.c_str(), TRUE));
 
     // Exercise concurrent initialization across 8 threads (g_once_init_enter/leave guarantee).
     constexpr int kNumThreads = 8;
@@ -129,11 +134,7 @@ TEST(GfxstreamBackendLoaderTest, Fake) {
     EXPECT_EQ(size, 12U);
     EXPECT_EQ(fns->init(nullptr, 0), 0);
 
-    // Best-effort cleanup (on Windows the mapped DLL remains locked until process exit).
-    (void)g_remove(dst_path);
-    (void)g_rmdir(utf8_dir);
     g_free(dst_path);
-    g_free(utf8_dir);
 }
 
 TEST(GfxstreamBackendLoaderTest, Missing) {
@@ -167,12 +168,12 @@ TEST(GfxstreamBackendLoaderTest, Corrupt) {
     if (Scenario() != "corrupt") {
         GTEST_SKIP() << "not the corrupt scenario";
     }
-    char* dir = g_dir_make_tmp("gfxstream_loader_corrupt_XXXXXX", nullptr);
-    ASSERT_NE(dir, nullptr);
-    char* bad_lib = g_build_filename(dir, kBackendLibraryName, nullptr);
+    android::base::TestTempDir scoped_dir("gfxstream_loader_corrupt");
+    const std::string dir = scoped_dir.PathString();
+    char* bad_lib = g_build_filename(dir.c_str(), kBackendLibraryName, nullptr);
     constexpr char kInvalidImage[] = "not a valid shared library image";
     ASSERT_TRUE(g_file_set_contents(bad_lib, kInvalidImage, sizeof(kInvalidImage) - 1, nullptr));
-    ASSERT_TRUE(g_setenv("ANDROID_EMULATOR_LIBRARY_DIR", dir, TRUE));
+    ASSERT_TRUE(g_setenv("ANDROID_EMULATOR_LIBRARY_DIR", dir.c_str(), TRUE));
 
     char* error = nullptr;
     int load_errno = 0;
@@ -184,10 +185,7 @@ TEST(GfxstreamBackendLoaderTest, Corrupt) {
     EXPECT_NE(message.find(kBackendLibraryName), std::string::npos) << message;
     EXPECT_EQ(gfxstream_backend_fns(), nullptr);
 
-    (void)g_remove(bad_lib);
-    (void)g_rmdir(dir);
     g_free(bad_lib);
-    g_free(dir);
 }
 
 TEST(GfxstreamBackendLoaderTest, Incomplete) {

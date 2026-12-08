@@ -16,6 +16,7 @@
 #pragma once
 
 #include <functional>
+#include <utility>
 
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
@@ -61,8 +62,8 @@ class CpuUsage final {
         LoopMeasurement(goldfish::async::EventLoop* loop)
                 : loop_(*loop), task_(loop_.CreateTimer([this] {
                     absl::MutexLock lock(mutex_);
-                    auto old = last_measurement_;
-                    last_measurement_ = android::base::System::Get()->GetCpuTime();
+                    auto old = std::exchange(last_measurement_,
+                                             android::base::System::Get()->GetCpuTime());
                     last_diff_ = last_measurement_ - old;
                     return true;
                 })) {}

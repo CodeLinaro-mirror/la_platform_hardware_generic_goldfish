@@ -136,6 +136,11 @@ constexpr uint64_t kAsgBufferSize = 1048576ULL;     // 1 MiB
 constexpr uint64_t kAsgTotalAllocationSize = kAsgRingStorageSize + kAsgBufferSize;
 constexpr uint32_t kAsgFlushInterval = 262144U;  // 256 KiB
 
+// Default SharedSlotsPool backing block size (64 MiB), matching the Classic emulator's
+// AddressSpaceSharedSlotsHostMemoryAllocatorContext so typical graphics buffers share a single
+// BAR 1 mapping / KVM memslot rather than churning memslots on every alloc/free.
+constexpr uint64_t kDefaultSharedSlotsBackingSize = 64ULL << 20;
+
 using PhysStartProvider = std::function<uint64_t()>;
 
 class IAddressSpaceSubdevice {
@@ -169,9 +174,33 @@ class SharedSlotsPool;
 
 class GoldfishAddressSpaceDevice final : public IMmioDevice {
   public:
+    /**
+     * @brief Constructs a GoldfishAddressSpaceDevice with the default 64 MiB SharedSlots backing
+     * block size.
+     *
+     * @param memory Guest physical memory accessor.
+     * @param bar1 PCI BAR 1 mapper for host-backed regions.
+     * @param set_irq Callback to assert or deassert the device IRQ line.
+     * @param gpu Goldfish GPU interface for ASG and user memory callbacks.
+     */
     GoldfishAddressSpaceDevice(std::unique_ptr<IGuestMemory> memory,
                                std::unique_ptr<IBar1Mapper> bar1, SetIrqCallback set_irq,
                                IGoldfishGpu& gpu);
+
+    /**
+     * @brief Constructs a GoldfishAddressSpaceDevice with an explicit SharedSlots backing block
+     * size.
+     *
+     * @param memory Guest physical memory accessor.
+     * @param bar1 PCI BAR 1 mapper for host-backed regions.
+     * @param set_irq Callback to assert or deassert the device IRQ line.
+     * @param gpu Goldfish GPU interface for ASG and user memory callbacks.
+     * @param shared_slots_backing_size Default backing block size in bytes for SharedSlotsPool
+     *     (values of 0 fall back to kDefaultSharedSlotsBackingSize).
+     */
+    GoldfishAddressSpaceDevice(std::unique_ptr<IGuestMemory> memory,
+                               std::unique_ptr<IBar1Mapper> bar1, SetIrqCallback set_irq,
+                               IGoldfishGpu& gpu, uint64_t shared_slots_backing_size);
     ~GoldfishAddressSpaceDevice() override;
 
     GoldfishAddressSpaceDevice(const GoldfishAddressSpaceDevice&) = delete;

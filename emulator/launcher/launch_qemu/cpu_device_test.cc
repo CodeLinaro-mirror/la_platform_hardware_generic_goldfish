@@ -25,6 +25,7 @@
 #include "android/base/system.h"
 #include "android/cmdline_definitions.h"
 #include "android/cpu/cpu_accelerator.h"
+#include "android/goldfish/constants.h"
 #include "android/status/status_matcher_macros.h"
 #include "fake_emulator.h"
 
@@ -83,8 +84,39 @@ TEST(Cpu, Kvm_x86_BelowApi26_UsesSandyBridgeWithoutTscDeadline) {
     }
 }
 
-TEST(Cpu, Kvm_x86_Api26AndUnknown_UseHost) {
-    for (int api_level : {26, 28, 36, Avd::kUnknownApiLevel, 0}) {
+// Legacy images get SandyBridge, like the classic emulator, instead of `host`: with `host`,
+// memory reclaim keeps free RAM above the lmkd low watermark until zram runs out (API 32
+// UidAtomTests#testLmkKillOccurred).
+TEST(Cpu, Kvm_x86_LegacyApi26To36_UseSandyBridge) {
+    for (int api_level : {26, 28, 32, kVirtioReadyApiLevel - 1}) {
+        FakeEmulator emu;
+
+        auto hw = HardwareConfig();
+        hw.hw_cpu_ncore = 3;
+        EXPECT_CALL(emu.mock_avd(), Hw()).Times(1).WillRepeatedly(testing::ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .Times(1)
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(api_level));
+
+        SetCurrentCpuAcceleratorForTesting(CpuAccelerator::CPU_ACCELERATOR_KVM,
+                                           AndroidCpuAcceleration::ANDROID_CPU_ACCELERATION_READY,
+                                           "");
+        CpuDevice::forceHostArch_TestOnly(Avd::CpuArchitecture::kX86);
+
+        CpuDevice dev;
+        EXPECT_OK(dev.initialize(emu.config()));
+        EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                    testing::ElementsAre(testing::Eq("-smp"), testing::Eq("3"), testing::Eq("-cpu"),
+                                         testing::Eq("SandyBridge"), testing::Eq("-accel"),
+                                         testing::Eq("kvm")))
+                << "api_level=" << api_level;
+    }
+}
+
+TEST(Cpu, Kvm_x86_VirtioReadyAndUnknown_UseHost) {
+    for (int api_level :
+         {kVirtioReadyApiLevel, kVirtioReadyApiLevel + 1, Avd::kUnknownApiLevel, 0}) {
         FakeEmulator emu;
 
         auto hw = HardwareConfig();
@@ -128,12 +160,12 @@ TEST(Cpu, Kvm_x86_SnapshotMigrationUsesQemuCpuModel) {
         // The caller drops tsc-deadline for API < 26 (b/584312225); the model is used as is.
         {true, "-cpu Haswell-noTSX,-tsc-deadline", 24, "Haswell-noTSX,-tsc-deadline"},
         // Legacy classic-emulator models and missing models keep the default.
-        {true, "-cpu android64-xts", 26, "host"},
-        {true, "-smp cores=2", 26, "host"},
-        {true, "-cpu", 26, "host"},
+        {true, "-cpu android64-xts", 26, "SandyBridge"},
+        {true, "-smp cores=2", 26, "SandyBridge"},
+        {true, "-cpu", kVirtioReadyApiLevel, "host"},
         {true, "-cpu android64-xts", 25, "SandyBridge,-tsc-deadline"},
         // Without AllowSnapshotMigration the model isn't pinned.
-        {false, "-cpu Haswell-noTSX", 26, "host"},
+        {false, "-cpu Haswell-noTSX", kVirtioReadyApiLevel, "host"},
     }};
     for (const auto& c : kCases) {
         AndroidOptions opts{.qemu = const_cast<char*>(c.qemu)};

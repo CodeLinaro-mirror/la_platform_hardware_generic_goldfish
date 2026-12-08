@@ -211,6 +211,7 @@ TEST(BuildBootPropertiesMapTest, LegacyApi26IncludesHeapSizeAndGles31) {
     props.timezone = "America/Los_Angeles";
     props.hw_config.hw_lcd_density = 420;
     props.hw_config.vm_heapSize = 256_MiB;
+    props.hw_config.hw_mainKeys = false;
 
     const auto map = BuildBootPropertiesMap(props, "back");
     EXPECT_THAT(map, testing::UnorderedElementsAre(
@@ -218,6 +219,7 @@ TEST(BuildBootPropertiesMapTest, LegacyApi26IncludesHeapSizeAndGles31) {
                              testing::Pair("qemu.sf.lcd_density", "420"),
                              testing::Pair("net.wifi_mac_prefix", "5554"),
                              testing::Pair("ro.opengles.version", "196609"),
+                             testing::Pair("qemu.hw.mainkeys", "0"),
                              testing::Pair("dalvik.vm.heapsize", "256m"),
                              testing::Pair("qemu.timezone", "America/Los_Angeles")));
     EXPECT_THAT(devices::boot::IBootPropertiesDevice::MakeProperties(map), IsOk());
@@ -270,12 +272,31 @@ TEST(BuildBootPropertiesMapTest, Api37UsesGles32AndOmitsUnsetHeapAndTimezone) {
     props.avd_api = 37;
     props.hw_config.hw_lcd_density = 320;
     props.hw_config.vm_heapSize = 0_B;
+    props.hw_config.hw_mainKeys = false;
 
     const auto map = BuildBootPropertiesMap(props, "none");
     EXPECT_THAT(map, testing::UnorderedElementsAre(testing::Pair("qemu.sf.fake_camera", "none"),
                                                    testing::Pair("qemu.sf.lcd_density", "320"),
                                                    testing::Pair("net.wifi_mac_prefix", "5556"),
-                                                   testing::Pair("ro.opengles.version", "196610")));
+                                                   testing::Pair("ro.opengles.version", "196610"),
+                                                   testing::Pair("qemu.hw.mainkeys", "0")));
+}
+
+// WindowManager only gives the default display a navigation bar (and so SystemUI only creates
+// the taskbar and its back gesture handler) when the guest sees qemu.hw.mainkeys=0, because the
+// emulator system images set config_showNavigationBar=false.
+TEST(BuildBootPropertiesMapTest, MainKeysFollowsHardwareConfig) {
+    AvdProperties props;
+    props.serial_number = 5554;
+    props.avd_api = 35;
+
+    props.hw_config.hw_mainKeys = false;
+    EXPECT_THAT(BuildBootPropertiesMap(props, "none"),
+                testing::Contains(testing::Pair("qemu.hw.mainkeys", "0")));
+
+    props.hw_config.hw_mainKeys = true;
+    EXPECT_THAT(BuildBootPropertiesMap(props, "none"),
+                testing::Contains(testing::Pair("qemu.hw.mainkeys", "1")));
 }
 
 TEST(BuildBootPropertiesMapTest, MinigbmBelowApi37UsesGles32) {

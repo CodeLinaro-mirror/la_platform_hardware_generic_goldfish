@@ -19,6 +19,7 @@
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/strings/str_format.h"
+#include "absl/time/clock.h"
 #include "google/protobuf/io/coded_stream.h"
 #include "google/protobuf/io/zero_copy_stream_impl.h"
 
@@ -28,8 +29,6 @@
 #include "re2/re2.h"
 
 namespace goldfish::metrics {
-
-using namespace std::chrono_literals;
 
 namespace {
 // Note "emulator-metrics2-" to operate independently of qemu2 files.
@@ -80,30 +79,27 @@ bool IsLockFileLive(const fs::path& file_path) {
 
 StudioFileMetricsWriter::StudioFileMetricsWriter(const fs::path& spool_dir,
                                                  const std::string& session_id,
-                                                 goldfish::async::EventLoop& main_loop)
+                                                 const ::goldfish::system::SteadyClock& clock)
         : spool_dir_(spool_dir)
         , session_id_(session_id)
         , pid_(android::base::System::GetCurrentProcessPid())
-        , max_file_duration_timer_(main_loop.ScheduleRepeating(
-                  [this] {
-                      absl::MutexLock lock(mutex_);
-                      if (open_file_path_.empty()) {
-                          return true;
-                      }
-                      // Check if we should close the current file every 10s.
-                      if (absl::Now() > current_file_latest_close_time_) {
-                          FinalizeCurrentFile();
-                      } else {
-                          RefreshLockFile(open_file_path_);
-                      }
-                      return true;
-                  },
-                  absl::Seconds(10), absl::Seconds(10))) {}
+        , clock_(clock) {}
 
 StudioFileMetricsWriter::~StudioFileMetricsWriter() {
-    max_file_duration_timer_.reset();
     absl::MutexLock lock(mutex_);
     FinalizeCurrentFile();
+}
+
+void StudioFileMetricsWriter::Flush() {
+    absl::MutexLock lock(mutex_);
+    if (open_file_path_.empty()) {
+        return;
+    }
+    if (clock_.Now() > current_file_latest_close_time_) {
+        FinalizeCurrentFile();
+    } else {
+        RefreshLockFile(open_file_path_);
+    }
 }
 
 void StudioFileMetricsWriter::Write(MetricsEvent event) {
@@ -166,7 +162,7 @@ void StudioFileMetricsWriter::OpenNextFile() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex
         open_file_path_.clear();
     } else {
         current_file_record_count_ = 0;
-        current_file_latest_close_time_ = absl::Now() + kMaxFileDuration;
+        current_file_latest_close_time_ = clock_.Now() + kMaxFileDuration;
     }
 }
 
@@ -201,7 +197,7 @@ void StudioFileMetricsWriter::FinalizeCurrentFile() ABSL_EXCLUSIVE_LOCKS_REQUIRE
     FinalizeFile(open_file_path_);
     open_file_path_.clear();
     current_file_record_count_ = 0;
-    current_file_latest_close_time_ = absl::InfiniteFuture();
+    current_file_latest_close_time_ = absl::InfiniteDuration();
 }
 
 // static

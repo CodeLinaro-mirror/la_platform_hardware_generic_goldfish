@@ -172,4 +172,24 @@ TEST(MemoryDevice, UnsupportedLowApiLevel) {
                 absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+TEST(MemoryDevice, ClampsApi24And25RamTo3GiB) {
+    for (const auto& [api_level, expected_mib] : std::vector<std::pair<int, const char*>>{
+                 {24, "3072"},
+                 {25, "3072"},
+                 {26, "6144"},
+         }) {
+        SCOPED_TRACE(api_level);
+        FakeEmulator emu;
+        auto hw = HardwareConfig();
+        hw.hw_ramSize = 6_GiB;
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(Return(api_level));
+
+        MemoryDevice dev;
+        ASSERT_OK(dev.initialize(emu.config()));
+        EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                    testing::ElementsAre(Eq("-m"), Eq(expected_mib)));
+    }
+}
+
 }  // namespace android::goldfish::test

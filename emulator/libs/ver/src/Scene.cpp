@@ -81,8 +81,11 @@ namespace android {
 namespace ver {
 
 Scene::Scene(const SceneConfig& config, const std::vector<std::filesystem::path>& basePaths,
-             const std::filesystem::path& vulkanBasePath)
-        : mConfig(config), mResourceBasePaths(basePaths), mVulkanBasePath(vulkanBasePath) {
+             const std::filesystem::path& vulkanBasePath, const std::filesystem::path& tempDir)
+        : mConfig(config)
+        , mResourceBasePaths(basePaths)
+        , mVulkanBasePath(vulkanBasePath)
+        , mTempDir(tempDir) {
     dinfo("%s: creating Scene", __func__);
 }
 
@@ -97,9 +100,10 @@ Scene::~Scene() {
 
 std::unique_ptr<Scene> Scene::create(const SceneConfig& config,
                                      const std::vector<fs::path>& resourceBasePaths,
-                                     const std::filesystem::path& vulkanBasePath) {
+                                     const std::filesystem::path& vulkanBasePath,
+                                     const std::filesystem::path& tempDir) {
     std::unique_ptr<Scene> scene;
-    scene.reset(new Scene(config, resourceBasePaths, vulkanBasePath));
+    scene.reset(new Scene(config, resourceBasePaths, vulkanBasePath, tempDir));
     if (!scene->initialize()) {
         return nullptr;
     }
@@ -189,14 +193,14 @@ bool Scene::initialize() {
 
             // 1. Try to fetch and stitch 360 tiles via Map Tiles API
             mStreetViewImageResult =
-                    StreetViewUtils::fetch360Panorama(latitude, longitude, mapsKey);
+                    StreetViewUtils::fetch360Panorama(latitude, longitude, mapsKey, mTempDir);
 
             // 2. Fall back to static Street View request if tile stitching
             // failed
             if (!mStreetViewImageResult) {
                 dprint("StreetView: tile stitching unavailable, falling back to static request");
-                mStreetViewImageResult =
-                        StreetViewUtils::downloadStaticImage(latitude, longitude, mapsKey);
+                mStreetViewImageResult = StreetViewUtils::downloadStaticImage(latitude, longitude,
+                                                                              mapsKey, mTempDir);
             }
 
             // 3. Fall back to default local file if network downloads failed

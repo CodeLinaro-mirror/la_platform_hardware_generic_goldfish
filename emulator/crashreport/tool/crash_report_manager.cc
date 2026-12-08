@@ -42,10 +42,9 @@ void PrintIneligibleSkipNotice(const crashpad::UUID& uuid) {
 bool CrashReportManager::Initialize() {
     if (mDb) return true;  // Already initialized
 
-    const std::filesystem::path raw_db_dir =
-            android::crashreport::CrashSystem::ResolveDatabaseDirectory(
-                    android::goldfish::ConfigDirs::GetTempDirectory());
-    auto database_path = android::crashreport::CrashSystem::CheckDatabaseDirectory(raw_db_dir);
+    const std::filesystem::path raw_db_dir = android::crashreport::ResolveDatabaseDirectory(
+            android::goldfish::ConfigDirs::GetTempDirectory());
+    auto database_path = android::crashreport::CheckDatabaseDirectory(raw_db_dir);
     if (!database_path.ok()) {
         LOG(ERROR) << "Failed to locate crash database directory: " << database_path.status()
                    << ". Set " << kCrashDatabaseEnvVar

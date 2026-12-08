@@ -1316,8 +1316,7 @@ TEST_F(MediaDeviceSnapshotTest, RoundTripContinuesTheStream) {
 
     // The guest keeps talking on the restored connection.
     registry_.Close();
-    device_ = restored_;
-    restored_ = nullptr;
+    device_ = std::exchange(restored_, nullptr);
     Feed(clip, half, clip.packets.size(), kNoColorBuffer, &frames);
     Flush();
     for (DecodedFrame& f : DrainFrames(kNoColorBuffer)) {
@@ -1378,8 +1377,7 @@ TEST_F(MediaDeviceSnapshotTest, SaveWithPendingUploadDeliversItInline) {
     ConstructRestoredDevice(nullptr);
     ASSERT_TRUE(Restore(archive));
     registry_.Close();
-    device_ = restored_;
-    restored_ = nullptr;
+    device_ = std::exchange(restored_, nullptr);
     const std::vector<DecodedFrame> rest = DrainFrames(kNoColorBuffer);
     EXPECT_THAT(rest, SizeIs(kNumFrames - 1));
     for (size_t i = 0; i < rest.size(); ++i) {

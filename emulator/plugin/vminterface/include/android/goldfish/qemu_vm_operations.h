@@ -13,13 +13,19 @@
 // limitations under the License.
 #pragma once
 
+#include <filesystem>
+#include <functional>
 #include <memory>
 
+#include "absl/status/statusor.h"
 #include "absl/time/clock_interface.h"
+
 #include "android/crashreport/hang_detector.h"
 #include "android/goldfish/vm_interface.h"
 #include "goldfish/async/event_loop.h"
+#include "goldfish/file/file.h"
 #include "goldfish/snapshot/snapshot_store.h"
+#include "goldfish/storage/storage_capacity.h"
 
 namespace android {
 namespace goldfish {
@@ -46,6 +52,12 @@ struct QemuSnapshotConfig {
      * `ListSnapshots` and `DeleteSnapshot` keep working.
      */
     bool enabled = true;
+
+    // Override for querying available disk space on the directory holding
+    // `store->VmStateImage()`. Must not be null.
+    using FreeSpaceFn = std::function<absl::StatusOr<::android::base::StorageCapacity>(
+            const std::filesystem::path&)>;
+    FreeSpaceFn free_space_fn = &::android::base::file::free_space;
 };
 
 /**

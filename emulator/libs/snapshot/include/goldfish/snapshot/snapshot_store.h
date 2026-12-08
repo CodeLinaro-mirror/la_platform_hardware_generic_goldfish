@@ -81,7 +81,10 @@ namespace goldfish::snapshot {
 //           virtio-blk drive (x86 00:08.0 / ARM virtio-mmio-bus.31,
 //           b/593248618); QEMU rejects older snapshots that contain that
 //           device's section.
-inline constexpr int kSnapshotVersionBase = 9;
+//   9 -> 10: all PCI devices received fixed explicit PCI slot addresses and
+//            eth0 moved to 08.0 when no sdcard is attached (b/594103050),
+//            changing QEMU VMState PCI device instance IDs.
+inline constexpr int kSnapshotVersionBase = 10;
 static_assert(kSnapshotVersionBase > 0 && kSnapshotVersionBase < (1 << 14),
               "Base snapshot version does not fit in 14 bits.");
 

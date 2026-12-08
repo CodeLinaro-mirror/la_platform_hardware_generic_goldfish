@@ -27,6 +27,7 @@
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 
+#include "android/base/testing/test_temp_dir.h"
 #include "goldfish/file/file.h"
 
 namespace goldfish::display {
@@ -35,10 +36,6 @@ namespace {
 constexpr int kDefaultFps = 24;
 constexpr int kDefaultBitrate = 400000;
 constexpr int kRgbChannels = 3;
-
-std::filesystem::path GetTempOutputPath(const std::string& filename) {
-    return std::filesystem::temp_directory_path() / filename;
-}
 
 std::string PathToUtf8(const std::filesystem::path& path) {
     const std::u8string u8_path = path.u8string();
@@ -69,8 +66,8 @@ TEST(WebMEncoderTest, ReusesFrameBuffersAcrossEncodedFrames) {
     constexpr uint64_t kTotalFrames = 10;
     constexpr size_t kFrameBytes = static_cast<size_t>(kWidth) * kHeight * kRgbChannels;
 
-    const std::filesystem::path output_path = GetTempOutputPath("webm_encoder_reuse_test.webm");
-    android::base::file::rm(output_path).IgnoreError();
+    android::base::TestTempDir temp_dir("webm_encoder_reuse");
+    const std::filesystem::path output_path = temp_dir.Path() / "webm_encoder_reuse_test.webm";
 
     WebMEncoder encoder(output_path.string(), kWidth, kHeight, kDefaultFps, kDefaultBitrate);
     ASSERT_TRUE(encoder.Init());
@@ -94,8 +91,6 @@ TEST(WebMEncoderTest, ReusesFrameBuffersAcrossEncodedFrames) {
     const auto file_size = android::base::file::file_size(output_path);
     ASSERT_TRUE(file_size.ok()) << file_size.status();
     EXPECT_GT(file_size->Bytes(), 0U);
-
-    android::base::file::rm(output_path).IgnoreError();
 }
 
 TEST(WebMEncoderTest, BoundsQueueDepthAndBufferMemoryUnderBackpressure) {
@@ -105,9 +100,9 @@ TEST(WebMEncoderTest, BoundsQueueDepthAndBufferMemoryUnderBackpressure) {
     constexpr size_t kFrameBytes = static_cast<size_t>(kWidth) * kHeight * kRgbChannels;
     constexpr size_t kMaxExpectedBuffers = WebMEncoder::kMaxQueuedFrames + 1;
 
+    android::base::TestTempDir temp_dir("webm_encoder_backpressure");
     const std::filesystem::path output_path =
-            GetTempOutputPath("webm_encoder_backpressure_test.webm");
-    android::base::file::rm(output_path).IgnoreError();
+            temp_dir.Path() / "webm_encoder_backpressure_test.webm";
 
     WebMEncoder encoder(output_path.string(), kWidth, kHeight, kDefaultFps, kDefaultBitrate);
     ASSERT_TRUE(encoder.Init());
@@ -128,16 +123,14 @@ TEST(WebMEncoderTest, BoundsQueueDepthAndBufferMemoryUnderBackpressure) {
     encoder.Finish();
     EXPECT_EQ(encoder.QueuedFrames(), 0U);
     EXPECT_EQ(encoder.BufferedBytes(), 0U);
-
-    android::base::file::rm(output_path).IgnoreError();
 }
 
 TEST(WebMEncoderTest, IgnoresNullFrameAndFramesBeforeInitOrAfterFinish) {
     constexpr int kWidth = 160;
     constexpr int kHeight = 120;
 
-    const std::filesystem::path output_path = GetTempOutputPath("webm_encoder_lifecycle_test.webm");
-    android::base::file::rm(output_path).IgnoreError();
+    android::base::TestTempDir temp_dir("webm_encoder_lifecycle");
+    const std::filesystem::path output_path = temp_dir.Path() / "webm_encoder_lifecycle_test.webm";
 
     const std::vector<uint8_t> frame = MakeSyntheticRgbFrame(kWidth, kHeight, 7U);
     WebMEncoder encoder(output_path.string(), kWidth, kHeight, kDefaultFps, kDefaultBitrate);
@@ -155,18 +148,15 @@ TEST(WebMEncoderTest, IgnoresNullFrameAndFramesBeforeInitOrAfterFinish) {
     encoder.AddFrame(frame.data());
     EXPECT_EQ(encoder.FrameBufferAllocations(), 0U);
     EXPECT_EQ(encoder.BufferedBytes(), 0U);
-
-    android::base::file::rm(output_path).IgnoreError();
 }
 
 TEST(WebMEncoderTest, EncodesToUnicodeOutputPath) {
     constexpr int kWidth = 160;
     constexpr int kHeight = 120;
 
+    android::base::TestTempDir temp_dir("webm_encoder_unicode");
     const std::filesystem::path output_path =
-            std::filesystem::temp_directory_path() /
-            std::filesystem::path(std::u8string_view(u8"webm_测试_録画.webm"));
-    android::base::file::rm(output_path).IgnoreError();
+            temp_dir.Path() / std::filesystem::path(std::u8string_view(u8"webm_测试_録画.webm"));
 
     WebMEncoder encoder(PathToUtf8(output_path), kWidth, kHeight, kDefaultFps, kDefaultBitrate);
     ASSERT_TRUE(encoder.Init());
@@ -180,8 +170,6 @@ TEST(WebMEncoderTest, EncodesToUnicodeOutputPath) {
     const auto file_size = android::base::file::file_size(output_path);
     ASSERT_TRUE(file_size.ok()) << file_size.status();
     EXPECT_GT(file_size->Bytes(), 0U);
-
-    android::base::file::rm(output_path).IgnoreError();
 }
 
 struct VideoDimensions {
@@ -211,8 +199,8 @@ VideoDimensions ProbeVideoDimensions(const std::filesystem::path& path) {
 // recorded in the output file.
 VideoDimensions EncodeOneFrameAndProbe(const std::string& filename, int width, int height,
                                        size_t* yuv_frame_buffer_bytes = nullptr) {
-    const std::filesystem::path output_path = GetTempOutputPath(filename);
-    android::base::file::rm(output_path).IgnoreError();
+    android::base::TestTempDir temp_dir("webm_encoder_probe");
+    const std::filesystem::path output_path = temp_dir.Path() / filename;
 
     WebMEncoder encoder(output_path.string(), width, height, kDefaultFps, kDefaultBitrate);
     EXPECT_EQ(encoder.YuvFrameBufferBytes(), 0U);
@@ -231,9 +219,7 @@ VideoDimensions EncodeOneFrameAndProbe(const std::string& filename, int width, i
     EXPECT_EQ(encoder.YuvFrameBufferBytes(), allocated_yuv_bytes);
     encoder.Finish();
 
-    const VideoDimensions dims = ProbeVideoDimensions(output_path);
-    android::base::file::rm(output_path).IgnoreError();
-    return dims;
+    return ProbeVideoDimensions(output_path);
 }
 
 TEST(WebMEncoderTest, EncodesAtInputResolution) {

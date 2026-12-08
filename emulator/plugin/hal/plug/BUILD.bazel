@@ -110,6 +110,7 @@ cc_library(
         "//emulator/plugin/hal/connector:__subpackages__",
         "//emulator/plugin/legacy:__subpackages__",
         "//emulator/plugin/netsim:__subpackages__",
+        "//emulator/plugin/vsock_goldfish:__pkg__",
     ],
     deps = [
         "//emulator/plugin/hal/connector:cable",

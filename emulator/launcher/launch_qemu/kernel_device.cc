@@ -14,6 +14,8 @@
 
 #include "kernel_device.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <fstream>
 #include <initializer_list>
 #include <string>
@@ -27,10 +29,12 @@
 
 #include "android/cmdline_definitions.h"
 #include "android/goldfish/avd.h"
+#include "android/goldfish/constants.h"
 #include "android/goldfish/feature_flags.h"
 #include "android/status/status_macros.h"
 #include "cpu_device.h"
 #include "goldfish/file/file.h"
+#include "goldfish/storage/storage_capacity.h"
 #include "initrd_device.h"
 
 namespace android::goldfish {
@@ -47,6 +51,12 @@ constexpr int kTestMeminitBlacklistMaxApiLevel = 37;
 // API <= 30 virtiowifi guests do not run mac80211_create_radios, so the kernel must
 // pre-create 1 radio (matching emu-main-dev main-kernel-parameters.cpp).
 constexpr int kVirtioWifiUserspaceRadioMinApiLevel = 31;
+
+// Highest API level whose x86 guests boot with `nopat` (see command_line()).
+constexpr int kNopatMaxApiLevel = 30;
+
+// Extra CMA reserved for legacy pipe DMA (GlDma) regions.
+constexpr uint64_t kLegacyPipeDmaCmaMiB = 256;
 
 absl::StatusOr<std::string> command_line(const EmulatorConfig& emulator,
                                          const CpuDevice& cpu_device) {
@@ -82,6 +92,24 @@ absl::StatusOr<std::string> command_line(const EmulatorConfig& emulator,
     if (!userspace_managed && (virtio_wifi || wifi) && emulator.serial_number() > 0) {
         cl.insert(absl::StrCat("mac80211_hwsim.mac_prefix=", emulator.serial_number()));
     }
+    if (UseLegacyPipeDma(api_level, feature_flags.IsEnabled(S::MINIGBM))) {
+        // API <= 28 legacy goldfish GPU guests use pipe DMA (GlDma), whose
+        // goldfish_pipe driver allocates each DMA region with
+        // dma_alloc_coherent (several MiB for a full-screen buffer); the
+        // API 24-26 kernel BUG()s when that fails. Reserve CMA like
+        // emu-main-dev main-kernel-parameters.cpp: two double-buffered RGBA
+        // framebuffers plus 256 MiB for DMA. (On API 24-25 Linux 3.10,
+        // MemoryDevice clamps guest RAM to 3 GiB so CMA lands below 4 GiB.)
+        using android::base::StorageCapacity;
+        const uint64_t framebuffer_bytes =
+                static_cast<uint64_t>(std::max(avd.Hw().hw_lcd_width, 0)) *
+                static_cast<uint64_t>(std::max(avd.Hw().hw_lcd_height, 0)) * 4ULL;
+        const uint64_t framebuffers_mib =
+                StorageCapacity(2ULL * framebuffer_bytes)
+                        .Align(StorageCapacity(1, StorageCapacity::Unit::kMiB))
+                        .MiB();
+        cl.insert(absl::StrCat("cma=", 2ULL * framebuffers_mib + kLegacyPipeDmaCmaMiB, "M@0-4G"));
+    }
 
     // TODO add ramoops args?
     switch (auto a = avd.Arch(); a) {
@@ -96,6 +124,19 @@ absl::StatusOr<std::string> command_line(const EmulatorConfig& emulator,
         }
         if (cpu_device.accelerator() == "kvm") {
             cl.insert("tsc=reliable");
+        }
+        if (api_level > 0 && api_level <= kNopatMaxApiLevel) {
+            // b/593468788: with `-cpu host` the guest sees PAT, and legacy media
+            // codecs that map RAM write-combining make the kernel print an
+            // "x86/PAT: ... map pfn RAM range req write-combining" line on every
+            // mapping (thousands per playback). Each one is a synchronous UART
+            // write that stalls the vCPU, so API 30 audio/video playback falls
+            // behind. The classic emulator's CPU model does not expose PAT
+            // ("x86/PAT: PAT not supported by CPU"); `nopat` matches it.
+            // API 31+ keep PAT: their host Vulkan memory relies on
+            // write-combining mappings (API 36 CtsGraphicsTestCases times out
+            // with nopat).
+            cl.insert("nopat");
         }
         break;
     case Avd::CpuArchitecture::kRiscV:

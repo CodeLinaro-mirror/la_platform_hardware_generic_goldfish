@@ -27,7 +27,7 @@ this table; `qemu/` sits on top of the facade.
 | [api/](api/) | `//emulator/plugin/legacy/goldfish_gpu/api` | `IGoldfishGpu`, the C ABI header, `FakeGoldfishGpu`; header-only |
 | [verify/](verify/) | `//emulator/plugin/legacy/goldfish_gpu/verify` | invariant checks over `View`s |
 | [snapshot/](snapshot/) | `//emulator/plugin/legacy/goldfish_gpu/snapshot` | phase tracker, meta-blob codec, on-disk files and streams, posted-frame cache |
-| [transport/](transport/) | `//emulator/plugin/legacy/goldfish_gpu/transport` | `AsgBlobTable`, `OpenglesPipeTable` |
+| [transport/](transport/) | `//emulator/plugin/legacy/goldfish_gpu/transport` | `AsgBlobTable`, `DeallocationCallbackTable`, `OpenglesPipeTable` |
 | [renderer/](renderer/) | `//emulator/plugin/legacy/goldfish_gpu/renderer` | library loader, renderer config, `RenderLibBridge` |
 | [testing/](testing/) | `//emulator/plugin/legacy/goldfish_gpu/testing` | gfxstream fakes (test-only) |
 
@@ -44,6 +44,7 @@ and its own `cc_test`.
 | `GfxstreamLibraryLoader` | `renderer:gfxstream_library_loader` | Find (`GfxstreamLibraryCandidates`) and `dlopen` `libgfxstream_backend`, resolve `initLibrary`. | `Start()` |
 | `RenderLibBridge` / `HostCallbacks` | `renderer:render_lib_bridge` | The C function-pointer tables gfxstream calls back through (dma, sync, vm, address-space ops). The only process-wide pointer in the package. | gfxstream render threads |
 | `AsgBlobTable` | `transport:asg_blob_table` | ASG blob storage, `context_handle`/`blob_id` allocation, consumer lifecycle incl. the retired list for destroys deferred while quiesced. Same verbs as the pipe table (see *Transport vocabulary*). | vCPU (BQL), QEMU main, render threads (`OnUnavailableRead`) |
+| `DeallocationCallbackTable` | `transport:deallocation_callback_table` | One-shot GPA deallocation callbacks registered by `VkDecoderGlobalState` (`GlDirectMem`), popped and invoked outside its leaf lock on `kAsCmdDeallocateBlock`, `vkFreeMemory`, reset, or teardown. | vCPU (BQL), QEMU main, render threads |
 | `OpenglesPipeTable` / `PipeChannel` | `transport:opengles_pipe_table` | One `RenderChannel` + host reader thread per `pipe:opengles`; non-blocking writes; pause/resume for snapshots. | vCPU (BQL), QEMU main, reader threads |
 | `process_cleanup_loop_` (`ThreadedEventLoop` in `goldfish_gpu.cc`) | `:facade` | Runs `Renderer::cleanupProcGLObjects()` for closed `GLProcessPipe`s on a dedicated `LibuvEventLoop` thread: gfxstream waits there for the process' render threads, which need the guest (and the BQL) to exit, so the vCPU thread must not do it. Flushed in `PreLoad()` after `Renderer::preLoad()` and in `StopImpl()` after `Renderer::stop()`. | vCPU (BQL) posts, loop thread runs |
 | `asg_destroy_loop_` (`ThreadedEventLoop` in `goldfish_gpu.cc`) | `:facade` | Runs `AsgBlobTable::DestroyConsumers()` for ASG blobs closed while running on a dedicated `LibuvEventLoop` thread: gfxstream joins the consumer's render thread there, which may need the BQL or `FrameBuffer` locks to exit, so `call_rcu` (BQL held) must not do it. Flushed in `Quiesce()`, `PreLoad()`, and `StopImpl()` before `Renderer::stop()`. | `call_rcu` / vCPU (BQL) posts, loop thread runs |
@@ -65,6 +66,7 @@ flowchart LR
     F --> LOADER["renderer/GfxstreamLibraryLoader"]
     F --> CFG["renderer/renderer_config.h"]
     F --> ASG["transport/AsgBlobTable"]
+    F --> DEALLOC["transport/DeallocationCallbackTable"]
     F --> PIPES["transport/OpenglesPipeTable"]
     F --> FRAME["snapshot/PostedFrameCache"]
     F --> PHASE["snapshot/SnapshotPhaseTracker"]
@@ -73,6 +75,7 @@ flowchart LR
     F --> VERIFY["verify/goldfish_gpu_verifier.h"]
     GFX["gfxstream render threads"] --> BRIDGE["renderer/RenderLibBridge"] --> F
     GFX --> ASG
+    GFX --> DEALLOC
     GFX --> PIPES
     GFX --> FRAME
 ```
@@ -127,6 +130,7 @@ violation into a failed VMState section.
 | `GoldfishGpu::mu_` | renderer/config/callbacks/`phase_`/cleanup event loops | calling the renderer or a component, except `AsgBlobTable::Close()`, `AsgConsumerEntry::MarkExitingAndHasConsumer()`, and `EventLoop::Post()` in `CloseAsg()`/`DestroyProcessContext()` (must be atomic with the phase/renderer check; never blocks) |
 | `AsgBlobTable::mu_` | the two maps, the retired list, counters | calling the renderer or an entry mutex |
 | `AsgConsumerEntry::mu` | consumer pointer and request flags | calling the renderer |
+| `DeallocationCallbackTable::mu_` | `by_gpa_` callback map | invoking registered callbacks (which may acquire the QEMU BQL or re-enter the table) |
 | `OpenglesPipeTable::mu_` | the map and `next_id` | calling a `PipeChannel` method that may block |
 | `PipeChannel::mu_` | callbacks and reader flags | running `on_read` / `on_writable` or touching the `RenderChannel` |
 | `PostedFrameCache::post_mu_` -> `mu_` | scratch buffer / last frame | running `on_post` (post_mu_ only) |
@@ -151,6 +155,7 @@ Hard constraints inherited from QEMU, enforced by the component contracts:
 ```bash
 bazel test @goldfish//emulator/plugin/legacy/goldfish_gpu/...
 bazel test --config=tsan @goldfish//emulator/plugin/legacy/goldfish_gpu/transport:asg_blob_table_test \
+    @goldfish//emulator/plugin/legacy/goldfish_gpu/transport:deallocation_callback_table_test \
     @goldfish//emulator/plugin/legacy/goldfish_gpu/transport:opengles_pipe_table_test
 ```
 

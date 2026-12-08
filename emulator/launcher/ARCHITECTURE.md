@@ -8,7 +8,8 @@
 ## Integration Guide
 | Class / Script | Bazel Target | File Path | Description |
 | :--- | :--- | :--- | :--- |
-| `Launcher` | `@goldfish//emulator/launcher:launcher` | `launcher.h`, `main.cc` | Main C++ coordination and lifecycle supervisor class. |
+| `RunMain` | `@goldfish//emulator/launcher:main_lib` | `main_lib.h`, `main_lib.cc` | Body of `main()` (`main.cc`; binary `@goldfish//emulator/launcher:emulator`, alias `:launcher`): runs steps 1-4 of the startup sequence below and the pre-launch checks, then calls `RunLauncher`. |
+| `RunLauncher` | `@goldfish//emulator/launcher:launcher_lib` | `launcher.h`, `launcher.cc` | Main C++ coordination and lifecycle supervisor (class `Launcher` in `launcher.cc`): reserves the ports, starts `netsimd` and QEMU, and runs the event loop until the emulator exits. |
 | `LaunchQemu` | `//emulator/launcher/launch_qemu` | `launch_qemu/launch_qemu.h` | Configures QEMU parameters, drives (`ConfigureDrives`), and device flags. |
 | `Avd` & `ImageList` | `@goldfish//emulator/launcher:avd` | `include/android/goldfish/avd.h`, `include/android/goldfish/image_list.h`, `avd.cc` | Resolves Android Virtual Device partition image paths (`.img` vs `-qemu.img`) and hardware properties (`@goldfish//emulator/launcher:avd_test`). |
 | `emulator_lib.py` & `launch_emulator.py` | `@goldfish//emulator/launcher:emulator_lib`, `@goldfish//emulator/launcher:launch_emulator` | `tools/emulator_lib.py`, `tools/launch_emulator.py`, `tools/launcher_test.bzl` | Python emulator launcher wrapper (`launch_emulator`, `parse_args`, `wait_for_emulator_discovery_file`) handling companion UI flags such as `--android-device-hub` (hiding the default window, polling the discovery file, and spawning the Device Hub UI binary). Tested in `tools/emulator_lib_test.py` (`@goldfish//emulator/launcher:emulator_lib_test`). |
@@ -18,9 +19,10 @@
     1.  Parses command line arguments (`//emulator/launcher/cmdline`).
     2.  Resolves paths (SDK, AVD, Binaries).
     3.  Initializes crash reporting (`//emulator/crashreport`).
-    4.  Locates/Launches `netsimd` (network simulation daemon) if needed.
-    5.  Configures QEMU arguments (`LaunchQemu`) based on the AVD and options.
-    6.  Launches the QEMU process.
+    4.  Loads the AVD (`Avd::Load`) and, when `ShouldTrampolineToQemu2` (`trampoline.cc`) returns true, hands the launch over to the legacy emulator binary (`TrampolineToQemu2`) instead of continuing.
+    5.  Locates/Launches `netsimd` (network simulation daemon) if needed.
+    6.  Configures QEMU arguments (`LaunchQemu`) based on the AVD and options.
+    7.  Launches the QEMU process.
 * **Process Management:** Uses `goldfish::async::UvProcessLauncher` (libuv) to spawn and monitor child processes (`qemu`, `netsimd`).
 * **Port Management:** Finds a free TCP port in `[start, end)` (default `[5554, 5585)`, configurable via `-ports-search-range <start>,<end>`) to establish the **Emulator Serial Number** (Identity).
     *   **Serial Port (e.g., 5554):** Reserved by the launcher with a dummy server to prevent ID conflicts. It is **not** a functional Telnet console.
@@ -31,7 +33,7 @@
 * **Core:** `//emulator/launcher/cmdline`, `//emulator/libs/hardware_config`.
 * **Async:** `//emulator/libs/async` (Event loop, process launching).
 * **Crash:** `//emulator/crashreport`.
-* **Plugins:** Links against all emulator plugins to ensure they are available to QEMU.
+* **Plugins:** Not linked into the launcher. `:plugins` (`collect_plugins`) stages `//emulator/plugin:goldfish` and the gfxstream backend in `lib/qemu` as runtime data of the `emulator` binary, and `launch_qemu/plugin_init.cc` passes that directory to QEMU in `ANDROID_EMULATOR_LIBRARY_DIR`.
 
 ## Threading Model
 * **Main Loop:** Runs on a `LibuvEventLoop`. Most coordination logic (process monitoring, port finding) happens here.

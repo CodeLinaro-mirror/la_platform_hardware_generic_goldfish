@@ -182,8 +182,8 @@ void Formatter::PrintReportList(const std::vector<ListedCrashReport>& reports) {
             // directly from the database without parsing every local minidump.
             std::cout << " (Local - never uploaded)";
         } else {
-            const auto params = CrashSystem::ReadMinidumpAnnotations(
-                    std::filesystem::path(report.file_path.value()));
+            const auto params =
+                    ReadMinidumpAnnotations(std::filesystem::path(report.file_path.value()));
             const bool eligible = params.ok() && IsUploadEligible(*params);
             std::cout << (eligible ? " (Local)" : " (Local - never uploaded)");
         }

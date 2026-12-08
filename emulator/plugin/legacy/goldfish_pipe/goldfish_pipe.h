@@ -126,6 +126,19 @@ constexpr uint32_t kMaxSnapshotPipeCount = GOLDFISH_PIPE_SNAPSHOT_MAX_PIPES;
 constexpr uint32_t kMaxSnapshotPipeEntryBytes = GOLDFISH_PIPE_SNAPSHOT_MAX_PIPE_ENTRY_BYTES;
 constexpr uint64_t kMaxSnapshotQueuedBytes = GOLDFISH_PIPE_SNAPSHOT_MAX_QUEUED_BYTES;
 
+// Legacy pipe DMA (ANDROID_EMU_dma_v1, API <= 28 gralloc/GLES encoders): the
+// guest kernel's goldfish_pipe driver allocates a physically contiguous region
+// per DMA fd and announces it with kPipeCmdDmaHostMap. The parameters overlay
+// the read/write parameters of the pipe command buffer:
+//   struct { uint64_t dma_paddr; uint64_t sz; } at offset 16.
+// kPipeCmdDmaHostUnmap passes only dma_paddr.
+constexpr uint64_t kPipeDmaParamsOffset = 16;
+// Largest DMA region accepted from the guest. Guest gralloc grows its region
+// to the largest color buffer it uploads (a 4K RGBA buffer is 32 MiB).
+constexpr uint64_t kMaxPipeDmaRegionSize = 256ULL << 20;  // 256 MiB
+// Most DMA regions one pipe may keep mapped (snapshot bound).
+constexpr uint32_t kMaxPipeDmaRegionsPerPipe = 64;
+
 struct OpenCommandBuffer {
     uint64_t command_buffer_ptr = 0;
     uint32_t rw_params_max_count = 0;
@@ -198,9 +211,16 @@ class GoldfishPipeDevice final : public IMmioDevice {
         absl::Mutex mu;
     };
 
+    struct PipeDmaRegion {
+        uint64_t size = 0;
+        void* hva = nullptr;  // nullptr until mapped (e.g. while restoring a snapshot).
+    };
+    using PipeDmaRegions = std::map<uint64_t, PipeDmaRegion>;  // keyed by guest physical address
+
     struct PipeSlot {
         std::string handshake_buf;
         std::shared_ptr<IPipeService> handler;
+        PipeDmaRegions dma_regions;
         uint64_t generation = 0;
         uint64_t command_buffer_gpa = 0;
         int32_t id = 0;
@@ -240,6 +260,22 @@ class GoldfishPipeDevice final : public IMmioDevice {
     absl::Status ParseSnapshot(archive::IReader& in, RestoredState* out)
             ABSL_LOCKS_EXCLUDED(mu_);
     bool HasSignalledPipesLocked() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+    bool HasOverlappingDmaRegionLocked(int32_t self_pipe_id, uint64_t gpa, uint64_t size) const
+            ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+    // Legacy pipe DMA. Must be called without mu_ (they call into IGoldfishGpu).
+    int32_t MapDmaRegion(int32_t pipe_id, uint64_t generation, uint64_t gpa, uint64_t size)
+            ABSL_LOCKS_EXCLUDED(mu_);
+    int32_t UnmapDmaRegion(int32_t pipe_id, uint64_t generation, uint64_t gpa)
+            ABSL_LOCKS_EXCLUDED(mu_);
+    // Maps and registers regions restored from a snapshot (hva == nullptr);
+    // drops the ones that cannot be mapped.
+    void RemapRestoredDmaRegions() ABSL_LOCKS_EXCLUDED(mu_);
+    // Unregisters and unmaps `regions`.
+    void ReleaseDmaRegions(PipeDmaRegions& regions) ABSL_LOCKS_EXCLUDED(mu_);
+    // Wake (kPipeWakeUnlockDma) for the pipe that owns a DMA region, run when
+    // the renderer finishes reading it.
+    std::function<void()> MakeDmaUnlockCallback(int32_t pipe_id, uint64_t generation);
+    void SignalDmaUnlock(int32_t pipe_id, uint64_t generation) ABSL_LOCKS_EXCLUDED(mu_);
     uint32_t DrainSignalledPipesLocked(bool* out_lower_irq) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
     const std::unique_ptr<IGuestMemory> memory_;

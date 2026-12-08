@@ -22,11 +22,11 @@
 
 #include "absl/base/log_severity.h"
 #include "absl/log/scoped_mock_log.h"
-#include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
 
 #include "android/base/system.h"
 #include "android/base/testing/test_system.h"
+#include "goldfish/file/file.h"
 
 using android::base::TestSystem;
 using android::goldfish::ConfigDirs;
@@ -147,6 +147,9 @@ TEST(ConfigDirs, getNetsimDiscoveryDirectoryMatchesNetsimd) {
 TEST(ConfigDirs, getTempDirectoryHonorsAndroidTmpThenTestTmpdirThenPlatformDefault) {
     TestSystem sys("bin", "myhome");
     const fs::path base = sys.GetTempRoot()->Path();
+    // TestSystem defaults ANDROID_TMP to its per-instance TestTempDir.
+    EXPECT_EQ(ConfigDirs::GetTempDirectory(), base);
+
     const fs::path ascii_android_tmp = base / "android_tmp_custom";
     const fs::path ascii_test_tmpdir = base / "test_tmpdir_custom";
 
@@ -285,4 +288,68 @@ TEST(ConfigDirs, getAvdRootDirectory) {
     sys.EnvSet("USER_HOME", (sys.GetTempRoot()->Path() / "bogus").string());
     EXPECT_THAT(ConfigDirs::GetAvdRootDirectory().string(),
                 testing::EndsWith(fs::path("Area_6/.android/avd").make_preferred().string()));
+}
+
+TEST(ConfigDirs, getDiscoveryDirectoryUsesPlatformRuntimeRootWithoutCreating) {
+    TestSystem sys("", "myhome");
+
+    ASSERT_TRUE(sys.GetTempRoot()->MakeSubDir(fs::path("runtime")));
+    fs::path base = sys.GetTempRoot()->Path() / "runtime";
+
+#if defined(_WIN32)
+    base = base / "Temp";
+#elif defined(__APPLE__)
+    base = base / "Library" / "Caches" / "TemporaryItems";
+#endif
+
+    const fs::path want = base / "avd" / "running";
+
+    sys.EnvSet("LOCALAPPDATA", (sys.GetTempRoot()->Path() / "runtime").string());
+    sys.EnvSet("XDG_RUNTIME_DIR", (sys.GetTempRoot()->Path() / "runtime").string());
+    sys.EnvSet("HOME", (sys.GetTempRoot()->Path() / "runtime").string());
+
+    const fs::path got = ConfigDirs::GetDiscoveryDirectory();
+    EXPECT_EQ(got, want);
+    EXPECT_FALSE(android::base::file::exists(got));
+}
+
+TEST(ConfigDirs, getDiscoveryDirectoryFallsBackToUserDirectoryWithoutCreating) {
+#ifdef __linux__
+    if (android::base::file::exists(fs::path("/run/user") /
+                                    absl::StrCat(static_cast<unsigned int>(::getuid())))) {
+        GTEST_SKIP() << "Host /run/user/<uid> exists; fallback prefers it.";
+    }
+#endif
+    TestSystem sys("bin", "");
+    const fs::path home = sys.GetTempRoot()->Path() / "home";
+    sys.SetHomeDirectory(home);
+    for (const char* var : {"XDG_RUNTIME_DIR", "HOME", "LOCALAPPDATA", "ANDROID_EMULATOR_HOME",
+                            "ANDROID_PREFS_ROOT", "ANDROID_SDK_HOME"}) {
+        sys.EnvSet(var, "");
+    }
+
+    const fs::path got = ConfigDirs::GetDiscoveryDirectory();
+    EXPECT_EQ(got, home / ".android" / "avd" / "running");
+    EXPECT_FALSE(android::base::file::exists(got));
+}
+
+TEST(ConfigDirs, getDiscoveryDirectoryFallsBackToTempDirectoryWithoutHome) {
+    if (!android::base::System::IsUtf8CodePage()) {
+        GTEST_SKIP() << "Requires active UTF-8 code page for non-ASCII paths";
+    }
+    TestSystem sys("bin", "");
+    const fs::path custom_tmp = sys.GetTempRoot()->Path() / "tmp_测试_🚀_é";
+    sys.EnvSet("ANDROID_TMP", custom_tmp.string());
+
+#ifdef __linux__
+    const fs::path runtime_dir =
+            fs::path("/run/user") / absl::StrCat(static_cast<unsigned int>(::getuid()));
+    if (android::base::file::exists(runtime_dir)) {
+        GTEST_SKIP() << "Host /run/user/<uid> exists; Linux fallback prefers /run/user/<uid>.";
+    }
+#endif
+
+    const fs::path fallback_got = ConfigDirs::GetDiscoveryDirectory();
+    EXPECT_EQ(fallback_got, custom_tmp / "avd" / "running");
+    EXPECT_FALSE(android::base::file::exists(fallback_got));
 }

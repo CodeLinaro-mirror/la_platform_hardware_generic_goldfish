@@ -514,8 +514,8 @@ cc_test(
     deps = [
         ":emulator_client",
         "//emulator/libs/sockets",
+        "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
-        "@abseil-cpp//absl/random",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/time",
         "@aemu//protos/services/emulator-controller:emulator_controller_cc_grpc",
@@ -1118,9 +1118,8 @@ cc_test(
     deps = [
         ":emulator_client",
         ":grpc_media_providers",
+        "//emulator/libs/system:test-headers",
         "//emulator/libs/test:googletest_main",
-        "@abseil-cpp//absl/random",
-        "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/synchronization",
         "@abseil-cpp//absl/time",
         "@webrtc//api:peer_connection_interface",

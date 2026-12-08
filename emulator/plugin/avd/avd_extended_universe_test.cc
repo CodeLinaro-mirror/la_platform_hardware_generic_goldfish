@@ -48,7 +48,9 @@
 #include "goldfish/async/threaded_event_loop.h"
 #include "goldfish/avd/avd_properties.h"
 #include "goldfish/avd/global_event_loop.h"
+#include "goldfish/devices/hal_plug_snapshot.h"
 #include "goldfish/display/test/fake_multi_display.h"
+#include "goldfish/legacy/legacy_modem.h"
 #include "goldfish/vsock/clear.h"
 
 // clang-format off
@@ -702,6 +704,128 @@ TEST_F(AvdExtendedUniverseTest, DefaultAdbShellRunnerUsesAdbPortMinusOneForNonAd
     ASSERT_TRUE(got_request);
     EXPECT_EQ(received_transport, "host:transport:emulator-9999");
     EXPECT_THAT(received_shell, ::testing::StartsWith("shell:cmd alarm set-time "));
+}
+
+TEST_F(AvdExtendedUniverseTest, ServesLegacyGsmOnlyForLegacyApisAndTellsModemAboutSnapshotLoads) {
+    // API 31+ uses virtio-serial rather than pipe:qemud:gsm.
+    {
+        auto qemu_loop =
+                async::ThreadedEventLoop::Create(async::LibuvEventLoop::Create("TestQemuLoop31"));
+        auto universe = AvdExtendedUniverse::CreateForTesting(
+                MakeTestAvdProps(/*snapshots_enabled=*/true, /*snapshot_version=*/3,
+                                 /*avd_api=*/31),
+                std::make_unique<display::test::FakeMultiDisplay>(globalEventLoop()),
+                std::move(qemu_loop));
+        EXPECT_EQ(universe->GetLegacyModem(), nullptr);
+        EXPECT_FALSE(devices::HalPlugSnapshotRegistry::Get().Find("qgsm").has_value());
+    }
+
+    // API 30 with legacy_wifi + snapshot_update_time wires LegacyModem and serves "gsm".
+    {
+        auto props = MakeTestAvdProps(/*snapshots_enabled=*/true, /*snapshot_version=*/3,
+                                      /*avd_api=*/30);
+        props->serial_number = 5556;
+        props->legacy_wifi = true;
+        props->snapshot_update_time = true;
+        props->host_timezone = "America/Los_Angeles";
+
+        std::shared_ptr<async::EventLoop> adb_loop =
+                async::ThreadedEventLoop::Create(async::LibuvEventLoop::Create("TestAdbLoop30"));
+        auto adb_shell = std::make_unique<adb::AdbShellRunner>(
+                [](const std::string& /*command*/) { return absl::OkStatus(); }, adb_loop);
+        auto qemu_loop =
+                async::ThreadedEventLoop::Create(async::LibuvEventLoop::Create("TestQemuLoop30"));
+
+        auto universe = AvdExtendedUniverse::CreateForTesting(
+                std::move(props),
+                std::make_unique<display::test::FakeMultiDisplay>(globalEventLoop()),
+                std::move(qemu_loop), std::move(adb_shell));
+        legacy::LegacyModem* const modem = universe->GetLegacyModem();
+        ASSERT_NE(modem, nullptr);
+
+        // Verify serial_number (MSISDN 5556), legacy_wifi, and host_timezone wiring.
+        EXPECT_THAT(modem->ProcessCommand("AT+CRSM=178,28480,1,4,32"),
+                    ::testing::Optional(::testing::HasSubstr("5155255155f6")));
+        EXPECT_THAT(modem->ProcessCommand("AT+CGDCONT=1,\"IP\",\"internet\",,0,0"),
+                    ::testing::Optional(::testing::Eq("OK")));
+        EXPECT_THAT(modem->ProcessCommand("ATD*99***1#"), ::testing::Optional(::testing::Eq("OK")));
+        EXPECT_THAT(modem->ProcessCommand("AT+CGDCONT?"),
+                    ::testing::Optional(::testing::HasSubstr("192.168.200.2/24")));
+        EXPECT_THAT(modem->ProcessCommand("AT+CSQ"),
+                    ::testing::Optional(
+                            ::testing::AllOf(::testing::StartsWith("%CTZV: "),
+                                             ::testing::HasSubstr(":America!Los_Angeles\r"))));
+        EXPECT_THAT(modem->ProcessCommand("AT+CSQ"),
+                    ::testing::Optional(::testing::Not(::testing::HasSubstr("%CTZV:"))));
+
+        // The connector registry lists every qemud service it serves as "q<name>".
+        EXPECT_TRUE(devices::HalPlugSnapshotRegistry::Get().Find("qgsm").has_value());
+
+        // A snapshot load closes the pipe, and the RIL then initializes the modem again, which
+        // it ends with AT+CMGF=0. With snapshot_update_time=true that answer carries the time.
+        ASSERT_THAT(universe->OnPostLoad(), IsOk());
+        EXPECT_THAT(modem->ProcessCommand("AT+CMGF=0"),
+                    ::testing::Optional(::testing::StartsWith("%CTZV: ")));
+
+        universe.reset();
+        adb_loop.reset();
+    }
+
+    // API 30 with explicit timezone overrides host_timezone, and with snapshot_update_time=false
+    // the guest gets no time after a snapshot load.
+    {
+        auto props = MakeTestAvdProps(/*snapshots_enabled=*/true, /*snapshot_version=*/3,
+                                      /*avd_api=*/30);
+        props->timezone = "Europe/Paris";
+        props->host_timezone = "America/Los_Angeles";
+        props->snapshot_update_time = false;
+        auto qemu_loop =
+                async::ThreadedEventLoop::Create(async::LibuvEventLoop::Create("TestQemuLoop30No"));
+        auto universe = AvdExtendedUniverse::CreateForTesting(
+                std::move(props),
+                std::make_unique<display::test::FakeMultiDisplay>(globalEventLoop()),
+                std::move(qemu_loop));
+        legacy::LegacyModem* const modem = universe->GetLegacyModem();
+        ASSERT_NE(modem, nullptr);
+
+        EXPECT_THAT(modem->ProcessCommand("AT+CSQ"),
+                    ::testing::Optional(::testing::AllOf(::testing::StartsWith("%CTZV: "),
+                                                         ::testing::HasSubstr(":Europe!Paris\r"))));
+        // Neither the initialization after the load nor the signal query that follows it
+        // carries the time.
+        ASSERT_THAT(universe->OnPostLoad(), IsOk());
+        EXPECT_THAT(modem->ProcessCommand("AT+CMGF=0"), ::testing::Optional(::testing::Eq("OK")));
+        EXPECT_THAT(modem->ProcessCommand("AT+CSQ"),
+                    ::testing::Optional(::testing::Not(::testing::HasSubstr("%CTZV:"))));
+    }
+}
+
+TEST_F(AvdExtendedUniverseTest, PostSnapshotLoadCallbacksRunOncePerSnapshotRestoreOnVmResume) {
+    auto qemu_loop =
+            async::ThreadedEventLoop::Create(async::LibuvEventLoop::Create("TestQemuLoopPostLoad"));
+    auto universe = AvdExtendedUniverse::CreateForTesting(
+            MakeTestAvdProps(/*snapshots_enabled=*/true, /*snapshot_version=*/3, /*avd_api=*/35),
+            std::make_unique<display::test::FakeMultiDisplay>(globalEventLoop()),
+            std::move(qemu_loop));
+
+    std::atomic<int> call_count{0};
+    universe->RegisterPostSnapshotLoadCallback([&call_count]() { call_count.fetch_add(1); });
+
+    // Resuming without a preceding snapshot load must not trigger post-snapshot callbacks.
+    universe->NotifyVmResumedForTesting();
+    globalEventLoop()->Flush();
+    EXPECT_EQ(call_count.load(), 0);
+
+    // After OnPostLoad(), resuming VM execution triggers the callback once.
+    ASSERT_THAT(universe->OnPostLoad(), IsOk());
+    universe->NotifyVmResumedForTesting();
+    globalEventLoop()->Flush();
+    EXPECT_EQ(call_count.load(), 1);
+
+    // Subsequent resumes without another snapshot load must not re-fire the callback.
+    universe->NotifyVmResumedForTesting();
+    globalEventLoop()->Flush();
+    EXPECT_EQ(call_count.load(), 1);
 }
 
 }  // namespace

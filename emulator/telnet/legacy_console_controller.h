@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -44,7 +45,8 @@ class LegacyConsoleController {
      */
     LegacyConsoleController(goldfish::async::AsyncSocketFactory& factory,
                             goldfish::async::EventLoop* main_loop,
-                            goldfish::metrics::MetricsReporter& metrics_reporter);
+                            goldfish::metrics::MetricsReporter& metrics_reporter,
+                            std::filesystem::path discovery_directory);
 
     /**
      * @brief Which loopback families must be bound for Start() to succeed.
@@ -86,6 +88,7 @@ class LegacyConsoleController {
     goldfish::async::AsyncSocketFactory& factory_;
     goldfish::async::EventLoop* main_loop_;
     goldfish::metrics::MetricsReporter& metrics_reporter_;
+    std::filesystem::path discovery_directory_;
     std::shared_ptr<LegacyConsoleBridge> handler_;
 
     std::vector<ServerInstance> servers_;

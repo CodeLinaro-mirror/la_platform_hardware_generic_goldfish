@@ -8,6 +8,7 @@
 | Class / Interface | Bazel Target | Header Path | Description |
 | :--- | :--- | :--- | :--- |
 | `EmulatorAdvertisement` | `:emulator_advertisement` | `include/goldfish/discovery/emulator_advertisement.h` | Parses and writes discovery `.ini` files for active emulator processes. |
+| `BuildDiscoveryCmdline`, `EncodeCmdlineTags`, `DecodeCmdlineTags` | `:discovery_cmdline` | `include/goldfish/discovery/discovery_cmdline.h` | Encodes/decodes repeatable `-tag` metadata and builds the quoted discovery `cmdline` string. |
 
 ## Critical Infrastructure
 * **Discovery Directory:** Writes to `$ANDROID_EMULATOR_HOME/discovery/` or OS-specific discovery directory.

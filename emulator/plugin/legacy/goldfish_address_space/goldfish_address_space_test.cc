@@ -48,6 +48,7 @@
 #include "goldfish/legacy/common/fake_guest_memory.h"
 #include "goldfish/legacy/common/fake_qemu_file.h"
 #include "goldfish/legacy/goldfish_gpu/fake_goldfish_gpu.h"
+#include "goldfish/legacy/goldfish_gpu/transport/deallocation_callback_table.h"
 #include "goldfish/media/GoldfishMediaDefs.h"
 #include "goldfish/media/media_codec_core.h"
 #include "goldfish/media/media_test_helpers.h"
@@ -120,6 +121,12 @@ class TestGoldfishGpu : public FakeGoldfishGpu {
 
     void CloseAsg(const AsgBlob& /*blob*/) override { destroy_asg_calls++; }
 
+    void RunDeallocationCallbacksInRange(uint64_t gpa, uint64_t size) override {
+        dealloc_callbacks.RunInRange(gpa, size);
+    }
+
+    void DrainDeallocationCallbacks() override { dealloc_callbacks.Drain(); }
+
     // The GPU's own VMState sections drive its snapshot; the device must never call these.
     absl::Status Quiesce(std::string_view /*snapshot_name*/) override {
         gpu_snapshot_calls++;
@@ -165,6 +172,7 @@ class TestGoldfishGpu : public FakeGoldfishGpu {
     ResolveDmaHostAddrCallback resolve_dma_cb;
     IsBar1MappingValidCallback is_bar1_valid_cb;
     WriteBar1MappingCallback write_bar1_cb;
+    DeallocationCallbackTable dealloc_callbacks;
     absl::Mutex gpu_mu;
     bool lock_gpu_on_upload = false;
     std::function<void()> on_before_yuv_upload;
@@ -453,6 +461,20 @@ TEST(GoldfishAddressSpaceTest, HostMemoryAllocatorSubdeviceAllocateAndUnallocate
     bar1_state->FlushRcu();
 }
 
+uint32_t OpenSubdevice(GoldfishAddressSpaceDevice& dev, FakeGuestMemory& mem, uint64_t ping_gpa,
+                       AddressSpaceSubdeviceType type) {
+    dev.Write(kAsRegCommand, kAsCmdGenHandle);
+    const uint32_t handle = dev.Read(kAsRegHandle);
+    dev.Write(kAsRegPingInfoAddrLow, static_cast<uint32_t>(ping_gpa));
+    dev.Write(kAsRegPingInfoAddrHigh, static_cast<uint32_t>(ping_gpa >> 32));
+    dev.Write(kAsRegCommand, kAsCmdTellPingInfoAddr);
+    AddressSpacePing ping{};
+    ping.metadata = static_cast<uint64_t>(type);
+    mem.Put(ping_gpa, ping);
+    dev.Write(kAsRegPing, handle);
+    return handle;
+}
+
 TEST(GoldfishAddressSpaceTest, SharedSlotsSubdeviceCarvingOwnerIsolationAndCoalescing) {
     auto mem = std::make_unique<FakeGuestMemory>(0x10000);
     FakeGuestMemory* mem_ptr = mem.get();
@@ -490,7 +512,7 @@ TEST(GoldfishAddressSpaceTest, SharedSlotsSubdeviceCarvingOwnerIsolationAndCoale
     dev.Write(kAsRegPing, handle_a);
     EXPECT_EQ(mem_ptr->Get<AddressSpacePing>(kPingGpaA).metadata, 0ULL);
 
-    // Allocate 16 KiB on handle A and 16 KiB on handle B; both carve from the same 64 KiB block.
+    // Allocate 16 KiB on handle A and 16 KiB on handle B; both carve from the same 64 MiB block.
     ping = AddressSpacePing{.size = 16384ULL, .metadata = kSharedSlotsCmdAllocate};
     mem_ptr->Put(kPingGpaA, ping);
     dev.Write(kAsRegPing, handle_a);
@@ -529,13 +551,197 @@ TEST(GoldfishAddressSpaceTest, SharedSlotsSubdeviceCarvingOwnerIsolationAndCoale
     EXPECT_EQ(bar1_state->mappings.size(), 1U);
 
     // Unallocating handle B's remaining sub-span (using GPA translation) coalesces all sub-spans
-    // and retires the entire 64 KiB backing block.
+    // and retains the single empty backing block to avoid KVM memslot churn on reuse.
     ping = AddressSpacePing{.offset = bar1_state->guest_phys_base + alloc_b1.offset,
                             .metadata = kSharedSlotsCmdUnallocate};
     mem_ptr->Put(kPingGpaB, ping);
     dev.Write(kAsRegPing, handle_b);
     EXPECT_EQ(mem_ptr->Get<AddressSpacePing>(kPingGpaB).metadata, 0ULL);
+    EXPECT_EQ(bar1_state->mappings.size(), 1U);
+    EXPECT_TRUE(bar1_state->deferred_retire_cbs.empty());
+
+    // A subsequent allocation reuses the retained empty block from its base offset.
+    ping = AddressSpacePing{.size = 16384ULL, .metadata = kSharedSlotsCmdAllocate};
+    mem_ptr->Put(kPingGpaB, ping);
+    dev.Write(kAsRegPing, handle_b);
+    const auto alloc_b2 = mem_ptr->Get<AddressSpacePing>(kPingGpaB);
+    ASSERT_EQ(alloc_b2.metadata, 0ULL);
+    EXPECT_EQ(alloc_b2.offset, alloc_a1.offset);
+    EXPECT_EQ(bar1_state->mappings.size(), 1U);
+
+    // Reset retires all backing blocks, including empty ones.
+    dev.Reset();
     EXPECT_TRUE(bar1_state->mappings.empty());
+    EXPECT_EQ(bar1_state->deferred_retire_cbs.size(), 1U);
+    bar1_state->FlushRcu();
+}
+
+TEST(GoldfishAddressSpaceTest, SharedSlotsDefaultBackingSizeIs64MiBAndRetainsOneEmptyBlock) {
+    auto mem = std::make_unique<FakeGuestMemory>(0x10000);
+    FakeGuestMemory* mem_ptr = mem.get();
+    auto bar1_state = std::make_shared<FakeBar1State>();
+    bar1_state->defer_rcu = true;
+    auto bar1 = std::make_unique<FakeBar1Mapper>(bar1_state);
+    TestGoldfishGpu gpu;
+
+    GoldfishAddressSpaceDevice dev(std::move(mem), std::move(bar1), [](bool /*high*/) {}, gpu);
+
+    constexpr uint64_t kPingGpa = 0x1000;
+    const uint32_t handle = OpenSubdevice(
+            dev, *mem_ptr, kPingGpa, AddressSpaceSubdeviceType::kSharedSlotsHostMemoryAllocator);
+    ASSERT_NE(handle, 0U);
+
+    // Multiple 1 MiB allocations carve from a single 64 MiB backing block (matching Classic).
+    constexpr uint64_t kOneMiB = 1ULL << 20;
+    std::vector<uint64_t> offsets;
+    for (int i = 0; i < 4; ++i) {
+        mem_ptr->Put(kPingGpa,
+                     AddressSpacePing{.size = kOneMiB, .metadata = kSharedSlotsCmdAllocate});
+        dev.Write(kAsRegPing, handle);
+        const auto res = mem_ptr->Get<AddressSpacePing>(kPingGpa);
+        ASSERT_EQ(res.metadata, 0ULL);
+        offsets.push_back(res.offset);
+    }
+    ASSERT_EQ(bar1_state->mappings.size(), 1U);
+    EXPECT_EQ(bar1_state->mappings.begin()->second.size, kDefaultSharedSlotsBackingSize);
+
+    // A 64 MiB allocation spills into a second 64 MiB backing block.
+    mem_ptr->Put(kPingGpa, AddressSpacePing{.size = kDefaultSharedSlotsBackingSize,
+                                            .metadata = kSharedSlotsCmdAllocate});
+    dev.Write(kAsRegPing, handle);
+    const auto second = mem_ptr->Get<AddressSpacePing>(kPingGpa);
+    ASSERT_EQ(second.metadata, 0ULL);
+    EXPECT_EQ(bar1_state->mappings.size(), 2U);
+
+    // Freeing all allocations in the first block leaves 1 empty block alongside the active second
+    // block; the empty block is retained so spill allocations do not thrash KVM memslots.
+    for (uint64_t off : offsets) {
+        mem_ptr->Put(kPingGpa,
+                     AddressSpacePing{.offset = off, .metadata = kSharedSlotsCmdUnallocate});
+        dev.Write(kAsRegPing, handle);
+        ASSERT_EQ(mem_ptr->Get<AddressSpacePing>(kPingGpa).metadata, 0ULL);
+    }
+    EXPECT_EQ(bar1_state->mappings.size(), 2U);
+    EXPECT_TRUE(bar1_state->deferred_retire_cbs.empty());
+
+    // Freeing the second block leaves 2 empty blocks: 1 is retired and 1 is retained.
+    mem_ptr->Put(kPingGpa,
+                 AddressSpacePing{.offset = second.offset, .metadata = kSharedSlotsCmdUnallocate});
+    dev.Write(kAsRegPing, handle);
+    ASSERT_EQ(mem_ptr->Get<AddressSpacePing>(kPingGpa).metadata, 0ULL);
+    EXPECT_EQ(bar1_state->mappings.size(), 1U);
+    EXPECT_EQ(bar1_state->deferred_retire_cbs.size(), 1U);
+    bar1_state->FlushRcu();
+
+    // Re-allocate across two blocks, then destroy the handle (ReleaseOwner): 1 empty block is
+    // retired and 1 is retained.
+    mem_ptr->Put(kPingGpa, AddressSpacePing{.size = kDefaultSharedSlotsBackingSize,
+                                            .metadata = kSharedSlotsCmdAllocate});
+    dev.Write(kAsRegPing, handle);
+    ASSERT_EQ(mem_ptr->Get<AddressSpacePing>(kPingGpa).metadata, 0ULL);
+    mem_ptr->Put(kPingGpa, AddressSpacePing{.size = kDefaultSharedSlotsBackingSize,
+                                            .metadata = kSharedSlotsCmdAllocate});
+    dev.Write(kAsRegPing, handle);
+    ASSERT_EQ(mem_ptr->Get<AddressSpacePing>(kPingGpa).metadata, 0ULL);
+    EXPECT_EQ(bar1_state->mappings.size(), 2U);
+
+    dev.Write(kAsRegHandle, handle);
+    dev.Write(kAsRegCommand, kAsCmdDestroyHandle);
+    ASSERT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+    EXPECT_EQ(bar1_state->mappings.size(), 1U);
+    EXPECT_EQ(bar1_state->deferred_retire_cbs.size(), 1U);
+    bar1_state->FlushRcu();
+}
+
+TEST(GoldfishAddressSpaceTest, SharedSlotsReclaimsEmptyBlockOnBar1Exhaustion) {
+    auto mem = std::make_unique<FakeGuestMemory>(0x10000);
+    FakeGuestMemory* mem_ptr = mem.get();
+    auto bar1_state = std::make_shared<FakeBar1State>();
+    bar1_state->bar1_size = 128ULL << 20;
+    bar1_state->defer_rcu = true;
+    auto bar1 = std::make_unique<FakeBar1Mapper>(bar1_state);
+    TestGoldfishGpu gpu;
+
+    GoldfishAddressSpaceDevice dev(std::move(mem), std::move(bar1), [](bool /*high*/) {}, gpu);
+
+    constexpr uint64_t kPingGpa = 0x1000;
+    const uint32_t handle = OpenSubdevice(
+            dev, *mem_ptr, kPingGpa, AddressSpaceSubdeviceType::kSharedSlotsHostMemoryAllocator);
+    ASSERT_NE(handle, 0U);
+
+    // Allocate and free a small span so one 64 MiB empty backing block is retained in the
+    // 128 MiB BAR 1 window, leaving only 64 MiB unallocated.
+    mem_ptr->Put(kPingGpa, AddressSpacePing{.size = 4096ULL, .metadata = kSharedSlotsCmdAllocate});
+    dev.Write(kAsRegPing, handle);
+    const auto small = mem_ptr->Get<AddressSpacePing>(kPingGpa);
+    ASSERT_EQ(small.metadata, 0ULL);
+
+    mem_ptr->Put(kPingGpa,
+                 AddressSpacePing{.offset = small.offset, .metadata = kSharedSlotsCmdUnallocate});
+    dev.Write(kAsRegPing, handle);
+    ASSERT_EQ(mem_ptr->Get<AddressSpacePing>(kPingGpa).metadata, 0ULL);
+    ASSERT_EQ(bar1_state->mappings.size(), 1U);
+
+    // A 96 MiB allocation cannot fit in the 64 MiB empty block and must reclaim it instead of
+    // returning -ENOMEM.
+    constexpr uint64_t kNinetySixMiB = 96ULL << 20;
+    mem_ptr->Put(kPingGpa,
+                 AddressSpacePing{.size = kNinetySixMiB, .metadata = kSharedSlotsCmdAllocate});
+    dev.Write(kAsRegPing, handle);
+    const auto large = mem_ptr->Get<AddressSpacePing>(kPingGpa);
+    EXPECT_EQ(large.metadata, 0ULL);
+    EXPECT_EQ(large.size, kNinetySixMiB);
+    EXPECT_EQ(bar1_state->mappings.size(), 1U);
+    EXPECT_EQ(bar1_state->deferred_retire_cbs.size(), 1U);
+    bar1_state->FlushRcu();
+
+    // Free the 96 MiB span so the 96 MiB empty block is retained (leaving 32 MiB free in BAR 1).
+    // A 64 MiB guest block allocation must reclaim that empty SharedSlots block.
+    mem_ptr->Put(kPingGpa,
+                 AddressSpacePing{.offset = large.offset, .metadata = kSharedSlotsCmdUnallocate});
+    dev.Write(kAsRegPing, handle);
+    ASSERT_EQ(mem_ptr->Get<AddressSpacePing>(kPingGpa).metadata, 0ULL);
+    ASSERT_EQ(bar1_state->mappings.size(), 1U);
+
+    constexpr uint64_t kSixtyFourMiB = 64ULL << 20;
+    dev.Write(kAsRegBlockSizeLow, static_cast<uint32_t>(kSixtyFourMiB));
+    dev.Write(kAsRegBlockSizeHigh, 0U);
+    dev.Write(kAsRegCommand, kAsCmdAllocateBlock);
+    ASSERT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+    EXPECT_TRUE(bar1_state->mappings.empty());
+    EXPECT_EQ(bar1_state->deferred_retire_cbs.size(), 1U);
+    bar1_state->FlushRcu();
+
+    // Replace the guest block with one aligned to exactly 64 MiB (accounting for the extra-page
+    // intra-page padding in kAsCmdAllocateBlock), leaving exactly 64 MiB free in the 128 MiB
+    // BAR 1 window for a retained empty SharedSlots block.
+    dev.Write(kAsRegCommand, kAsCmdDeallocateBlock);
+    ASSERT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+
+    dev.Write(kAsRegBlockSizeLow, static_cast<uint32_t>(kSixtyFourMiB - 4096ULL));
+    dev.Write(kAsRegBlockSizeHigh, 0U);
+    dev.Write(kAsRegCommand, kAsCmdAllocateBlock);
+    ASSERT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+
+    // Populate and free a small SharedSlots span so the remaining 64 MiB is held by an empty block.
+    mem_ptr->Put(kPingGpa, AddressSpacePing{.size = 4096ULL, .metadata = kSharedSlotsCmdAllocate});
+    dev.Write(kAsRegPing, handle);
+    const auto small2 = mem_ptr->Get<AddressSpacePing>(kPingGpa);
+    ASSERT_EQ(small2.metadata, 0ULL);
+    mem_ptr->Put(kPingGpa,
+                 AddressSpacePing{.offset = small2.offset, .metadata = kSharedSlotsCmdUnallocate});
+    dev.Write(kAsRegPing, handle);
+    ASSERT_EQ(mem_ptr->Get<AddressSpacePing>(kPingGpa).metadata, 0ULL);
+    ASSERT_EQ(bar1_state->mappings.size(), 1U);
+
+    // Opening a GraphicsAsgSubdevice needs BAR 1 host-region space and must reclaim the empty
+    // SharedSlots block instead of failing with -ENOMEM.
+    constexpr uint64_t kAsgPingGpa = 0x2000;
+    const uint32_t asg_handle =
+            OpenSubdevice(dev, *mem_ptr, kAsgPingGpa, AddressSpaceSubdeviceType::kGraphics);
+    ASSERT_NE(asg_handle, 0U);
+    EXPECT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+    EXPECT_EQ(bar1_state->mappings.size(), 1U);
     EXPECT_EQ(bar1_state->deferred_retire_cbs.size(), 1U);
     bar1_state->FlushRcu();
 }
@@ -746,20 +952,6 @@ struct PopulateOptions {
     bool shared_slots = false;
 };
 
-uint32_t OpenSubdevice(GoldfishAddressSpaceDevice& dev, FakeGuestMemory& mem, uint64_t ping_gpa,
-                       AddressSpaceSubdeviceType type) {
-    dev.Write(kAsRegCommand, kAsCmdGenHandle);
-    const uint32_t handle = dev.Read(kAsRegHandle);
-    dev.Write(kAsRegPingInfoAddrLow, static_cast<uint32_t>(ping_gpa));
-    dev.Write(kAsRegPingInfoAddrHigh, static_cast<uint32_t>(ping_gpa >> 32));
-    dev.Write(kAsRegCommand, kAsCmdTellPingInfoAddr);
-    AddressSpacePing ping{};
-    ping.metadata = static_cast<uint64_t>(type);
-    mem.Put(ping_gpa, ping);
-    dev.Write(kAsRegPing, handle);
-    return handle;
-}
-
 // Builds a device with a 32 KiB guest block and the requested subdevices, each holding at least
 // one live allocation so the saved blob carries real payload bytes.
 std::unique_ptr<PopulatedDevice> MakePopulatedDevice(const PopulateOptions& opts) {
@@ -768,7 +960,7 @@ std::unique_ptr<PopulatedDevice> MakePopulatedDevice(const PopulateOptions& opts
     pd->mem = mem.get();
     pd->dev = std::make_unique<GoldfishAddressSpaceDevice>(
             std::move(mem), std::make_unique<FakeBar1Mapper>(pd->bar1_state), [](bool /*high*/) {},
-            pd->gpu);
+            pd->gpu, /*shared_slots_backing_size=*/64ULL * 1024ULL);
     GoldfishAddressSpaceDevice& dev = *pd->dev;
 
     dev.Write(kAsRegBlockSizeLow, 0x8000);
@@ -825,6 +1017,7 @@ struct ParsedSnapshot {
         uint64_t size = 0;
         uint32_t owner_id = 0;
         bool free = false;
+        std::vector<uint8_t> bytes;
     };
     struct SharedSlotBlock {
         uint64_t bar_offset = 0;
@@ -890,15 +1083,23 @@ struct ParsedSnapshot {
         p.blocks.resize(block_count);
         for (SharedSlotBlock& b : p.blocks) {
             EXPECT_OK(archive::ReadValue(ar, b.bar_offset, b.size));
-            b.bytes.resize(static_cast<size_t>(b.size));
-            if (!b.bytes.empty()) {
-                EXPECT_OK(ar.Read(b.bytes.data(), b.bytes.size()));
+            if (p.version == 1U) {
+                b.bytes.resize(static_cast<size_t>(b.size));
+                if (!b.bytes.empty()) {
+                    EXPECT_OK(ar.Read(b.bytes.data(), b.bytes.size()));
+                }
             }
             uint32_t b_spans = 0;
             EXPECT_OK(archive::ReadValue(ar, b_spans));
             b.spans.resize(b_spans);
             for (SharedSlotSpan& sp : b.spans) {
                 EXPECT_OK(archive::ReadValue(ar, sp.rel_off, sp.size, sp.owner_id, sp.free));
+                if (p.version >= 2U && !sp.free) {
+                    sp.bytes.resize(static_cast<size_t>(sp.size));
+                    if (!sp.bytes.empty()) {
+                        EXPECT_OK(ar.Read(sp.bytes.data(), sp.bytes.size()));
+                    }
+                }
             }
         }
         uint32_t handle_count = 0;
@@ -942,12 +1143,15 @@ struct ParsedSnapshot {
         w << block_count_override.value_or(static_cast<uint32_t>(blocks.size()));
         for (const SharedSlotBlock& b : blocks) {
             w << b.bar_offset << b.size;
-            if (!b.bytes.empty()) {
+            if (version == 1U && !b.bytes.empty()) {
                 w.Write(b.bytes.data(), b.bytes.size());
             }
             w << b.span_count_override.value_or(static_cast<uint32_t>(b.spans.size()));
             for (const SharedSlotSpan& sp : b.spans) {
                 w << sp.rel_off << sp.size << sp.owner_id << sp.free;
+                if (version >= 2U && !sp.free && !sp.bytes.empty()) {
+                    w.Write(sp.bytes.data(), sp.bytes.size());
+                }
             }
         }
         w << last_handle_id
@@ -1037,7 +1241,10 @@ TEST(GoldfishAddressSpaceTest, LoadStateRejectsEveryTruncatedPrefixWithSharedSlo
     auto source = MakePopulatedDevice(PopulateOptions{.host_memory = true, .shared_slots = true});
     archive::DequeArchive saved;
     source->dev->SaveState(saved);
-    ASSERT_GT(saved.storage.size(), 64ULL * 1024ULL + 4096ULL);
+    // Sparse v2 SharedSlots save writes the 8 KiB live span (+ 4 KiB host memory region), not
+    // the full 64 KiB backing block.
+    ASSERT_GT(saved.storage.size(), 8192ULL + 4096ULL);
+    EXPECT_LT(saved.storage.size(), 64ULL * 1024ULL);
     ExpectEveryPrefixRejected(saved);
 }
 
@@ -1056,14 +1263,106 @@ TEST(GoldfishAddressSpaceTest, LoadStateRejectsBadHeader) {
                 StatusIs(absl::StatusCode::kDataLoss, HasSubstr("magic")));
 
     ParsedSnapshot bad_version = snap;
-    bad_version.version = 2U;
+    bad_version.version = 3U;
     archive::DequeArchive bad_version_ar = bad_version.ToArchive();
     EXPECT_THAT(target->dev->LoadState(bad_version_ar),
-                StatusIs(absl::StatusCode::kFailedPrecondition, HasSubstr("version 2")));
+                StatusIs(absl::StatusCode::kFailedPrecondition, HasSubstr("version 3")));
 
     archive::DequeArchive good_ar = snap.ToArchive();
     ASSERT_OK(target->dev->LoadState(good_ar));
     EXPECT_TRUE(good_ar.Empty());
+}
+
+TEST(GoldfishAddressSpaceTest, SharedSlotsSnapshotIsSparseAndLoadsLegacyV1) {
+    auto mem = std::make_unique<FakeGuestMemory>(0x10000);
+    FakeGuestMemory* mem_ptr = mem.get();
+    auto bar1_state = std::make_shared<FakeBar1State>();
+    auto bar1 = std::make_unique<FakeBar1Mapper>(bar1_state);
+    TestGoldfishGpu gpu;
+
+    GoldfishAddressSpaceDevice dev(std::move(mem), std::move(bar1), [](bool /*high*/) {}, gpu);
+
+    constexpr uint64_t kPingGpa = 0x1000;
+    const uint32_t handle = OpenSubdevice(
+            dev, *mem_ptr, kPingGpa, AddressSpaceSubdeviceType::kSharedSlotsHostMemoryAllocator);
+    ASSERT_NE(handle, 0U);
+
+    // Allocate 4 KiB inside the default 64 MiB backing block and write a pattern to it.
+    constexpr uint64_t kSpanSize = 4096ULL;
+    mem_ptr->Put(kPingGpa,
+                 AddressSpacePing{.size = kSpanSize, .metadata = kSharedSlotsCmdAllocate});
+    dev.Write(kAsRegPing, handle);
+    const auto alloc = mem_ptr->Get<AddressSpacePing>(kPingGpa);
+    ASSERT_EQ(alloc.metadata, 0ULL);
+    ASSERT_EQ(bar1_state->mappings.size(), 1U);
+    ASSERT_EQ(bar1_state->mappings.begin()->second.size, kDefaultSharedSlotsBackingSize);
+
+    auto* base = static_cast<uint8_t*>(bar1_state->mappings.begin()->second.hva);
+    const uint64_t rel = alloc.offset - bar1_state->mappings.begin()->first;
+    std::memset(base + rel, 0x5A, kSpanSize);
+
+    // Sparse v2 save must serialize only the 4 KiB live span, not the full 64 MiB block.
+    archive::DequeArchive sparse_ar;
+    dev.SaveState(sparse_ar);
+    EXPECT_LT(sparse_ar.storage.size(), 64ULL * 1024ULL);
+
+    // Restore v2 snapshot into a fresh device and verify live bytes and zeroed free tail.
+    auto restored_bar1_state = std::make_shared<FakeBar1State>();
+    TestGoldfishGpu restored_gpu;
+    GoldfishAddressSpaceDevice restored(
+            std::make_unique<FakeGuestMemory>(0x10000),
+            std::make_unique<FakeBar1Mapper>(restored_bar1_state), [](bool /*high*/) {},
+            restored_gpu);
+    ASSERT_OK(restored.LoadState(sparse_ar));
+    EXPECT_TRUE(sparse_ar.Empty());
+    ASSERT_EQ(restored_bar1_state->mappings.size(), 1U);
+    const auto* restored_base =
+            static_cast<const uint8_t*>(restored_bar1_state->mappings.begin()->second.hva);
+    EXPECT_EQ(restored_base[rel], 0x5AU);
+    EXPECT_EQ(restored_base[rel + kSpanSize - 1U], 0x5AU);
+    EXPECT_EQ(restored_base[rel + kSpanSize], 0U);
+
+    // Freeing the span retains an empty 64 MiB block; saving it must write 0 payload bytes.
+    mem_ptr->Put(kPingGpa,
+                 AddressSpacePing{.offset = alloc.offset, .metadata = kSharedSlotsCmdUnallocate});
+    dev.Write(kAsRegPing, handle);
+    ASSERT_EQ(mem_ptr->Get<AddressSpacePing>(kPingGpa).metadata, 0ULL);
+    ASSERT_EQ(bar1_state->mappings.size(), 1U);
+
+    archive::DequeArchive empty_block_ar;
+    dev.SaveState(empty_block_ar);
+    EXPECT_LT(empty_block_ar.storage.size(), 4096U);
+    ASSERT_OK(restored.LoadState(empty_block_ar));
+    EXPECT_TRUE(empty_block_ar.Empty());
+    EXPECT_EQ(restored_bar1_state->mappings.size(), 1U);
+
+    // Verify backward-compatible load of a legacy v1 snapshot (full block payload before spans).
+    auto v1_source = MakePopulatedDevice(PopulateOptions{.shared_slots = true});
+    ParsedSnapshot v1_snap = ParsedSnapshot::FromDevice(*v1_source->dev);
+    ASSERT_EQ(v1_snap.blocks.size(), 1U);
+    ASSERT_FALSE(v1_snap.blocks[0].spans.empty());
+    ASSERT_FALSE(v1_snap.blocks[0].spans[0].bytes.empty());
+    std::fill(v1_snap.blocks[0].spans[0].bytes.begin(), v1_snap.blocks[0].spans[0].bytes.end(),
+              0xA5U);
+    v1_snap.version = 1U;
+    v1_snap.blocks[0].bytes.assign(static_cast<size_t>(v1_snap.blocks[0].size), 0U);
+    for (const auto& sp : v1_snap.blocks[0].spans) {
+        if (!sp.free && !sp.bytes.empty()) {
+            std::memcpy(v1_snap.blocks[0].bytes.data() + sp.rel_off, sp.bytes.data(),
+                        sp.bytes.size());
+        }
+    }
+    archive::DequeArchive v1_ar = v1_snap.ToArchive();
+    auto v1_target = MakePopulatedDevice(PopulateOptions{});
+    ASSERT_OK(v1_target->dev->LoadState(v1_ar));
+    EXPECT_TRUE(v1_ar.Empty());
+    ASSERT_EQ(v1_target->bar1_state->mappings.size(), 1U);
+    const auto* v1_hva =
+            static_cast<const uint8_t*>(v1_target->bar1_state->mappings.begin()->second.hva);
+    EXPECT_EQ(std::memcmp(v1_hva + v1_snap.blocks[0].spans[0].rel_off,
+                          v1_snap.blocks[0].spans[0].bytes.data(),
+                          v1_snap.blocks[0].spans[0].bytes.size()),
+              0);
 }
 
 // A host-owned block (ASG ring+buffer, SharedSlots backing) must be restored exactly onto the
@@ -1083,11 +1382,11 @@ TEST(GoldfishAddressSpaceTest, LoadStateRejectsHostBlocksThatAreNotHostRegions) 
     ParsedSnapshot bad_asg = snap;
     bad_asg.handles[0].asg_bar_offset = 0ULL;
     archive::DequeArchive ar = bad_asg.ToArchive();
-    EXPECT_THAT(target->dev->LoadState(ar),
-                StatusIs(absl::StatusCode::kDataLoss,
-                         HasSubstr("asg bar_offset 0 size " +
-                                   std::to_string(kAsgTotalAllocationSize) +
-                                   " is not a host region")));
+    EXPECT_THAT(
+            target->dev->LoadState(ar),
+            StatusIs(absl::StatusCode::kDataLoss,
+                     HasSubstr("asg bar_offset 0 size " + std::to_string(kAsgTotalAllocationSize) +
+                               " is not a host region")));
     // Rejected before the GPU was asked for a blob, and the device is back in reset state.
     EXPECT_EQ(target->gpu.destroy_asg_calls, 0);
     EXPECT_TRUE(target->bar1_state->mappings.empty());
@@ -2452,7 +2751,7 @@ TEST(GoldfishAddressSpaceTest, SharedSlotsTopDownOffsetAbovePhysBaseWritesCorrec
     FakeGuestMemory* mem_ptr = mem.get();
     auto bar1_state = std::make_shared<FakeBar1State>();
     // Configure guest_phys_base (256 MiB) < bar1_size (1 GiB) so top-down SharedSlots
-    // BAR-relative offsets (~1 GiB - 64 KiB) are numerically >= bar1_phys_base.
+    // BAR-relative offsets (~1 GiB - 64 MiB) are numerically >= bar1_phys_base.
     bar1_state->bar1_size = 1ULL << 30;
     bar1_state->guest_phys_base = 256ULL << 20;
     auto bar1 = std::make_unique<FakeBar1Mapper>(bar1_state);
@@ -2765,6 +3064,217 @@ TEST(GoldfishAddressSpaceTest,
     dev.Write(kAsRegPing, handle);
     EXPECT_EQ(mem_ptr->Get<AddressSpacePing>(kPingGpa).metadata, 0ULL);
     EXPECT_TRUE(bar1_state->mappings.contains(block_offset + 32768ULL));
+}
+
+TEST(GoldfishAddressSpaceTest,
+     DeallocateBlockRunsCallbacksBeforeBar1SweepAllowingImmediateGpaReuse) {
+    auto mem = std::make_unique<FakeGuestMemory>(0x10000);
+    auto bar1_state = std::make_shared<FakeBar1State>();
+    auto bar1 = std::make_unique<FakeBar1Mapper>(bar1_state);
+    TestGoldfishGpu gpu;
+
+    GoldfishAddressSpaceDevice dev(std::move(mem), std::move(bar1), [](bool /*high*/) {}, gpu);
+
+    dev.Write(kAsRegBlockSizeLow, 0x4000);
+    dev.Write(kAsRegBlockSizeHigh, 0);
+    dev.Write(kAsRegCommand, kAsCmdAllocateBlock);
+    ASSERT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+    const uint64_t offset1 = (static_cast<uint64_t>(dev.Read(kAsRegBlockOffsetHigh)) << 32) |
+                             dev.Read(kAsRegBlockOffsetLow);
+    const uint64_t gpa1 = bar1_state->guest_phys_base + offset1;
+
+    alignas(4096) uint8_t host_buf1[16384]{};
+    alignas(4096) uint8_t host_buf2[16384]{};
+    ASSERT_TRUE(gpu.map_user_memory_cb(gpa1, host_buf1, sizeof(host_buf1)));
+
+    // Simulate VkDecoderGlobalState's DirectMapState: callback must run on
+    // kAsCmdDeallocateBlock BEFORE UnmapUserMappingsInRange erases the BAR 1
+    // mapping, so unmap_user_memory_cb succeeds cleanly and retires the GPA for
+    // immediate reuse before late vkFreeMemory runs.
+    struct DirectMapSim {
+        TestGoldfishGpu* gpu;
+        uint64_t size;
+        std::atomic<bool> retired{false};
+        bool unmap_succeeded = false;
+        int callback_runs = 0;
+    } sim{&gpu, sizeof(host_buf1)};
+
+    gpu.dealloc_callbacks.Register(&sim, gpa1, [](void* raw, uint64_t gpa) {
+        auto* s = static_cast<DirectMapSim*>(raw);
+        ++s->callback_runs;
+        s->unmap_succeeded = s->gpu->unmap_user_memory_cb(gpa, s->size);
+        s->retired.store(true, std::memory_order_release);
+    });
+
+    bar1_state->RunUnderBql([&]() {
+        dev.Write(kAsRegBlockOffsetLow, static_cast<uint32_t>(offset1));
+        dev.Write(kAsRegBlockOffsetHigh, static_cast<uint32_t>(offset1 >> 32));
+        dev.Write(kAsRegCommand, kAsCmdDeallocateBlock);
+        ASSERT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+    });
+
+    EXPECT_EQ(sim.callback_runs, 1);
+    EXPECT_TRUE(sim.unmap_succeeded);
+    EXPECT_TRUE(sim.retired.load(std::memory_order_acquire));
+    EXPECT_EQ(gpu.resolve_dma_cb(gpa1), nullptr);
+
+    // First-fit Bar1Allocator immediately re-issues offset1; because the first
+    // mapping's callback already retired, mapping host_buf2 at the reused GPA
+    // succeeds cleanly.
+    dev.Write(kAsRegBlockSizeLow, 0x4000);
+    dev.Write(kAsRegBlockSizeHigh, 0);
+    dev.Write(kAsRegCommand, kAsCmdAllocateBlock);
+    ASSERT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+    const uint64_t offset2 = (static_cast<uint64_t>(dev.Read(kAsRegBlockOffsetHigh)) << 32) |
+                             dev.Read(kAsRegBlockOffsetLow);
+    EXPECT_EQ(offset2, offset1);
+    const uint64_t gpa2 = bar1_state->guest_phys_base + offset2;
+    ASSERT_TRUE(gpu.map_user_memory_cb(gpa2, host_buf2, sizeof(host_buf2)));
+    EXPECT_EQ(gpu.resolve_dma_cb(gpa2), host_buf2);
+
+    // Late vkFreeMemory on the first allocation calls Run(gpa1) which is now a
+    // one-shot no-op and does NOT disturb host_buf2's BAR 1 mapping!
+    gpu.dealloc_callbacks.Run(gpa1);
+    EXPECT_EQ(sim.callback_runs, 1);
+    EXPECT_EQ(gpu.resolve_dma_cb(gpa2), host_buf2);
+}
+
+TEST(GoldfishAddressSpaceTest, ResetAndDestructorDrainDeallocationCallbacksWhileUnmapIsActive) {
+    auto bar1_state = std::make_shared<FakeBar1State>();
+    TestGoldfishGpu gpu;
+    alignas(4096) uint8_t host_buf[16384]{};
+
+    struct DrainRecord {
+        TestGoldfishGpu* gpu;
+        uint64_t size;
+        int runs = 0;
+        int clean_unmaps = 0;
+    } rec{&gpu, sizeof(host_buf)};
+
+    {
+        auto mem = std::make_unique<FakeGuestMemory>(0x10000);
+        auto bar1 = std::make_unique<FakeBar1Mapper>(bar1_state);
+        GoldfishAddressSpaceDevice dev(std::move(mem), std::move(bar1), [](bool /*high*/) {}, gpu);
+
+        // 1. Reset() drains pending callbacks while unmap_user_memory_cb is active.
+        dev.Write(kAsRegBlockSizeLow, 0x4000);
+        dev.Write(kAsRegBlockSizeHigh, 0);
+        dev.Write(kAsRegCommand, kAsCmdAllocateBlock);
+        const uint64_t gpa_reset = bar1_state->guest_phys_base;
+        ASSERT_TRUE(gpu.map_user_memory_cb(gpa_reset, host_buf, sizeof(host_buf)));
+        auto* ctx1 = new DrainRecord*(&rec);
+        gpu.dealloc_callbacks.Register(ctx1, gpa_reset, [](void* raw, uint64_t gpa) {
+            std::unique_ptr<DrainRecord*> owned(static_cast<DrainRecord**>(raw));
+            DrainRecord* r = *owned;
+            ++r->runs;
+            if (r->gpu->unmap_user_memory_cb(gpa, r->size)) {
+                ++r->clean_unmaps;
+            }
+        });
+
+        bar1_state->RunUnderBql([&]() { dev.Reset(); });
+        EXPECT_EQ(rec.runs, 1);
+        EXPECT_EQ(rec.clean_unmaps, 1);
+        EXPECT_EQ(gpu.dealloc_callbacks.PendingGpaCount(), 0U);
+
+        // 2. ~GoldfishAddressSpaceDevice() drains pending callbacks BEFORE
+        // disconnecting user_memory_link_ / unmap_user_memory_cb.
+        dev.Write(kAsRegBlockSizeLow, 0x4000);
+        dev.Write(kAsRegBlockSizeHigh, 0);
+        dev.Write(kAsRegCommand, kAsCmdAllocateBlock);
+        const uint64_t gpa_dtor = bar1_state->guest_phys_base;
+        ASSERT_TRUE(gpu.map_user_memory_cb(gpa_dtor, host_buf, sizeof(host_buf)));
+        auto* ctx2 = new DrainRecord*(&rec);
+        gpu.dealloc_callbacks.Register(ctx2, gpa_dtor, [](void* raw, uint64_t gpa) {
+            std::unique_ptr<DrainRecord*> owned(static_cast<DrainRecord**>(raw));
+            DrainRecord* r = *owned;
+            ++r->runs;
+            if (r->gpu->unmap_user_memory_cb(gpa, r->size)) {
+                ++r->clean_unmaps;
+            }
+        });
+    }
+
+    EXPECT_EQ(rec.runs, 2);
+    EXPECT_EQ(rec.clean_unmaps, 2);
+    EXPECT_EQ(gpu.dealloc_callbacks.PendingGpaCount(), 0U);
+}
+
+TEST(GoldfishAddressSpaceTest, ConcurrentDeallocateBlockAndRenderThreadFreeNeverDeadlock) {
+    auto mem = std::make_unique<FakeGuestMemory>(0x10000);
+    auto bar1_state = std::make_shared<FakeBar1State>();
+    auto bar1 = std::make_unique<FakeBar1Mapper>(bar1_state);
+    TestGoldfishGpu gpu;
+    GoldfishAddressSpaceDevice dev(std::move(mem), std::move(bar1), [](bool /*high*/) {}, gpu);
+
+    alignas(4096) uint8_t host_buf[4096]{};
+    constexpr int kIterations = 200;
+    std::atomic<int> callbacks_executed{0};
+
+    struct SharedSlot {
+        TestGoldfishGpu* gpu;
+        std::atomic<int>* counter;
+        std::atomic<uint8_t> unmap_state{0};  // 0 = mapped, 1 = unmapped
+    };
+
+    for (int iter = 0; iter < kIterations; ++iter) {
+        uint64_t offset = 0;
+        uint64_t gpa = 0;
+        auto slot = std::make_shared<SharedSlot>();
+        slot->gpu = &gpu;
+        slot->counter = &callbacks_executed;
+
+        bar1_state->RunUnderBql([&]() {
+            dev.Write(kAsRegBlockSizeLow, sizeof(host_buf));
+            dev.Write(kAsRegBlockSizeHigh, 0);
+            dev.Write(kAsRegCommand, kAsCmdAllocateBlock);
+            ASSERT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+            offset = (static_cast<uint64_t>(dev.Read(kAsRegBlockOffsetHigh)) << 32) |
+                     dev.Read(kAsRegBlockOffsetLow);
+            gpa = bar1_state->guest_phys_base + offset;
+        });
+
+        ASSERT_TRUE(gpu.map_user_memory_cb(gpa, host_buf, sizeof(host_buf)));
+        auto* cb_ctx = new std::shared_ptr<SharedSlot>(slot);
+        gpu.dealloc_callbacks.Register(cb_ctx, gpa, [](void* raw, uint64_t cb_gpa) {
+            std::unique_ptr<std::shared_ptr<SharedSlot>> ptr(
+                    static_cast<std::shared_ptr<SharedSlot>*>(raw));
+            SharedSlot& s = **ptr;
+            uint8_t expected = 0;
+            if (s.unmap_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+                (void)s.gpu->unmap_user_memory_cb(cb_gpa, 4096);
+            }
+            s.counter->fetch_add(1, std::memory_order_relaxed);
+        });
+
+        std::atomic<bool> start{false};
+        std::thread render_free([&]() {
+            while (!start.load(std::memory_order_acquire)) {
+            }
+            gpu.dealloc_callbacks.Run(gpa);
+            uint8_t expected = 0;
+            if (slot->unmap_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+                (void)gpu.unmap_user_memory_cb(gpa, sizeof(host_buf));
+            }
+        });
+        std::thread vcpu_dealloc([&]() {
+            while (!start.load(std::memory_order_acquire)) {
+            }
+            bar1_state->RunUnderBql([&]() {
+                dev.Write(kAsRegBlockOffsetLow, static_cast<uint32_t>(offset));
+                dev.Write(kAsRegBlockOffsetHigh, static_cast<uint32_t>(offset >> 32));
+                dev.Write(kAsRegCommand, kAsCmdDeallocateBlock);
+                EXPECT_EQ(dev.Read(kAsRegStatus), kAsStatusOk);
+            });
+        });
+
+        start.store(true, std::memory_order_release);
+        render_free.join();
+        vcpu_dealloc.join();
+    }
+
+    EXPECT_EQ(callbacks_executed.load(std::memory_order_relaxed), kIterations);
+    EXPECT_EQ(gpu.dealloc_callbacks.PendingGpaCount(), 0U);
 }
 
 }  // namespace

@@ -29,6 +29,7 @@
 
 #include "android/base/bazel_info.h"
 #include "android/base/system.h"
+#include "android/base/testing/test_temp_dir.h"
 #include "goldfish/file/file.h"
 #include "goldfish/file/file_atomic.h"
 #include "goldfish/gvk/instance_dispatch.h"
@@ -114,10 +115,8 @@ TEST(SystemMetaLoaderTest, LoadsFromJsonManifestInNonAsciiDirectory) {
     const std::filesystem::path icd_path = GetFakeIcdPath();
     ASSERT_TRUE(android::base::file::exists(icd_path)) << icd_path;
 
-    const std::filesystem::path unicode_dir =
-            std::filesystem::path(testing::TempDir()) / "gvk_icd_测试_🚀_é";
-    (void)android::base::file::rm_recursive(unicode_dir);
-    ASSERT_TRUE(android::base::file::mkdir_recursive(unicode_dir, 0755U).ok());
+    android::base::TestTempDir unicode_scoped_dir("gvk_icd_测试_🚀_é");
+    const std::filesystem::path unicode_dir = unicode_scoped_dir.Path();
 
     const std::string unicode_lib_name = "icd_测试_🚀_é" + icd_path.extension().string();
     const std::filesystem::path copied_lib = unicode_dir / unicode_lib_name;
@@ -156,14 +155,11 @@ TEST(SystemMetaLoaderTest, LoadsFromJsonManifestInNonAsciiDirectory) {
     instance.reset();
     loader.reset();
     probe_lib = os::DynamicLibrary();
-    (void)android::base::file::rm_recursive(unicode_dir);
 }
 
 TEST(SystemMetaLoaderTest, ReturnsNullOnInvalidIcdOrFailedNegotiation) {
-    const std::filesystem::path temp_dir =
-            std::filesystem::path(testing::TempDir()) / "gvk_icd_invalid";
-    (void)android::base::file::rm_recursive(temp_dir);
-    ASSERT_TRUE(android::base::file::mkdir_recursive(temp_dir, 0755).ok());
+    android::base::TestTempDir scoped_temp_dir("gvk_icd_invalid");
+    const std::filesystem::path temp_dir = scoped_temp_dir.Path();
 
     {
         absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
@@ -247,8 +243,6 @@ TEST(SystemMetaLoaderTest, ReturnsNullOnInvalidIcdOrFailedNegotiation) {
         EXPECT_EQ(SystemMetaLoader::getFromIcd(icd_path), nullptr);
         reset_fn(VK_SUCCESS);
     }
-
-    (void)android::base::file::rm_recursive(temp_dir);
 }
 
 }  // namespace

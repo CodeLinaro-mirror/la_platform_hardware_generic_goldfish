@@ -12,6 +12,7 @@ proto_library(
 
 cc_proto_library(
     name = "vehicle_hal_cc_proto",
+    visibility = ["//emulator/plugin/grpc/services:__pkg__"],
     deps = [":vehicle_hal_proto"],
 )
 
@@ -23,10 +24,12 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":vehicle_hal_cc_proto",
+        "//emulator/libs/archive",
         "//emulator/plugin/avd_universe:vehicle",
         "//emulator/plugin/hal/connector:connector_registry",
         "//emulator/plugin/hal/connector:qemud",
         "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/strings",
         "@aemu//protos/services/incubating/car:vehicle_service_cc_proto",
     ],
@@ -39,8 +42,11 @@ cc_test(
     deps = [
         ":vehicle",
         ":vehicle_hal_cc_proto",
+        "//emulator/libs/archive:DequeArchive",
         "//emulator/libs/async:async_testing",
+        "//emulator/libs/eventing",
         "//emulator/libs/test:googletest_main",
+        "//emulator/plugin/avd_universe:vehicle",
         "//emulator/plugin/hal/connector:qemud",
         "//emulator/plugin/hal/connector:test-helpers",
         "//emulator/plugin/hal/plug:fake_vsock",

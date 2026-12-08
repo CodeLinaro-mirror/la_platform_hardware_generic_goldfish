@@ -59,7 +59,8 @@ class LegacyConsoleBridge : public LineCommandHandler {
      */
     LegacyConsoleBridge(int port, std::filesystem::path token_path,
                         goldfish::metrics::MetricsReporter& metrics_reporter,
-                        ConsoleContext::ClientProvider client_provider = {});
+                        ConsoleContext::ClientProvider client_provider,
+                        std::filesystem::path discovery_directory);
 
     ~LegacyConsoleBridge() override;
 
@@ -81,6 +82,7 @@ class LegacyConsoleBridge : public LineCommandHandler {
     std::filesystem::path token_path_;
     goldfish::metrics::MetricsReporter& metrics_reporter_;
     ConsoleContext::ClientProvider client_provider_;
+    std::filesystem::path discovery_directory_;
     std::unique_ptr<CommandRegistry> registry_;
 
     mutable absl::Mutex client_mutex_;

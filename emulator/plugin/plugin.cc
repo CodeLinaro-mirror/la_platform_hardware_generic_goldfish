@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <cstring>
+#include <memory>
 #include <string>
 
 #include "absl/base/log_severity.h"
@@ -280,13 +281,9 @@ extern "C" void GF_STARTUP_FUNC(int argc, char** argv) {
     VLOG(1) << "Goldfish plugin version: " << goldfish::version::GetEmulatorFullVersion();
     // The plugin crash system should never try to upload - that should only be
     // done by the launcher.
-    if (auto crash_config = android::crashreport::CrashSystem::Config::FromEnv(
+    if (const auto status = android::crashreport::StartCrashHandlerFromEnv(
                 android::crashreport::ProcessType::kQemu);
-        !crash_config.ok()) {
-        LOG(WARNING) << "Failed to resolve crashreporting config: "
-                     << crash_config.status().message();
-    } else if (auto status = android::crashreport::CrashSystem::Get().Initialize(*crash_config);
-               !status.ok()) {
+        !status.ok()) {
         LOG(WARNING) << "Failed to initialize crashreporting: " << status.message();
     }
 

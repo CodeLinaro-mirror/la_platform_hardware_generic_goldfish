@@ -41,6 +41,7 @@ std::mutex ScenesManager::mScenesLock;
 std::vector<std::unique_ptr<Scene>> ScenesManager::mScenes;
 std::vector<std::filesystem::path> ScenesManager::mResourceSearchPaths;
 std::filesystem::path ScenesManager::mVulkanBasePath;
+std::filesystem::path ScenesManager::mTempDir;
 
 std::mutex ScenesManager::mViewsLock;
 std::vector<std::unique_ptr<RendererView>> ScenesManager::mViews;
@@ -53,6 +54,11 @@ void ScenesManager::setSearchPaths(const std::vector<std::filesystem::path>& res
 void ScenesManager::setVulkanBasePath(const std::filesystem::path& vulkanBasePath) {
     std::lock_guard<std::mutex> lock(mScenesLock);
     mVulkanBasePath = vulkanBasePath;
+}
+
+void ScenesManager::setTempDir(const std::filesystem::path& tempDir) {
+    std::lock_guard<std::mutex> lock(mScenesLock);
+    mTempDir = tempDir;
 }
 
 bool ScenesManager::configArgumentFileExists(const SceneConfig& config) {
@@ -69,7 +75,18 @@ Scene* ScenesManager::createScene(const SceneConfig& config) {
     dinfo("Initializing a scene with mode: %s, argument: %s",
           SceneConfig::modeToString(config.mSceneMode), config.mArgument.c_str());
 
-    std::unique_ptr<Scene> scene = Scene::create(config, mResourceSearchPaths, mVulkanBasePath);
+    std::vector<std::filesystem::path> resourceSearchPaths;
+    std::filesystem::path vulkanBasePath;
+    std::filesystem::path tempDir;
+    {
+        std::lock_guard<std::mutex> lock(mScenesLock);
+        resourceSearchPaths = mResourceSearchPaths;
+        vulkanBasePath = mVulkanBasePath;
+        tempDir = mTempDir;
+    }
+
+    std::unique_ptr<Scene> scene =
+            Scene::create(config, resourceSearchPaths, vulkanBasePath, tempDir);
     if (!scene) {
         derror("%s: scene failed to load", __func__);
         return nullptr;
@@ -258,18 +275,21 @@ using android::ver::Scene;
 using android::ver::ScenesManager;
 
 bool ver_initialize(const std::vector<std::filesystem::path>& resourceBasePaths,
-                    const std::filesystem::path& vulkanBasePath) {
+                    const std::filesystem::path& vulkanBasePath,
+                    const std::filesystem::path& tempDir) {
     dprint("%s: Setting search paths with %d entries", __func__,
            static_cast<int>(resourceBasePaths.size()));
     ScenesManager::setSearchPaths(resourceBasePaths);
     ScenesManager::setVulkanBasePath(vulkanBasePath);
+    ScenesManager::setTempDir(tempDir);
     return true;
 }
 
 bool ver_initialize(const std::vector<std::filesystem::path>& resourceBasePaths,
                     const void* /*eglDispatch*/, const void* /*gles2Dispatch*/,
-                    const std::filesystem::path& vulkanBasePath) {
-    return ver_initialize(resourceBasePaths, vulkanBasePath);
+                    const std::filesystem::path& vulkanBasePath,
+                    const std::filesystem::path& tempDir) {
+    return ver_initialize(resourceBasePaths, vulkanBasePath, tempDir);
 }
 
 bool ver_scene_config_file_exists(const VerSceneConfig& config) {

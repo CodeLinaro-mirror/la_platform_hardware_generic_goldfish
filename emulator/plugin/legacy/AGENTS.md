@@ -2,7 +2,7 @@
 
 **Namespace:** `goldfish::legacy`
 
-MMIO/PCI devices and bridges for API <= 36 guests (`goldfish_pipe`, `goldfish_address_space`, `goldfish_sync`, `goldfish_events`, `adb_pipe`, `logcat_pipe`, `goldfish_gpu`, and shared `common` interfaces/fakes). Package map: [ARCHITECTURE.md](ARCHITECTURE.md). For `GoldfishGpu` internals (transport verbs, 7-step snapshot phase machine, and lock nesting), read [goldfish_gpu/ARCHITECTURE.md](goldfish_gpu/ARCHITECTURE.md).
+MMIO/PCI devices and bridges for API <= 36 guests (`goldfish_pipe`, `goldfish_address_space`, `goldfish_sync`, `goldfish_events`, `adb_pipe`, `logcat_pipe`, `modem`, `system_pipes`, `goldfish_gpu`, and shared `common` interfaces/fakes). Package map: [ARCHITECTURE.md](ARCHITECTURE.md). For `GoldfishGpu` internals (transport verbs, 7-step snapshot phase machine, and lock nesting), read [goldfish_gpu/ARCHITECTURE.md](goldfish_gpu/ARCHITECTURE.md).
 
 ---
 
@@ -27,7 +27,7 @@ Each `IMmioDevice`-based hardware device (`goldfish_pipe`, `goldfish_address_spa
 1. **Batch BAR 1 `MemoryRegion` updates inside QEMU transactions:** In `goldfish_address_space_low_level.c`, every stopped-VM multi-subregion update (`goldfish_as_unmap_all_subregions`, `goldfish_address_space_exit`, `goldfish_address_space_reset_hold`, `goldfish_address_space_vmstate_get`) must wrap map/unmap loops in `memory_region_transaction_begin()` / `memory_region_transaction_commit()`. Updating subregions outside a transaction triggers O(N) FlatView rebuilds and hypervisor memslot churn.
 2. **Never hold `GoldfishPipeDevice::mu_` across `OnClose()`, service calls, or GPU calls:** In `goldfish_pipe.cc`, move closed or reset `PipeSlot` handlers into a local container under `mu_`, unlock `mu_`, then invoke `handler->OnClose()` (and run `ExecutePipeCommand` service/GPU operations outside `mu_`). Holding `mu_` across callbacks causes lock-order inversion or re-entrant deadlock when a plug signals wake flags back into `GoldfishPipeDevice`.
 3. **Never block under the BQL in `GoldfishGpu` paths:** `CloseAsg()` runs under the BQL (including `call_rcu`) and must offload render-thread joins to `asg_destroy_loop_` (or retire entries while quiesced); `WriteOpenglesPipe()` must stay non-blocking (`UNAVAILABLE` on full channel). `FrameBuffer::Impl::m_lock` ranks above the BQL — see [goldfish_gpu/ARCHITECTURE.md](goldfish_gpu/ARCHITECTURE.md).
-4. **`AdbQemudService` loop affinity:** All state-machine mutations (`RegisterWaitingPipe`, `UnregisterPipe`, `OnHostConnection`, `EnsureListeningOnClientLoop`, `ShutdownOnClientLoop`) run on `client_loop_`.
+4. **`AdbQemudService` & `GsmPipePlug` loop affinity:** All state-machine mutations (`AdbQemudService`: `RegisterWaitingPipe`, `UnregisterPipe`, `OnHostConnection`, `EnsureListeningOnClientLoop`, `ShutdownOnClientLoop`; `GsmPipePlug`: `OnConnect`, `OnReceive`, `OnClose`, and unsolicited delivery) run on `client_loop_`. `LegacyModem::mu_` is a leaf lock and is never held while invoking an unsolicited output sink.
 5. **`goldfish_events` lock-free fallback:** Display 0 touch and keyboard dispatch call `goldfish_events_is_active()` / `goldfish_events_send()` without QEMU locks for API 24–28 guests; preserve lock-free hook semantics.
 
 ---
@@ -52,11 +52,15 @@ bazel test --config=asan --test_output=errors @goldfish//emulator/plugin/legacy/
 bazel test --config=tsan --test_output=errors @goldfish//emulator/plugin/legacy/goldfish_gpu/transport:asg_blob_table_test \
   @goldfish//emulator/plugin/legacy/goldfish_gpu/transport:opengles_pipe_table_test \
   @goldfish//emulator/plugin/legacy/adb_pipe:adb_qemud_pipe_plug_test \
-  @goldfish//emulator/plugin/legacy/logcat_pipe:logcat_pipe_plug_test
+  @goldfish//emulator/plugin/legacy/logcat_pipe:logcat_pipe_plug_test \
+  @goldfish//emulator/plugin/legacy/modem:modem_test \
+  @goldfish//emulator/plugin/legacy/system_pipes:system_pipes_test
 bazel test --config=tidy @goldfish//emulator/plugin/legacy/goldfish_pipe:tidy \
   @goldfish//emulator/plugin/legacy/goldfish_address_space:tidy \
   @goldfish//emulator/plugin/legacy/adb_pipe:tidy \
   @goldfish//emulator/plugin/legacy/logcat_pipe:tidy \
+  @goldfish//emulator/plugin/legacy/modem:tidy \
+  @goldfish//emulator/plugin/legacy/system_pipes:tidy \
   @goldfish//emulator/plugin/legacy/goldfish_events:tidy
 bazel build -c opt @goldfish//emulator/plugin/legacy/goldfish_pipe:goldfish_pipe_perf
 ```

@@ -49,6 +49,11 @@ absl::flat_hash_map<std::string, std::string> BuildBootPropertiesMap(
         // Legacy guests (API <= 26) read ro.opengles.version from qemud
         // boot-properties rather than kernel cmdline; modern qemu-props ignores it.
         {"ro.opengles.version"s, absl::StrCat(opengles_version)},
+        // qemu-props sets this unprefixed; WindowManager's DisplayPolicy uses it to override
+        // config_showNavigationBar for the default display. "0" (no hardware Back/Home keys)
+        // gives the device a navigation bar, so SystemUI creates the taskbar/navigation bar and
+        // its back gesture handler. The classic emulator sends the same property.
+        {"qemu.hw.mainkeys"s, avd_props.hw_config.hw_mainKeys ? "1"s : "0"s},
     };
     if (avd_props.hw_config.vm_heapSize.MiB() > 0) {
         // Legacy guests (API <= 27) read dalvik.vm.heapsize from qemud

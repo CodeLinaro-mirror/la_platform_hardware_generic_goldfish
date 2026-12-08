@@ -16,6 +16,7 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <utility>
 
 #ifdef _WIN32
 #include <crtdbg.h>
@@ -79,8 +80,7 @@ absl::Status RaiseFileDescriptorLimit(uint64_t min_open_files) {
     if (target <= limit.rlim_cur) {
         return absl::OkStatus();
     }
-    const rlim_t previous = limit.rlim_cur;
-    limit.rlim_cur = target;
+    const rlim_t previous = std::exchange(limit.rlim_cur, target);
     if (::setrlimit(RLIMIT_NOFILE, &limit) != 0) {
         const int err = errno;
         return absl::ErrnoToStatus(

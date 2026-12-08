@@ -136,7 +136,6 @@ cc_library(
         "//emulator/launcher/cmdline",
         "//emulator/libs/async:uv_to_absl",
         "//emulator/libs/config_dirs",
-        "//emulator/libs/discovery:emulator_advertisement",
         "//emulator/libs/file",
         "//emulator/libs/file:private_dir",
         "//emulator/libs/system",
@@ -200,7 +199,7 @@ cc_library(
 
 cc_test(
     name = "avd_test",
-    size = "small",
+    size = "medium",
     srcs = ["avd_test.cc"],
     deps = [
         ":avd",
@@ -277,6 +276,7 @@ cc_library(
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
     ],
 )
 
@@ -300,6 +300,7 @@ cc_test(
         "//emulator/libs/hardware_config:device_type",
         "//emulator/libs/metrics:fake_metrics_writer",
         "//emulator/libs/metrics:metrics_reporter",
+        "//emulator/libs/metrics:metrics_uuid",
         "//emulator/libs/metrics:studio_stats_wrapper",
         "//emulator/libs/status_macros:status_matcher_macros",
         "//emulator/libs/storage",
@@ -326,6 +327,8 @@ cc_library(
         "//emulator/libs/system",
         "@abseil-cpp//absl/functional:function_ref",
         "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
     ],
 )
 
@@ -1075,6 +1078,7 @@ cc_library(
         "//emulator/modem_simulator",
         "//emulator/telnet:legacy_console_controller",
         "//emulator/tools:aemu_version",
+        "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
@@ -1107,6 +1111,7 @@ cc_test(
         "//emulator/libs/file:file_lock",
         "//emulator/libs/fsimage:qcow2",
         "//emulator/libs/host-common",
+        "//emulator/libs/metrics:metrics_uuid",
         "//emulator/libs/metrics:studio_file_metrics_writer",
         "//emulator/libs/process:terminate_self",
         "//emulator/libs/status_macros:status_matcher_macros",
@@ -1171,6 +1176,7 @@ cc_library(
         "//emulator/libs/update_check",
         "//emulator/tools:aemu_version",
         "@abseil-cpp//absl/cleanup",
+        "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/debugging:failure_signal_handler",
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/status",
@@ -1196,7 +1202,6 @@ cc_test(
         "@abseil-cpp//absl/base:log_severity",
         "@abseil-cpp//absl/cleanup",
         "@abseil-cpp//absl/log:globals",
-        "@abseil-cpp//absl/log:scoped_mock_log",
         "@abseil-cpp//absl/status:status_matchers",
         "@abseil-cpp//absl/strings",
     ],
@@ -1507,6 +1512,7 @@ clang_tidy_test(
         ":trampoline",
         "//emulator/launcher/cmdline",
         "//emulator/launcher/launch_qemu:gpu_device",
+        "//emulator/launcher/launch_qemu:snapshot_device",
     ],
     tidy_config_file = "//:clang_tidy_config",
 )

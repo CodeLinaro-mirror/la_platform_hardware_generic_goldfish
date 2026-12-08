@@ -17,13 +17,14 @@
 #include <gtest/gtest.h>
 
 #include <fstream>
+#include <iostream>
+#include <sstream>
 
-#include "absl/base/log_severity.h"
-#include "absl/log/scoped_mock_log.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
 #include "gmock/gmock.h"
 
+#include "android/base/studio_log_sink.h"
 #include "android/base/testing/test_temp_dir.h"
 #include "android/cmdline_definitions.h"
 #include "android/status/status_matcher_macros.h"
@@ -47,8 +48,12 @@ using ::testing::ReturnRef;
 
 class SnapshotDeviceTest : public ::testing::Test {
   protected:
+    void SetUp() override { ::android::base::SetStudioLogStreamForTesting(&studio_log_); }
+
+    void TearDown() override { ::android::base::SetStudioLogStreamForTesting(&std::cout); }
+
     void WriteSnapshotVersion(int version, const char* name = "default_boot") {
-        const fs::path snapshot_dir = temp_dir_.Path() / "snapshots" / name;
+        const fs::path snapshot_dir = content() / "snapshots" / name;
         ASSERT_OK(base::file::mkdir_recursive(snapshot_dir, 0755));
         std::ofstream ofs(snapshot_dir / "version.txt");
         ofs << version;
@@ -80,6 +85,7 @@ class SnapshotDeviceTest : public ::testing::Test {
     TestTempDir temp_dir_{"snapshot_device_test"};
     HardwareConfig hw_{};
     fs::path content_;
+    std::ostringstream studio_log_;
 };
 
 TEST_F(SnapshotDeviceTest, ColdBootWhenSnapshotVersionMissing) {
@@ -92,6 +98,7 @@ TEST_F(SnapshotDeviceTest, ColdBootWhenSnapshotVersionMissing) {
     EXPECT_EQ(dev.load_status(), SnapshotDevice::LoadStatus::kSkippedOldSnapshot);
     EXPECT_EQ(dev.save_status(), SnapshotDevice::SaveStatus::kSaving);
     EXPECT_TRUE(dev.is_enabled());
+    EXPECT_THAT(studio_log_.str(), IsEmpty());
     EXPECT_THAT(dev.getQemuParameters(emu.config()),
                 ElementsAreArray(WithVmState({"-savevm", "default_boot"})));
 }
@@ -108,6 +115,7 @@ TEST_F(SnapshotDeviceTest, WarmBootWhenSnapshotVersionMatches) {
     EXPECT_EQ(dev.load_status(), SnapshotDevice::LoadStatus::kLoading);
     EXPECT_EQ(dev.save_status(), SnapshotDevice::SaveStatus::kSaving);
     EXPECT_TRUE(dev.is_enabled());
+    EXPECT_THAT(studio_log_.str(), IsEmpty());
     EXPECT_THAT(
             dev.getQemuParameters(emu.config()),
             ElementsAreArray(WithVmState({"-loadvm", "default_boot", "-savevm", "default_boot"})));
@@ -147,6 +155,7 @@ TEST_F(SnapshotDeviceTest, NoSnapshotLoadSkipsLoadViaCmdline) {
     EXPECT_EQ(dev.save_status(), SnapshotDevice::SaveStatus::kSaving);
     EXPECT_TRUE(dev.is_enabled());
     EXPECT_TRUE(dev.snapshots_enabled());
+    EXPECT_THAT(studio_log_.str(), IsEmpty());
     EXPECT_THAT(dev.getQemuParameters(emu.config()),
                 ElementsAreArray(WithVmState({"-savevm", "default_boot"})));
 }
@@ -218,6 +227,10 @@ TEST_F(SnapshotDeviceTest, ColdBootWhenSnapshotVersionMismatches) {
     EXPECT_EQ(dev.load_status(), SnapshotDevice::LoadStatus::kSkippedOldSnapshot);
     EXPECT_EQ(dev.save_status(), SnapshotDevice::SaveStatus::kSaving);
     EXPECT_TRUE(dev.is_enabled());
+    EXPECT_THAT(studio_log_.str(),
+                AllOf(HasSubstr("USER_WARNING | The emulator is performing a cold boot because "
+                                "snapshot 'default_boot' could not be loaded"),
+                      HasSubstr("snapshot version 1 !=")));
     EXPECT_THAT(dev.getQemuParameters(emu.config()),
                 ElementsAreArray(WithVmState({"-savevm", "default_boot"})));
 }
@@ -369,11 +382,13 @@ TEST_F(SnapshotDeviceTest, ReplacesVmStateFileThatIsNotQcow2) {
 TEST_F(SnapshotDeviceTest, ColdBootWhenVmStateImageWasRecreated) {
     // version.txt says the snapshot is compatible, but the image that held its
     // VM state is being replaced: -loadvm would make QEMU fail to start.
+    content_ = temp_dir_.Path() / "avd_\u6d4b\u8bd5_\U0001F680_\u00e9";
+    ASSERT_OK(base::file::mkdir_recursive(content_, 0755));
     WriteSnapshotVersion(kSnapshotVersion);
     std::ofstream(vmstate_image()) << "not a qcow2";
 
     FakeEmulator emu;
-    EXPECT_CALL(emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(temp_dir_.Path()));
+    EXPECT_CALL(emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(content_));
     EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw_));
 
     SnapshotDevice dev;
@@ -381,6 +396,9 @@ TEST_F(SnapshotDeviceTest, ColdBootWhenVmStateImageWasRecreated) {
     EXPECT_TRUE(IsVmStateImage(vmstate_image()));
     EXPECT_EQ(dev.load_status(), SnapshotDevice::LoadStatus::kSkippedOldSnapshot);
     EXPECT_EQ(dev.save_status(), SnapshotDevice::SaveStatus::kSaving);
+    EXPECT_THAT(studio_log_.str(),
+                HasSubstr("USER_WARNING | The emulator is performing a cold boot because the saved "
+                          "state could not be loaded: the VM-state image was recreated."));
     EXPECT_THAT(dev.getQemuParameters(emu.config()),
                 ElementsAreArray(WithVmState({"-savevm", "default_boot"})));
 }
@@ -396,19 +414,34 @@ TEST_F(SnapshotDeviceTest, ColdBootWhenSnapshotWasSavedWithRutabaga) {
     EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw_));
 
     SnapshotDevice dev;
-    {
-        absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
-        EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, ::testing::_,
-                             AllOf(HasSubstr("performing cold boot"),
-                                   HasSubstr("saved with virtio-gpu-rutabaga but this emulator "
-                                             "uses virtio-gpu-gfxstream"))));
-        log.StartCapturingLogs();
-        EXPECT_OK(dev.initialize(emu.config()));
-    }
+    EXPECT_OK(dev.initialize(emu.config()));
     EXPECT_EQ(dev.load_status(), SnapshotDevice::LoadStatus::kSkippedOldSnapshot);
     EXPECT_EQ(dev.save_status(), SnapshotDevice::SaveStatus::kSaving);
+    EXPECT_THAT(studio_log_.str(),
+                AllOf(HasSubstr("USER_WARNING | The emulator is performing a cold boot because "
+                                "snapshot 'default_boot' could not be loaded"),
+                      HasSubstr("virtio-gpu-rutabaga")));
     EXPECT_THAT(dev.getQemuParameters(emu.config()),
                 ElementsAreArray(WithVmState({"-savevm", "default_boot"})));
+}
+
+TEST_F(SnapshotDeviceTest, ColdBootWhenSnapshotVersionFileIsCorrupt) {
+    const fs::path version_file = temp_dir_.Path() / "snapshots" / "default_boot" / "version.txt";
+    ASSERT_OK(base::file::mkdir_recursive(version_file.parent_path(), 0755));
+    std::ofstream(version_file) << "not-a-valid-version";
+
+    FakeEmulator emu;
+    EXPECT_CALL(emu.mock_avd(), GetContentPath()).WillRepeatedly(Return(temp_dir_.Path()));
+    EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw_));
+
+    SnapshotDevice dev;
+    EXPECT_OK(dev.initialize(emu.config()));
+    EXPECT_EQ(dev.load_status(), SnapshotDevice::LoadStatus::kSkippedOldSnapshot);
+    EXPECT_THAT(studio_log_.str(),
+                AllOf(HasSubstr("USER_WARNING | The emulator is performing a cold boot because "
+                                "snapshot 'default_boot' could not be loaded"),
+                      HasSubstr("snapshot version unreadable:"),
+                      ::testing::Not(HasSubstr("snapshot version missing:"))));
 }
 
 TEST_F(SnapshotDeviceTest, StrictLoadNamesTheVirtioGpuDeviceMismatch) {
@@ -426,6 +459,7 @@ TEST_F(SnapshotDeviceTest, StrictLoadNamesTheVirtioGpuDeviceMismatch) {
                 StatusIs(absl::StatusCode::kFailedPrecondition,
                          HasSubstr("saved with virtio-gpu-rutabaga but this emulator "
                                    "uses virtio-gpu-gfxstream")));
+    EXPECT_THAT(studio_log_.str(), IsEmpty());
 }
 
 TEST_F(SnapshotDeviceTest, StrictLoadFailsWhenVmStateImageWasRecreated) {
@@ -442,6 +476,7 @@ TEST_F(SnapshotDeviceTest, StrictLoadFailsWhenVmStateImageWasRecreated) {
     EXPECT_THAT(dev.initialize(emu.config()),
                 StatusIs(absl::StatusCode::kFailedPrecondition,
                          ::testing::HasSubstr("VM-state image was recreated")));
+    EXPECT_THAT(studio_log_.str(), IsEmpty());
 }
 
 TEST_F(SnapshotDeviceTest, NoVmStateImageWhenSnapshotsAreDisabled) {

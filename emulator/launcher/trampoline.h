@@ -27,6 +27,21 @@ namespace android::goldfish {
 
 bool ShouldTrampolineToQemu2(const absl::StatusOr<std::unique_ptr<android::goldfish::Avd>>& avd);
 
+/**
+ * @brief Translates launcher CLI arguments before trampolining to legacy QEMU2 (`qemu-now`).
+ *
+ * Scans arguments up to the first `-qemu` separator (passing `-qemu` and all subsequent
+ * arguments verbatim). Strips every `-tag <value>` pair so unmodified legacy `qemu-now` does
+ * not reject it; a trailing `-tag` with no following value before `-qemu` is left untouched.
+ * Leaves `-no-window` untouched. If any `-tag <value>` pair before `-qemu` has value `Studio`,
+ * ensures `-qt-hide-window` is present before `-qemu` without duplicating it. When no
+ * `-tag <value>` pair appears before `-qemu`, returns @p args unchanged.
+ *
+ * @param args Launcher command-line arguments (excluding `argv[0]`).
+ * @return Translated argument list suitable for legacy `emulator`.
+ */
+std::vector<std::string> TranslateQemu2Args(const std::vector<std::string>& args);
+
 absl::Status TrampolineToQemu2(const fs::path& launcher_directory, std::vector<std::string> args,
                                absl::FunctionRef<void()> before_exec);
 

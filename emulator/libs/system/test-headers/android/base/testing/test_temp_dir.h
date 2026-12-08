@@ -14,92 +14,69 @@
 
 #pragma once
 
-#include <filesystem>
-#include <fstream>
-#include <string_view>
-
-#include "absl/log/log.h"
-
-#include "goldfish/file/file.h"
-
 #ifdef _WIN32
+#if defined(UNICODE) || defined(_UNICODE)
+#error We rely on UTF-8 codepage in the manifest
+#endif
 #include <windows.h>
 #undef ERROR
-#include <errno.h>
-#include <stdio.h>
-#endif
-
-#include <dirent.h>
-#include <fcntl.h>
-#include <stdlib.h>
-#include <sys/stat.h>
-#ifndef _MSC_VER
+#else
 #include <unistd.h>
 #endif
 
-#include <iostream>
+#include <filesystem>
+#include <fstream>
 #include <random>
 #include <string>
+#include <string_view>
+#include <utility>
+
+#include "absl/log/log.h"
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
+
+#include "android/base/system.h"
+#include "goldfish/file/file.h"
+#include "goldfish/file/private_dir.h"
+#include "goldfish/file/scoped_temp_dir.h"
 
 namespace fs = std::filesystem;
 namespace android::base {
 
 // A class used to model a temporary directory used during testing.
-// Usage is simple:
-//
-//      {
-//        TestTempDir myDir("my_test");   // creates new temp directory.
-//        ASSERT_TRUE(myDir.Path());      // NULL if error during creation.
-//        ... write files into directory Path myDir->Path()
-//        ... do your test
-//      }   // destructor removes temp directory and all files under it.
-
+// Backed by android::base::file::ScopedTempDir (honoring real host TEST_TMPDIR
+// on all platforms and under root containers, with owner-only permissions).
 class TestTempDir {
   public:
     // Create new instance. This also tries to create a new temporary
-    // directory. |debugPrefix| is an optional name prefix and can be empty.
+    // directory. |debug_name| is an optional name prefix and can be empty.
     explicit TestTempDir(std::string_view debug_name) {
-        // TODO use System::getTempDir() instead of getTempPath()
-        path = GetTempPath() / GenerateRandomString();
-        if (!debug_name.empty()) {
-            path /= debug_name;
-        }
-
-        // path is always absolute
-        if (auto res = base::file::make_absolute(path); res.ok()) {
-            path = *res;
+        fs::path host_root = ResolveHostTempRoot();
+        if (auto abs = base::file::make_absolute(host_root); abs.ok()) {
+            host_root = *std::move(abs);
         } else {
-            LOG(FATAL) << "Failed to make absolute Path for " << path
-                       << " due to: " << res.status();
+            LOG(FATAL) << "Failed to make absolute Path for " << host_root
+                       << " due to: " << abs.status();
+        }
+        host_root.make_preferred();
+        if (const absl::Status s = base::file::EnsurePrivateDir(host_root); !s.ok()) {
+            LOG(FATAL) << "Failed to prepare TestTempDir root " << host_root << " due to: " << s;
         }
 
-        if (base::file::exists(path)) {
-            if (auto s = base::file::rm_recursive(path); !s.ok()) {
-                LOG(FATAL) << "Failed to remove old test directory: " << path << " due to: " << s;
-            }
+        auto dir = base::file::ScopedTempDir::Create(host_root, SanitizePrefix(debug_name));
+        if (!dir.ok()) {
+            LOG(FATAL) << "Failed to create TestTempDir under " << host_root
+                       << " due to: " << dir.status();
         }
-
-        // Attempt to create the temporary directory
-        if (auto s = base::file::mkdir_recursive(path, 0755); !s.ok()) {
-            LOG(FATAL) << "Failed to create " << path << " due to: " << s;
-        }
+        scoped_dir_ = *std::move(dir);
+        path = scoped_dir_.Path();
     }
 
-    // Return the Path to the temporary directory, or NULL if it could not
-    // be created for some reason.
     fs::path Path() const { return path; }
 
-    // Return the Path as a string. It will be empty if the directory could
-    // not be created for some reason.
     std::string PathString() const { return path.string(); }
 
-    // Destroy instance, and removes the temporary directory and all files
-    // inside it.
-    ~TestTempDir() {
-        if (!path.empty()) {
-            base::file::rm_recursive(path).IgnoreError();
-        }
-    }
+    ~TestTempDir() = default;
 
     TestTempDir(const TestTempDir&) = delete;
     TestTempDir(TestTempDir&&) = delete;
@@ -111,82 +88,83 @@ class TestTempDir {
 
     // Create an empty directory under the temporary directory.
     bool MakeSubDir(const fs::path& subdir) const {
-        const fs::path path = MakeSubPath(subdir);
-        if (auto s = base::file::mkdir_recursive(path, 0755); !s.ok()) {
-            LOG(ERROR) << "Can't create " << path << " - " << s;
+        const fs::path sub_path = MakeSubPath(subdir);
+        if (auto s = base::file::mkdir_recursive(sub_path, 0755); !s.ok()) {
+            LOG(ERROR) << "Can't create " << sub_path << " - " << s;
             return false;
         }
-        if (!base::file::exists(path)) {
-            LOG(WARNING) << "Created Path (" << path << ") does not exist";
+        if (!base::file::exists(sub_path)) {
+            LOG(WARNING) << "Created Path (" << sub_path << ") does not exist";
         }
-        VLOG(1) << "Created " << path;
+        VLOG(1) << "Created " << sub_path;
         return true;
     }
 
     // Create an empty file under the temporary directory.
     bool MakeSubFile(std::string_view file) const {
-        const fs::path path = MakeSubPath(file);
-        const std::ofstream f(path);
+        const fs::path file_path = MakeSubPath(file);
+        const std::ofstream f(file_path);
         return true;
     }
 
   private:
-#ifdef _WIN32
-    static fs::path GetTempPath() {
-        std::string result;
-        DWORD len = ::GetTempPathA(0, NULL);
-        if (!len) {
-            LOG(FATAL) << "Can't find temporary path!";
+    static std::string SanitizePrefix(std::string_view debug_name) {
+        if (debug_name.empty() || debug_name == "." || debug_name == "..") {
+            return "test";
         }
-        result.resize(static_cast<size_t>(len));
-        ::GetTempPathA(len, &result[0]);
-        // The length returned by GetTempPath() is sometimes too large.
-        result.resize(::strlen(result.c_str()));
-        return fs::path(result);
-    }
-#else  // !_WIN32
-    static fs::path GetTempPath() {
-        fs::path result;
-        // Only check TMPDIR if we're not root.
-        if (getuid() != 0 && getgid() != 0) {
-            const char* tmpdir = ::getenv("TMPDIR");
-            if (tmpdir && tmpdir[0]) {
-                result = tmpdir;
+        std::string sanitized(debug_name);
+        for (char& ch : sanitized) {
+            if (ch == '/' || ch == '\\' || ch == '\0') {
+                ch = '_';
             }
         }
-        // Otherwise use P_tmpdir, which defaults to /tmp
-        if (result.empty()) {
-#ifndef P_tmpdir
-#define P_tmpdir "/tmp"
-#endif
-            result = fs::path(P_tmpdir);
-        }
-        // Check that it exists and is a directory.
-        if (!base::file::exists(result) || !base::file::is_dir(result)) {
-            LOG(FATAL) << "Can't find temporary path: [" << result.c_str() << "]";
-        }
-        return result;
+        return sanitized;
     }
-#endif  // !_WIN32
+
+    static fs::path ResolveHostTempRoot() {
+        // Query the real host process environment so TestTempDir remains
+        // unaffected when a test installs a TestSystem with custom/invalid env.
+        // Bazel creates $TEST_TMPDIR with mode 0777 (non-sticky), so nest under
+        // a dedicated child directory created with 0700 / owner-only DACL.
+        if (std::string test_tmpdir = System::GetEnvironmentVariable("TEST_TMPDIR");
+            !test_tmpdir.empty()) {
+            return fs::path(std::move(test_tmpdir)) / "test_temp_dir";
+        }
+#ifdef _WIN32
+        DWORD len = ::GetTempPathA(0, nullptr);
+        if (len > 0) {
+            std::string result(static_cast<size_t>(len), '\0');
+            const DWORD written = ::GetTempPathA(len, result.data());
+            if (written > 0 && written <= len) {
+                result.resize(static_cast<size_t>(written));
+                return fs::path(std::move(result)) / "AndroidEmulatorTest";
+            }
+        }
+        return fs::path("C:\\Temp\\AndroidEmulatorTest");
+#else
+        fs::path base = "/tmp";
+        if (std::string tmpdir = System::GetEnvironmentVariable("TMPDIR"); !tmpdir.empty()) {
+            base = fs::path(std::move(tmpdir));
+        }
+        return base / absl::StrCat("android-test-", static_cast<unsigned int>(::geteuid()));
+#endif
+    }
+
+    base::file::ScopedTempDir scoped_dir_;
 
   public:
     static std::string GenerateRandomString(int length = 8) {
-        // Define allowed characters
         const std::string allowed_chars =
                 "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-
-        // Set up a high-quality random number generator
-        std::random_device rd;   // Used to obtain a seed for the random engine
-        std::mt19937 gen(rd());  // Standard mersenne_twister_engine seeded with rd()
+        std::random_device rd;
+        std::mt19937 gen(rd());
         std::uniform_int_distribution<> distrib(0, static_cast<int>(allowed_chars.size()) - 1);
 
-        // Generate the random string
         std::string random_str;
-        random_str.reserve(length);  // Pre-allocate space for efficiency
+        random_str.reserve(length);
         for (int i = 0; i < length; ++i) {
             random_str += allowed_chars[distrib(gen)];
         }
-
         return random_str;
     }
 

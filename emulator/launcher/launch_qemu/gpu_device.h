@@ -37,12 +37,23 @@ struct GpuVulkanState {
 GpuVulkanState ResolveGpuVulkanState(int api_level, const AndroidOptions& opts,
                                      const FeatureFlags& feature_flags);
 
-// Configures the virtio-gpu-gfxstream graphics card.
-// The gpu card lives in the first pci slot (01.0)
+/// Configures the virtio-gpu-gfxstream graphics card.
 class GpuDevice : public PciDevice {
   public:
+    /// Creates a GPU device pinned to the default PCI slot (`0f.0`).
+    /// @param gpu_name QEMU device ID for the GPU (e.g. `"gpu0"`).
+    /// @param snapshot_device Snapshot configuration used to resolve the renderer snapshot path.
     explicit GpuDevice(std::string_view gpu_name, const SnapshotDevice& snapshot_device)
-            : PciDevice(std::string(gpu_name), "01.0"), mSnapshotDevice(snapshot_device) {}
+            : GpuDevice(gpu_name, "0f.0", snapshot_device) {}
+
+    /// Creates a GPU device pinned to an explicit PCI slot.
+    /// @param gpu_name QEMU device ID for the GPU (e.g. `"gpu0"`).
+    /// @param pci_addr Explicit PCI address (e.g. `"0f.0"`).
+    /// @param snapshot_device Snapshot configuration used to resolve the renderer snapshot path.
+    GpuDevice(std::string_view gpu_name, std::string pci_addr,
+              const SnapshotDevice& snapshot_device)
+            : PciDevice(std::string(gpu_name), std::move(pci_addr)),
+              mSnapshotDevice(snapshot_device) {}
 
     absl::Status initialize(const EmulatorConfig& emulator) override;
     std::vector<std::string> getQemuParameters(const EmulatorConfig& emulator) const override;

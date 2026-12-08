@@ -22,7 +22,9 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iostream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -30,6 +32,7 @@
 
 #include "absl/base/log_severity.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/scoped_mock_log.h"
 #include "absl/status/status.h"
@@ -39,6 +42,7 @@
 #include "absl/time/simulated_clock.h"
 #include "absl/time/time.h"
 
+#include "android/base/studio_log_sink.h"
 #include "android/base/testing/test_temp_dir.h"
 #include "android/crashreport/hang_detector.h"
 #include "android/goldfish/qemu_vm_operations.h"
@@ -53,6 +57,7 @@
 #include "goldfish/avd/fake_avd_universe.h"
 #include "goldfish/file/file.h"
 #include "goldfish/snapshot/snapshot_store.h"
+#include "goldfish/storage/storage_capacity.h"
 
 extern "C" {
 #include "emulator/plugin/vminterface/test/vm_mock.h"
@@ -77,6 +82,7 @@ using ::testing::AnyOf;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
+using ::testing::Not;
 
 class TestHangDetector : public ::android::crashreport::HangDetector {
   public:
@@ -152,13 +158,19 @@ class QemuVmOperationsTest : public ::testing::Test {
     }
 
     // (Re)creates vm_ops_ over a FileSnapshotStore rooted at temp_dir_.
-    void CreateVmOps(bool snapshots_enabled) {
+    void CreateVmOps(bool snapshots_enabled, QemuSnapshotConfig::FreeSpaceFn free_space_fn = {}) {
         vm_ops_.reset();
         auto store = std::make_unique<FileSnapshotStore>(temp_dir_.Path(), kSnapshotVersion);
         store_ = store.get();
+        QemuSnapshotConfig config{
+            .store = std::move(store),
+            .enabled = snapshots_enabled,
+        };
+        if (free_space_fn) {
+            config.free_space_fn = std::move(free_space_fn);
+        }
         vm_ops_ = CreateQemuVmOperations(
-                /*event_loop=*/loop_.get(), /*qemu_loop=*/qemu_loop_.get(),
-                QemuSnapshotConfig{.store = std::move(store), .enabled = snapshots_enabled},
+                /*event_loop=*/loop_.get(), /*qemu_loop=*/qemu_loop_.get(), std::move(config),
                 /*hang_detector=*/&hang_detector_, /*clock=*/clock_);
     }
 
@@ -764,6 +776,255 @@ TEST_F(QemuVmOperationsTest, ExitTimeSaveCompletionRecordsVersion) {
     loaded.name = "loaded";
     ASSERT_OK(qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&loaded); }));
     EXPECT_FALSE(store_->IsCompatible("loaded"));
+}
+
+TEST_F(QemuVmOperationsTest, ExternalSaveLowDiskSpaceWarnsOnlyOnFailureAndCleansUp) {
+    using ::android::base::operator""_GiB;
+    ::android::base::StorageCapacity simulated_free = 1_GiB;
+    CreateVmOps(/*snapshots_enabled=*/true,
+                [&simulated_free](const std::filesystem::path&) { return simulated_free; });
+    MakeCompatibleSnapshot("default_boot");
+
+    std::ostringstream captured_studio_log;
+    ::android::base::SetStudioLogStreamForTesting(&captured_studio_log);
+    const auto restore_studio_log =
+            absl::MakeCleanup([] { ::android::base::SetStudioLogStreamForTesting(&std::cout); });
+
+    auto reset_studio_log = [&] {
+        captured_studio_log.str("");
+        captured_studio_log.clear();
+    };
+
+    // 1. Low disk space at Preparing does not emit a premature warning; if QEMU completes the
+    // save anyway, no failure warning is emitted and the snapshot stays compatible.
+    QemuSnapshotProgress qprog{};
+    qprog.operation = QEMU_SNAPSHOT_OP_SAVE;
+    qprog.phase = QEMU_SNAPSHOT_PHASE_PREPARING;
+    qprog.name = "default_boot";
+    ASSERT_OK(qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qprog); }));
+    EXPECT_THAT(captured_studio_log.str(), IsEmpty());
+
+    qprog.phase = QEMU_SNAPSHOT_PHASE_COMPLETED;
+    ASSERT_OK(qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qprog); }));
+    EXPECT_THAT(captured_studio_log.str(), IsEmpty());
+    EXPECT_TRUE(store_->IsCompatible("default_boot"));
+
+    // 2. Low disk space at Preparing followed by Failed emits the disk-space warning (not the
+    // generic erase warning) and cleans up stale snapshot metadata.
+    qprog.phase = QEMU_SNAPSHOT_PHASE_PREPARING;
+    ASSERT_OK(qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qprog); }));
+    EXPECT_THAT(captured_studio_log.str(), IsEmpty());
+
+    qprog.phase = QEMU_SNAPSHOT_PHASE_FAILED;
+    ASSERT_OK(qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qprog); }));
+    EXPECT_THAT(captured_studio_log.str(),
+                HasSubstr("USER_WARNING | Unable to save snapshot: Not enough disk space"));
+    EXPECT_THAT(captured_studio_log.str(), Not(HasSubstr("will now erase it")));
+    EXPECT_FALSE(store_->IsCompatible("default_boot"));
+    EXPECT_FALSE(store_->Exists("default_boot"));
+
+    // 3. Starting >= 2 GiB and running out of disk space mid-save still emits the disk-space
+    // warning on Failed.
+    reset_studio_log();
+    MakeCompatibleSnapshot("default_boot");
+    simulated_free = 3_GiB;
+    qprog.phase = QEMU_SNAPSHOT_PHASE_PREPARING;
+    ASSERT_OK(qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qprog); }));
+    simulated_free = 1_GiB;
+    qprog.phase = QEMU_SNAPSHOT_PHASE_FAILED;
+    ASSERT_OK(qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qprog); }));
+    EXPECT_THAT(captured_studio_log.str(),
+                HasSubstr("USER_WARNING | Unable to save snapshot: Not enough disk space"));
+    EXPECT_THAT(captured_studio_log.str(), Not(HasSubstr("will now erase it")));
+    EXPECT_FALSE(store_->Exists("default_boot"));
+
+    // 4. Boundary check: 2 GiB (kDiskPressureLimit) does not emit the low-disk warning.
+    reset_studio_log();
+    simulated_free = 2_GiB;
+    qprog.phase = QEMU_SNAPSHOT_PHASE_PREPARING;
+    ASSERT_OK(qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qprog); }));
+    qprog.phase = QEMU_SNAPSHOT_PHASE_COMPLETED;
+    ASSERT_OK(qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qprog); }));
+    EXPECT_THAT(captured_studio_log.str(), IsEmpty());
+    EXPECT_TRUE(store_->IsCompatible("default_boot"));
+}
+
+TEST_F(QemuVmOperationsTest, ExternalSaveLowDiskDetectedBeforeCleanupReclaimsSpace) {
+    using ::android::base::operator""_GiB;
+    ::goldfish::avd::FakeAvdUniverse fake_avd;
+    bool mid_save_low_disk = false;
+    CreateVmOps(/*snapshots_enabled=*/true,
+                [this, &mid_save_low_disk](const std::filesystem::path&) {
+                    return (mid_save_low_disk && store_->Exists("default_boot")) ? 1_GiB : 3_GiB;
+                });
+    MakeCompatibleSnapshot("default_boot");
+
+    std::ostringstream captured_studio_log;
+    ::android::base::SetStudioLogStreamForTesting(&captured_studio_log);
+    const auto restore_studio_log =
+            absl::MakeCleanup([] { ::android::base::SetStudioLogStreamForTesting(&std::cout); });
+
+    QemuSnapshotProgress qprog{};
+    qprog.operation = QEMU_SNAPSHOT_OP_SAVE;
+    qprog.phase = QEMU_SNAPSHOT_PHASE_PREPARING;
+    qprog.name = "default_boot";
+    ASSERT_OK(qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qprog); }));
+
+    mid_save_low_disk = true;
+    qprog.phase = QEMU_SNAPSHOT_PHASE_FAILED;
+    ASSERT_OK(qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qprog); }));
+
+    EXPECT_THAT(captured_studio_log.str(),
+                HasSubstr("USER_WARNING | Unable to save snapshot: Not enough disk space"));
+    EXPECT_THAT(captured_studio_log.str(), Not(HasSubstr("will now erase it")));
+    EXPECT_FALSE(store_->Exists("default_boot"));
+}
+
+TEST_F(QemuVmOperationsTest, ExternalSaveFailureWarnsAndErasesStaleMetadata) {
+    using ::android::base::operator""_GiB;
+    ::goldfish::avd::FakeAvdUniverse fake_avd;
+    mock_runstate_set(RUN_STATE_RUNNING);
+    CreateVmOps(/*snapshots_enabled=*/true, [](const std::filesystem::path&) { return 10_GiB; });
+
+    std::ostringstream captured_studio_log;
+    ::android::base::SetStudioLogStreamForTesting(&captured_studio_log);
+    const auto restore_studio_log =
+            absl::MakeCleanup([] { ::android::base::SetStudioLogStreamForTesting(&std::cout); });
+
+    for (const char* name : {"default_boot", "snap_\u6d4b\u8bd5_\U0001F680_\u00e9"}) {
+        SCOPED_TRACE(name);
+        captured_studio_log.str("");
+        captured_studio_log.clear();
+        MakeCompatibleSnapshot(name);
+        ASSERT_TRUE(store_->IsCompatible(name));
+
+        QemuSnapshotProgress qprog{};
+        qprog.operation = QEMU_SNAPSHOT_OP_SAVE;
+        qprog.phase = QEMU_SNAPSHOT_PHASE_PREPARING;
+        qprog.name = name;
+        ASSERT_OK(qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qprog); }));
+        qprog.phase = QEMU_SNAPSHOT_PHASE_FAILED;
+        ASSERT_OK(qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qprog); }));
+
+        EXPECT_THAT(captured_studio_log.str(),
+                    HasSubstr(absl::StrCat("USER_WARNING | The emulator was unable to save "
+                                           "snapshot '",
+                                           name, "' and will now erase it.")));
+        EXPECT_FALSE(store_->IsCompatible(name));
+        EXPECT_FALSE(store_->Exists(name));
+    }
+
+    // Runtime SaveSnapshot() failures are returned to the RPC caller and do not trigger the
+    // external-save cleanup or USER_WARNING.
+    captured_studio_log.str("");
+    captured_studio_log.clear();
+    MakeCompatibleSnapshot("existing_rpc");
+    mock_snapshot_op_ok_set(false);
+    EXPECT_THAT(vm_ops_->SaveSnapshot("existing_rpc", /*overwrite=*/true),
+                StatusIs(absl::StatusCode::kInternal));
+    EXPECT_THAT(captured_studio_log.str(), IsEmpty());
+    EXPECT_TRUE(store_->Exists("existing_rpc"));
+}
+
+TEST_F(QemuVmOperationsTest, SnapshotLoadFailuresEmitExpectedStudioMessages) {
+    ::goldfish::avd::FakeAvdUniverse fake_avd;
+
+    std::ostringstream captured_studio_log;
+    ::android::base::SetStudioLogStreamForTesting(&captured_studio_log);
+    const auto restore_studio_log =
+            absl::MakeCleanup([] { ::android::base::SetStudioLogStreamForTesting(&std::cout); });
+
+    auto reset_studio_log = [&] {
+        captured_studio_log.str("");
+        captured_studio_log.clear();
+    };
+
+    MakeCompatibleSnapshot("default_boot");
+    MakeCompatibleSnapshot("snap_\u6d4b\u8bd5_\U0001F680_\u00e9");
+
+    // 1. Startup -loadvm failure (RUN_STATE_PRELAUNCH) falls back to cold boot: emits USER_WARNING
+    // and leaves saved snapshot metadata intact (e.g. under -no-snapshot-save).
+    mock_runstate_set(RUN_STATE_PRELAUNCH);
+    QemuSnapshotProgress qload{};
+    qload.operation = QEMU_SNAPSHOT_OP_LOAD;
+    qload.phase = QEMU_SNAPSHOT_PHASE_PREPARING;
+    qload.name = "default_boot";
+    ASSERT_OK(qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qload); }));
+    qload.phase = QEMU_SNAPSHOT_PHASE_FAILED;
+    ASSERT_OK(qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qload); }));
+    EXPECT_THAT(captured_studio_log.str(),
+                HasSubstr("USER_WARNING | The saved emulator state could not be loaded, "
+                          "performing a cold boot."));
+    EXPECT_TRUE(store_->IsCompatible("default_boot"));
+
+    // 2. External HMP loadvm failure: QEMU enters RUN_STATE_RESTORE_VM during Preparing and resets
+    // runstate to RUN_STATE_PRELAUNCH before firing Failed (load_snapshot_reset_after_failure).
+    // It does not cold-boot, so it must emit USER_ERROR rather than the cold-boot USER_WARNING.
+    reset_studio_log();
+    mock_runstate_set(RUN_STATE_RESTORE_VM);
+    qload.phase = QEMU_SNAPSHOT_PHASE_PREPARING;
+    ASSERT_OK(qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qload); }));
+    mock_runstate_set(RUN_STATE_PRELAUNCH);
+    qload.phase = QEMU_SNAPSHOT_PHASE_FAILED;
+    ASSERT_OK(qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qload); }));
+    EXPECT_THAT(captured_studio_log.str(),
+                HasSubstr("USER_ERROR   | Failed to load snapshot 'default_boot'."));
+    EXPECT_THAT(captured_studio_log.str(), Not(HasSubstr("performing a cold boot")));
+
+    // 2b. External HMP loadvm failure while paused: do_vm_stop(RUN_STATE_RESTORE_VM) leaves a
+    // paused VM in RUN_STATE_PAUSED rather than RUN_STATE_RESTORE_VM, and load failure resets it
+    // to RUN_STATE_PRELAUNCH without cold-booting. Recreate vm_ops_ so this is verified on a
+    // fresh instance that has never seen a startup load.
+    CreateVmOps(/*snapshots_enabled=*/true);
+    reset_studio_log();
+    mock_runstate_set(RUN_STATE_PAUSED);
+    qload.phase = QEMU_SNAPSHOT_PHASE_PREPARING;
+    ASSERT_OK(qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qload); }));
+    mock_runstate_set(RUN_STATE_PRELAUNCH);
+    qload.phase = QEMU_SNAPSHOT_PHASE_FAILED;
+    ASSERT_OK(qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qload); }));
+    EXPECT_THAT(captured_studio_log.str(),
+                HasSubstr("USER_ERROR   | Failed to load snapshot 'default_boot'."));
+    EXPECT_THAT(captured_studio_log.str(), Not(HasSubstr("performing a cold boot")));
+
+    // 2c. External HMP loadvm failure while in RUN_STATE_PRELAUNCH after the VM has already run
+    // (e.g. retrying HMP loadvm after a prior failure): must emit USER_ERROR, not cold boot.
+    CreateVmOps(/*snapshots_enabled=*/true);
+    reset_studio_log();
+    ASSERT_OK(qemu_loop_->PostAndWait(
+            [&] { mock_fire_vm_change_state(/*running=*/true, RUN_STATE_RUNNING); }));
+    mock_runstate_set(RUN_STATE_PRELAUNCH);
+    qload.phase = QEMU_SNAPSHOT_PHASE_PREPARING;
+    ASSERT_OK(qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qload); }));
+    qload.phase = QEMU_SNAPSHOT_PHASE_FAILED;
+    ASSERT_OK(qemu_loop_->PostAndWait([&] { mock_fire_snapshot_progress(&qload); }));
+    EXPECT_THAT(captured_studio_log.str(),
+                HasSubstr("USER_ERROR   | Failed to load snapshot 'default_boot'."));
+    EXPECT_THAT(captured_studio_log.str(), Not(HasSubstr("performing a cold boot")));
+
+    // 3. Pre-flight VmOperations::LoadSnapshot rejections never enter QEMU and emit nothing.
+    reset_studio_log();
+    mock_runstate_set(RUN_STATE_RUNNING);
+    EXPECT_THAT(vm_ops_->LoadSnapshot("../bad", /*and_resume=*/true),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(vm_ops_->LoadSnapshot("missing", /*and_resume=*/true),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+    mock_runstate_set(RUN_STATE_SAVE_VM);
+    EXPECT_THAT(vm_ops_->LoadSnapshot("default_boot", /*and_resume=*/true),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+    EXPECT_THAT(captured_studio_log.str(), IsEmpty());
+
+    // 4. Mid-restore VmOperations::LoadSnapshot failure emits USER_ERROR (and not the cold-boot
+    // USER_WARNING).
+    reset_studio_log();
+    mock_runstate_set(RUN_STATE_RUNNING);
+    mock_snapshot_op_ok_set(false);
+    EXPECT_THAT(vm_ops_->LoadSnapshot("snap_\u6d4b\u8bd5_\U0001F680_\u00e9", /*and_resume=*/true),
+                StatusIs(absl::StatusCode::kInternal));
+    EXPECT_EQ(vm_ops_->GetRunState(), EmuRunState::PreLaunch);
+    EXPECT_THAT(captured_studio_log.str(), HasSubstr("USER_ERROR   | Failed to load snapshot "
+                                                     "'snap_\u6d4b\u8bd5_\U0001F680_\u00e9'."));
+    EXPECT_THAT(captured_studio_log.str(), Not(HasSubstr("performing a cold boot")));
 }
 
 TEST_F(QemuVmOperationsTest, LoadSnapshotRejectsIncompatibleVersionWithoutStoppingVm) {

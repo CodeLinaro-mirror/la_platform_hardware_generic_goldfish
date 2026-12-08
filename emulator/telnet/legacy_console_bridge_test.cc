@@ -33,10 +33,10 @@
 #include "android/base/testing/test_temp_dir.h"
 #include "emulator_controller.grpc.pb.h"
 #include "emulator_controller_mock.grpc.pb.h"
-#include "goldfish/discovery/emulator_advertisement.h"
 #include "goldfish/file/file.h"
 #include "goldfish/metrics/metrics_reporter.h"
 #include "goldfish/metrics/testing/fake_metrics_writer.h"
+#include "goldfish/metrics/uuid.h"
 #include "hypervisor_service.grpc.pb.h"
 #include "hypervisor_service_mock.grpc.pb.h"
 #include "snapshot_service.grpc.pb.h"
@@ -107,8 +107,8 @@ class LegacyConsoleBridgeTest : public ::testing::Test {
   protected:
     void SetUp() override {
         test_home_ = tmpdir_.Path() / "test_home_auth";
-        auto discovery_dir = test_home_ / "Library/Caches/TemporaryItems/avd/running";
-        auto status = android::base::file::mkdir_recursive(discovery_dir, 0700);
+        discovery_dir_ = test_home_ / "Library/Caches/TemporaryItems/avd/running";
+        auto status = android::base::file::mkdir_recursive(discovery_dir_, 0700);
         ASSERT_TRUE(status.ok()) << "Failed to create test home directory: " << status.message();
         test_system_.SetHomeDirectory(test_home_);
         token_path_ = (test_home_ / ".emulator_console_auth_token").string();
@@ -118,11 +118,14 @@ class LegacyConsoleBridgeTest : public ::testing::Test {
         auto writer = std::make_unique<FakeMetricsWriter>();
         metrics_writer_ = writer.get();
         metrics_reporter_.SetWriter(std::move(writer));
-        bridge_ = std::make_unique<LegacyConsoleBridge>(5554, token_path_, metrics_reporter_);
+        bridge_ = std::make_unique<LegacyConsoleBridge>(5554, token_path_, metrics_reporter_,
+                                                        ConsoleContext::ClientProvider{},
+                                                        discovery_dir_);
     }
 
     std::unique_ptr<MockConsoleContext> CreateContext(int port = 5554) {
-        return std::make_unique<MockConsoleContext>(port, ConsoleContext::ClientProvider{});
+        return std::make_unique<MockConsoleContext>(port, ConsoleContext::ClientProvider{},
+                                                    discovery_dir_);
     }
 
     void WriteToken(const std::string& token) {
@@ -133,14 +136,15 @@ class LegacyConsoleBridgeTest : public ::testing::Test {
     android::base::TestTempDir tmpdir_{"LegacyConsoleBridgeTest"};
     android::base::TestSystem test_system_{"/foo/bar"};
     std::filesystem::path test_home_;
+    std::filesystem::path discovery_dir_;
     std::string token_path_;
-    goldfish::metrics::MetricsReporter metrics_reporter_;
+    goldfish::metrics::MetricsReporter metrics_reporter_{goldfish::metrics::Uuid::Generate()};
     FakeMetricsWriter* metrics_writer_ = nullptr;
     std::unique_ptr<LegacyConsoleBridge> bridge_;
 };
 
 TEST_F(LegacyConsoleBridgeTest, AuthSucceedsWithValidToken) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {}, {});
     EXPECT_FALSE(ctx.authenticated);
 
     auto result = (*bridge_)("auth valid_token_123", ctx);
@@ -151,7 +155,7 @@ TEST_F(LegacyConsoleBridgeTest, AuthSucceedsWithValidToken) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, AuthFailsWithInvalidToken) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {}, {});
     EXPECT_FALSE(ctx.authenticated);
 
     auto result = (*bridge_)("auth wrong_token", ctx);
@@ -164,7 +168,7 @@ TEST_F(LegacyConsoleBridgeTest, AuthFailsWithInvalidToken) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, HelpReturnsDifferentListAfterAuth) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {}, {});
 
     auto result_before = (*bridge_)("help", ctx);
     ASSERT_TRUE(result_before.ok());
@@ -179,7 +183,7 @@ TEST_F(LegacyConsoleBridgeTest, HelpReturnsDifferentListAfterAuth) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, PingFailsWhenNoEmulatorFound) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {}, discovery_dir_);
     ctx.authenticated = true;  // Safe to call commands
 
     auto result = (*bridge_)("ping", ctx);
@@ -202,7 +206,7 @@ TEST_F(LegacyConsoleBridgeTest, PingSucceedsAndReturnsAlive) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, GeoFixFailsWhenNoEmulatorFound) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {}, discovery_dir_);
     ctx.authenticated = true;  // Safe to call commands
 
     auto result = (*bridge_)("geo fix 12.3 45.6", ctx);
@@ -212,7 +216,7 @@ TEST_F(LegacyConsoleBridgeTest, GeoFixFailsWhenNoEmulatorFound) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, GeoFixFailsWithInvalidCoordinates) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {}, {});
     ctx.authenticated = true;  // Safe to call commands
 
     auto result = (*bridge_)("geo fix 200.0 45.6", ctx);  // Invalid longitude
@@ -319,7 +323,7 @@ TEST_F(LegacyConsoleBridgeTest, FingerRemoveSendsGrpcRequest) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, HeartbeatFailsWhenNotAuthenticated) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {}, {});
     EXPECT_FALSE(ctx.authenticated);
 
     auto result = (*bridge_)("avd heartbeat", ctx);
@@ -330,7 +334,7 @@ TEST_F(LegacyConsoleBridgeTest, HeartbeatFailsWhenNotAuthenticated) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, HeartbeatFailsWhenNoEmulatorFound) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {}, discovery_dir_);
     ctx.authenticated = true;
 
     auto result = (*bridge_)("avd heartbeat", ctx);
@@ -359,7 +363,7 @@ TEST_F(LegacyConsoleBridgeTest, HeartbeatSucceedsAndReturnsStatus) {
 }
 
 TEST_F(LegacyConsoleBridgeTest, NameFailsWhenNoEmulatorFound) {
-    LegacyConsoleBridge::ConsoleContext ctx(5554, {});
+    LegacyConsoleBridge::ConsoleContext ctx(5554, {}, discovery_dir_);
     ctx.authenticated = true;
 
     auto result = (*bridge_)("avd name", ctx);
@@ -689,7 +693,8 @@ TEST_F(LegacyConsoleBridgeTest, CreatesTokenFileIfMissingOnConstruction) {
     std::filesystem::remove(token_path_);
     EXPECT_FALSE(std::filesystem::exists(token_path_));
 
-    auto new_bridge = std::make_unique<LegacyConsoleBridge>(5554, token_path_, metrics_reporter_);
+    auto new_bridge = std::make_unique<LegacyConsoleBridge>(
+            5554, token_path_, metrics_reporter_, ConsoleContext::ClientProvider{}, discovery_dir_);
 
     EXPECT_TRUE(std::filesystem::exists(token_path_));
     EXPECT_EQ(TelnetAuth::GetStatus(token_path_), AuthStatus::kRequired);
@@ -2333,7 +2338,8 @@ TEST_F(LegacyConsoleBridgeTest, CreateContextSharesSingleGrpcClientAcrossSession
                           android::emulation::control::BlockingEmulatorGrpcClient>> {
                 ++factory_calls;
                 return expected_client;
-            });
+            },
+            discovery_dir_);
 
     auto session1 = bridge.CreateContext();
     auto session2 = bridge.CreateContext();
@@ -2375,7 +2381,8 @@ TEST_F(LegacyConsoleBridgeTest, CreateContextRetriesGrpcClientAfterInitialFailur
                     return absl::UnavailableError("gRPC server not ready yet");
                 }
                 return expected_client;
-            });
+            },
+            discovery_dir_);
 
     auto session1 = bridge.CreateContext();
     auto* ctx1 = static_cast<ConsoleContext*>(session1.get());
@@ -2394,6 +2401,24 @@ TEST_F(LegacyConsoleBridgeTest, CreateContextRetriesGrpcClientAfterInitialFailur
     ASSERT_TRUE(third_attempt.ok()) << third_attempt.status();
     EXPECT_EQ(factory_calls, 2);
     EXPECT_EQ(*third_attempt, expected_client);
+}
+
+TEST_F(LegacyConsoleBridgeTest, ConsoleContextRejectsInvalidDiscoveryDirectory) {
+    ConsoleContext empty_dir_ctx(5554, ConsoleContext::ClientProvider{}, {});
+    EXPECT_EQ(empty_dir_ctx.Client().status().code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_EQ(empty_dir_ctx.DiscoverRunningEmulators().status().code(),
+              absl::StatusCode::kInvalidArgument);
+
+    const std::filesystem::path missing_dir = discovery_dir_ / "missing_discovery_dir";
+    ConsoleContext missing_dir_ctx(5554, ConsoleContext::ClientProvider{}, missing_dir);
+    auto missing_client_status = missing_dir_ctx.Client();
+    EXPECT_EQ(missing_client_status.status().code(), absl::StatusCode::kNotFound);
+    EXPECT_THAT(missing_client_status.status().message(), testing::HasSubstr(missing_dir.string()));
+
+    auto missing_discover_status = missing_dir_ctx.DiscoverRunningEmulators();
+    EXPECT_EQ(missing_discover_status.status().code(), absl::StatusCode::kNotFound);
+    EXPECT_THAT(missing_discover_status.status().message(),
+                testing::HasSubstr(missing_dir.string()));
 }
 
 }  // namespace

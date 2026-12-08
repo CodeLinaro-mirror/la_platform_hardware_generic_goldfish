@@ -39,6 +39,8 @@ class ScenesManager {
 
     static void setVulkanBasePath(const std::filesystem::path& vulkanBasePath);
 
+    static void setTempDir(const std::filesystem::path& tempDir);
+
     static bool configArgumentFileExists(const SceneConfig& config);
 
     static Scene* createScene(const SceneConfig& config);
@@ -58,6 +60,7 @@ class ScenesManager {
     static std::vector<std::unique_ptr<Scene>> mScenes;
     static std::vector<std::filesystem::path> mResourceSearchPaths;
     static std::filesystem::path mVulkanBasePath;
+    static std::filesystem::path mTempDir;
 
     static std::mutex mViewsLock;
     static std::vector<std::unique_ptr<RendererView>> mViews;

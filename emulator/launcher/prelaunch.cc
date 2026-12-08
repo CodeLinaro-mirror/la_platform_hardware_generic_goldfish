@@ -24,15 +24,30 @@
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 
 namespace android::goldfish {
+namespace {
+
+PrelaunchExit FailPrelaunch(std::string message) {
+    return {.exit_code = 1, .studio_fatal_message = std::move(message)};
+}
+
+PrelaunchExit FailPrelaunch(std::string_view prefix, const absl::Status& status) {
+    return {
+        .exit_code = 1,
+        .studio_fatal_message = absl::StrCat(prefix, ": ", status.message()),
+    };
+}
+
+}  // namespace
 
 PrelaunchResult PreparePrelaunchSession(PrelaunchInputs inputs) {
     if (inputs.opts.read_only && inputs.opts.wipe_data) {
-        LOG(ERROR) << "-read-only and -wipe-data cannot be used together. Omit -read-only to "
-                      "reset persistent AVD data with -wipe-data, or omit -wipe-data to launch a "
-                      "temporary -read-only session.";
-        return PrelaunchExit{.exit_code = 1};
+        return FailPrelaunch(
+                "-read-only and -wipe-data cannot be used together. Omit -read-only to reset "
+                "persistent AVD data with -wipe-data, or omit -wipe-data to launch a temporary "
+                "-read-only session.");
     }
 
     if (inputs.opts.check_snapshot_loadable != nullptr) {
@@ -73,10 +88,7 @@ PrelaunchResult PreparePrelaunchSession(PrelaunchInputs inputs) {
     if (const absl::Status compat_status =
                 ReportCompatibilityIssues(compat_issues, inputs.reporter);
         !compat_status.ok()) {
-        return PrelaunchExit{
-            .exit_code = 1,
-            .studio_fatal_message = std::string(compat_status.message()),
-        };
+        return FailPrelaunch(std::string(compat_status.message()));
     }
 
     inputs.lock_options.read_only = inputs.lock_options.read_only || (inputs.opts.read_only != 0);
@@ -84,22 +96,19 @@ PrelaunchResult PreparePrelaunchSession(PrelaunchInputs inputs) {
             inputs.avd.GetContentPath(), inputs.avd.Name(), inputs.lock_options);
     if (!avd_lock.ok()) {
         if (absl::IsUnavailable(avd_lock.status())) {
-            return PrelaunchExit{
-                .exit_code = 1,
-                .studio_fatal_message = std::string(avd_lock.status().message()),
-            };
+            return FailPrelaunch(std::string(avd_lock.status().message()));
         }
-        LOG(ERROR) << "Failed to acquire AVD session lock: " << avd_lock.status();
-        return PrelaunchExit{.exit_code = 1};
+        return FailPrelaunch("Failed to acquire AVD session lock", avd_lock.status());
     }
 
     if (const absl::Status prep_status = inputs.avd.PrepareWritableState(
                 AvdWritableOptions::From(inputs.opts, std::move(inputs.tmp_directory)));
         !prep_status.ok()) {
-        LOG(ERROR) << "Failed to prepare "
-                   << (inputs.opts.read_only ? "read-only session" : "writable state")
-                   << " for AVD '" << inputs.avd.Name() << "': " << prep_status;
-        return PrelaunchExit{.exit_code = 1};
+        return FailPrelaunch(
+                absl::StrCat("Failed to prepare ",
+                             inputs.opts.read_only ? "read-only session" : "writable state",
+                             " for AVD '", inputs.avd.Name(), "'"),
+                prep_status);
     }
 
     if (!inputs.opts.read_only) {

@@ -18,9 +18,11 @@
 #include <string_view>
 #include <vector>
 
+#include "StreetViewUtils.h"
 #include "TestUtils.h"
 #include "aemu/base/files/ScopedStdioFile.h"
 #include "android/base/system.h"
+#include "android/base/testing/test_system.h"
 
 using namespace android::ver;
 using namespace android::base;
@@ -254,3 +256,16 @@ INSTANTIATE_TEST_SUITE_P(
                 ImageTestParam("jpeg_rgb24_progressive.jpg", "jpeg_rgb24_progressive_golden.bmp"),
                 ImageTestParam("rgb24_31px.png", "rgb24_31px_golden.bmp"),
                 ImageTestParam("rgba32.png", "rgba32_golden.bmp")));
+
+TEST(StreetViewUtilsTest, ResolveSaveDirHonorsEnvAndTempDir) {
+    TestSystem sys("");
+    const std::filesystem::path temp_dir = sys.GetTempRoot()->Path() / "streetview_save";
+
+    EXPECT_EQ(StreetViewUtils::resolveSaveDir(temp_dir), std::nullopt);
+    sys.EnvSet("ANDROID_EMU_SAVE_STREETVIEW_IMAGES", "0");
+    EXPECT_EQ(StreetViewUtils::resolveSaveDir(temp_dir), std::nullopt);
+
+    sys.EnvSet("ANDROID_EMU_SAVE_STREETVIEW_IMAGES", "1");
+    EXPECT_EQ(StreetViewUtils::resolveSaveDir(std::filesystem::path{}), std::nullopt);
+    EXPECT_EQ(StreetViewUtils::resolveSaveDir(temp_dir), temp_dir);
+}

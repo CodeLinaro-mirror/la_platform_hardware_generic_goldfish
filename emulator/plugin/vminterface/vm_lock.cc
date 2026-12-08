@@ -15,6 +15,7 @@
 #include "emulator/plugin/vminterface/vm_lock.h"
 
 #include <memory>
+#include <utility>
 
 #include "absl/synchronization/mutex.h"
 
@@ -92,9 +93,7 @@ VmLock::~VmLock() {}
 // Mainly used for testing.
 VmLock* VmLock::Set(VmLock* vm_lock) {
     absl::MutexLock lock(&g_instance_mutex);
-    VmLock* old = g_instance;
-    g_instance = vm_lock;
-    return old;
+    return std::exchange(g_instance, vm_lock);
 }
 
 }  // namespace android::goldfish

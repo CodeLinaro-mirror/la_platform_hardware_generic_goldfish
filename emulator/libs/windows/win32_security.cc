@@ -32,6 +32,53 @@ std::string FormatWin32Error(std::string_view message, DWORD error_code) {
                            Win32Utils::getErrorString(error_code));
 }
 
+absl::StatusOr<ScopedLocalMem> SetPrivateDaclWithInheritance(PSECURITY_DESCRIPTOR pSd,
+                                                             DWORD inheritance) {
+    if (!InitializeSecurityDescriptor(pSd, SECURITY_DESCRIPTOR_REVISION)) {
+        return absl::InternalError(
+                FormatWin32Error("Failed to initialize Security Descriptor", GetLastError()));
+    }
+
+    auto userSidRes = Win32Security::GetCurrentUserSid();
+    if (!userSidRes.ok()) return userSidRes.status();
+
+    auto systemSidRes = Win32Security::GetLocalSystemSid();
+    if (!systemSidRes.ok()) return systemSidRes.status();
+
+    // Define access control entries for User and System.
+    EXPLICIT_ACCESSW ea[2] = {0};
+    ea[0].grfAccessPermissions = GENERIC_ALL;
+    ea[0].grfAccessMode = SET_ACCESS;
+    ea[0].grfInheritance = inheritance;
+    BuildTrusteeWithSidW(&ea[0].Trustee, reinterpret_cast<PSID>(userSidRes->data()));
+
+    ea[1].grfAccessPermissions = GENERIC_ALL;
+    ea[1].grfAccessMode = SET_ACCESS;
+    ea[1].grfInheritance = inheritance;
+    BuildTrusteeWithSidW(&ea[1].Trustee, reinterpret_cast<PSID>(systemSidRes->data()));
+
+    // Create the DACL.
+    PACL pAclRaw = nullptr;
+    DWORD aclRes = SetEntriesInAclW(2, ea, nullptr, &pAclRaw);
+    if (aclRes != ERROR_SUCCESS) {
+        return absl::InternalError(
+                FormatWin32Error("Failed to create Access Control List", aclRes));
+    }
+    ScopedLocalMem pAcl(pAclRaw);
+
+    // Attach the DACL and protect from inheritance.
+    if (!SetSecurityDescriptorDacl(pSd, TRUE, static_cast<PACL>(pAcl.get()), FALSE)) {
+        return absl::InternalError(
+                FormatWin32Error("Failed to set DACL on Security Descriptor", GetLastError()));
+    }
+    if (!SetSecurityDescriptorControl(pSd, SE_DACL_PROTECTED, SE_DACL_PROTECTED)) {
+        return absl::InternalError(
+                FormatWin32Error("Failed to protect DACL from inheritance", GetLastError()));
+    }
+
+    return pAcl;
+}
+
 }  // namespace
 
 // static
@@ -78,49 +125,12 @@ absl::StatusOr<std::vector<uint8_t>> Win32Security::GetLocalSystemSid() {
 
 // static
 absl::StatusOr<ScopedLocalMem> Win32Security::SetPrivateDacl(PSECURITY_DESCRIPTOR pSd) {
-    if (!InitializeSecurityDescriptor(pSd, SECURITY_DESCRIPTOR_REVISION)) {
-        return absl::InternalError(
-                FormatWin32Error("Failed to initialize Security Descriptor", GetLastError()));
-    }
+    return SetPrivateDaclWithInheritance(pSd, NO_INHERITANCE);
+}
 
-    auto userSidRes = GetCurrentUserSid();
-    if (!userSidRes.ok()) return userSidRes.status();
-
-    auto systemSidRes = GetLocalSystemSid();
-    if (!systemSidRes.ok()) return systemSidRes.status();
-
-    // Define access control entries for User and System.
-    EXPLICIT_ACCESSW ea[2] = {0};
-    ea[0].grfAccessPermissions = GENERIC_ALL;
-    ea[0].grfAccessMode = SET_ACCESS;
-    ea[0].grfInheritance = NO_INHERITANCE;
-    BuildTrusteeWithSidW(&ea[0].Trustee, reinterpret_cast<PSID>(userSidRes->data()));
-
-    ea[1].grfAccessPermissions = GENERIC_ALL;
-    ea[1].grfAccessMode = SET_ACCESS;
-    ea[1].grfInheritance = NO_INHERITANCE;
-    BuildTrusteeWithSidW(&ea[1].Trustee, reinterpret_cast<PSID>(systemSidRes->data()));
-
-    // Create the DACL.
-    PACL pAclRaw = nullptr;
-    DWORD aclRes = SetEntriesInAclW(2, ea, nullptr, &pAclRaw);
-    if (aclRes != ERROR_SUCCESS) {
-        return absl::InternalError(
-                FormatWin32Error("Failed to create Access Control List", aclRes));
-    }
-    ScopedLocalMem pAcl(pAclRaw);
-
-    // Attach the DACL and protect from inheritance.
-    if (!SetSecurityDescriptorDacl(pSd, TRUE, static_cast<PACL>(pAcl.get()), FALSE)) {
-        return absl::InternalError(
-                FormatWin32Error("Failed to set DACL on Security Descriptor", GetLastError()));
-    }
-    if (!SetSecurityDescriptorControl(pSd, SE_DACL_PROTECTED, SE_DACL_PROTECTED)) {
-        return absl::InternalError(
-                FormatWin32Error("Failed to protect DACL from inheritance", GetLastError()));
-    }
-
-    return pAcl;
+// static
+absl::StatusOr<ScopedLocalMem> Win32Security::SetPrivateDirectoryDacl(PSECURITY_DESCRIPTOR pSd) {
+    return SetPrivateDaclWithInheritance(pSd, SUB_CONTAINERS_AND_OBJECTS_INHERIT);
 }
 
 }  // namespace android::base

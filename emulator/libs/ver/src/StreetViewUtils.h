@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <filesystem>
 #include <optional>
 #include <string>
 
@@ -26,12 +27,18 @@ namespace ver {
 
 class StreetViewUtils {
   public:
-    static std::optional<TextureUtils::Result> fetch360Panorama(double latitude, double longitude,
-                                                                const std::string& mapsKey);
+    static std::optional<TextureUtils::Result> fetch360Panorama(
+            double latitude, double longitude, const std::string& mapsKey,
+            const std::filesystem::path& tempDir);
 
-    static std::optional<TextureUtils::Result> downloadStaticImage(double latitude,
-                                                                   double longitude,
-                                                                   const std::string& mapsKey);
+    static std::optional<TextureUtils::Result> downloadStaticImage(
+            double latitude, double longitude, const std::string& mapsKey,
+            const std::filesystem::path& tempDir);
+
+    // Returns `tempDir` when ANDROID_EMU_SAVE_STREETVIEW_IMAGES=1 and `tempDir`
+    // is non-empty, or std::nullopt otherwise.
+    static std::optional<std::filesystem::path> resolveSaveDir(
+            const std::filesystem::path& tempDir);
 };
 
 }  // namespace ver

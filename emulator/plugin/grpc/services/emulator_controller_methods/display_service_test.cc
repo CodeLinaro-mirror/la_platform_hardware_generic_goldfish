@@ -42,6 +42,7 @@
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 
+#include "android/base/testing/test_temp_dir.h"
 #include "android/goldfish/fake_hardware_config.h"
 #include "emulator_controller.grpc.pb.h"
 #include "goldfish/archive/deque_archive.h"
@@ -121,6 +122,7 @@ class DisplayServiceTest : public GrcpServiceTest {
     }
 
     static std::string GetTempSharedMemoryName(std::string_view prefix) {
+        static const android::base::TestTempDir kShmDir("display_service_shm");
         auto ts = absl::ToUnixMillis(absl::Now());
         std::stringstream ss;
         ss << std::this_thread::get_id();
@@ -129,15 +131,8 @@ class DisplayServiceTest : public GrcpServiceTest {
 #else
         auto pid = getpid();
 #endif
-        std::error_code ec;
-        auto path = (std::filesystem::temp_directory_path(ec) /
-                     absl::StrFormat("%s_%d_%s_%ld", prefix, pid, ss.str(), ts))
-                            .string();
-        if (ec) {
-            LOG(ERROR) << "Failed to get temp directory path: " << ec.message()
-                       << " expect mayhem and failures.";
-        }
-        return path;
+        return (kShmDir.Path() / absl::StrFormat("%s_%d_%s_%ld", prefix, pid, ss.str(), ts))
+                .string();
     }
 
     EmulatorController::Service* getService() override { return mDisplayService.get(); }

@@ -20,6 +20,7 @@
 #include <string>
 
 #include "android/base/bazel_info.h"
+#include "android/base/testing/test_temp_dir.h"
 #include "tiny_gltf.h"
 #include "tiny_obj_loader.h"
 
@@ -31,8 +32,8 @@ TEST(virtualscene_data_is_parsable, Toren1BD) {
 }
 
 TEST(virtualscene_data_is_parsable, LoadGltf) {
-    const std::filesystem::path temp_gltf_path =
-            std::filesystem::path(testing::TempDir()) / "test_mesh.gltf";
+    android::base::TestTempDir temp_dir("virtualscene_gltf");
+    const std::filesystem::path temp_gltf_path = temp_dir.Path() / "test_mesh.gltf";
     {
         std::ofstream out(temp_gltf_path);
         out << R"({
@@ -92,6 +93,4 @@ TEST(virtualscene_data_is_parsable, LoadGltf) {
     EXPECT_TRUE(err.empty()) << err;
     EXPECT_TRUE(warn.empty()) << warn;
     EXPECT_EQ(model.meshes.size(), 1u);
-
-    std::filesystem::remove(temp_gltf_path);
 }

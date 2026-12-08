@@ -19,6 +19,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -275,7 +276,6 @@ static void transformImage(ImageData& img, ExifOrientation orientation) {
     }
 
     img.data = std::move(dst_data);
-    img.data_ptr = img.data.data();
     img.width = dst_w;
     img.height = dst_h;
     img.line_size = dst_line_size;
@@ -407,7 +407,6 @@ std::optional<ImageData> loadPNGImage(const std::string& filename) {
 
     ImageData img;
     img.data = std::move(data);
-    img.data_ptr = img.data.data();
     img.width = width;
     img.height = height;
     img.num_components = 4;
@@ -434,7 +433,6 @@ std::optional<ImageData> loadJPEGImage(const std::string& filename) {
     img.height = info.height;
     img.num_components = info.num_components;
     img.line_size = static_cast<int>(info.line_size);
-    img.data_ptr = img.data.data();
 
     ExifOrientation orientation = ExifOrientation::Normal;
     for (const auto& app1_data : info.app1_markers) {
@@ -487,7 +485,7 @@ absl::StatusOr<std::optional<RawImageToken>> RawImageFileSource::UpdateImage(
         return std::nullopt;
     }
     struct RawImageBufferView im = {
-        image_.data_ptr, static_cast<size_t>(image_.line_size) * image_.height,
+        image_.data.data(), static_cast<size_t>(image_.line_size) * image_.height,
         VerImageFormat::RGBA8, static_cast<int>(image_.width), static_cast<int>(image_.height)};
     absl::Status ret = updater(&im);
     if (ret.ok()) {

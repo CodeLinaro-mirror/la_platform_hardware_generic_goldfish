@@ -23,11 +23,11 @@
 #include <string>
 #include <vector>
 
-#include "absl/random/random.h"
 #include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 
+#include "android/base/testing/test_temp_dir.h"
 #include "emulator_controller.grpc.pb.h"
 #include "input_service.grpc.pb.h"
 #include "sensors_service.grpc.pb.h"
@@ -136,25 +136,18 @@ class EmulatorClientTest : public ::testing::Test {
 
     class TmpDiscoveryFile {
       public:
-        explicit TmpDiscoveryFile(const std::string& content) {
-            std::string file_name = absl::StrCat(
-                    "grpc_client_test_",
-                    absl::Hex(absl::Uniform<uint64_t>(absl::BitGen()), absl::kZeroPad16));
-            mPath = fs::temp_directory_path() / file_name;
-            std::ofstream out(mPath);
+        explicit TmpDiscoveryFile(const std::string& content)
+                : dir_("grpc_client_test"), path_(dir_.Path() / "discovery.ini") {
+            std::ofstream out(path_);
             out << content;
             out.close();
         }
 
-        ~TmpDiscoveryFile() {
-            std::error_code ec;
-            fs::remove(mPath, ec);
-        }
-
-        const fs::path& path() const { return mPath; }
+        const fs::path& path() const { return path_; }
 
       private:
-        fs::path mPath;
+        android::base::TestTempDir dir_;
+        fs::path path_;
     };
 
     MockEmulatorController service;

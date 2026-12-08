@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include "goldfish/metrics/testing/fake_metrics_writer.h"
+#include "goldfish/metrics/uuid.h"
 
 namespace goldfish::metrics {
 
@@ -155,7 +156,7 @@ TEST(SnapshotMetricsTest, FillSnapshotMetricsQuickbootSaveFailed) {
 }
 
 TEST(SnapshotMetricsTest, ReportQuickbootSkippedMetricsDirectoryError) {
-    MetricsReporter reporter;
+    MetricsReporter reporter(Uuid::Generate());
     auto writer = std::make_unique<testing::FakeMetricsWriter>();
     auto* writer_ptr = writer.get();
     reporter.SetWriter(std::move(writer));
@@ -175,7 +176,7 @@ TEST(SnapshotMetricsTest, ReportQuickbootSkippedMetricsDirectoryError) {
 }
 
 TEST(SnapshotMetricsTest, ReportQuickbootSaveSucceededAndFailed) {
-    MetricsReporter reporter;
+    MetricsReporter reporter(Uuid::Generate());
     auto writer = std::make_unique<testing::FakeMetricsWriter>();
     auto* writer_ptr = writer.get();
     reporter.SetWriter(std::move(writer));
@@ -207,7 +208,7 @@ TEST(SnapshotMetricsTest, ReportQuickbootSaveSucceededAndFailed) {
 }
 
 TEST(SnapshotMetricsTest, ReportQuickbootLoadUpdatesSessionStartTimeOnSuccessOnly) {
-    MetricsReporter reporter;
+    MetricsReporter reporter(Uuid::Generate());
     auto writer = std::make_unique<testing::FakeMetricsWriter>();
     auto* writer_ptr = writer.get();
     reporter.SetWriter(std::move(writer));

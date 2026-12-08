@@ -45,6 +45,7 @@
 
 #include "android/base/system.h"
 #include "android/base/testing/test_system.h"
+#include "android/base/testing/test_temp_dir.h"
 #include "android/cpu/cpu_accelerator.h"
 #include "android/crashreport/crash_annotations.h"
 #include "android/crashreport/crash_reporter.h"
@@ -68,6 +69,7 @@
 #include "goldfish/metrics/metrics_reporter.h"
 #include "goldfish/metrics/metrics_writer.h"
 #include "goldfish/metrics/studio_file_metrics_writer.h"
+#include "goldfish/metrics/uuid.h"
 #include "goldfish/network/endpoint.h"
 #include "goldfish/storage/storage_capacity.h"
 #include "host-common/constants.h"
@@ -145,24 +147,10 @@ class MockMetricsWriter : public ::goldfish::metrics::MetricsWriter {
     std::atomic<bool>* destroyed_flag_;
 };
 
-class MockCrashSystem : public android::crashreport::CrashSystem {
-  public:
-    MOCK_METHOD(bool, Active, (), (const, override));
-    MOCK_METHOD(absl::Status, Initialize, (const Config& config), (override));
-    MOCK_METHOD((absl::flat_hash_map<std::string, android::crashreport::CrashReportInfo>),
-                GetReportsBySession, (), (override));
-    MOCK_METHOD(void, SetUploadConsent, (android::crashreport::Consent consent), (override));
-    MOCK_METHOD(void, UploadEntries,
-                (android::crashreport::Consent consent,
-                 const absl::flat_hash_set<std::string>& retain_session_ids),
-                (override));
-};
-
 class LauncherTest : public testing::Test {
   protected:
     void SetUp() override {
-        temp_dir = fs::path(testing::TempDir()) / "launcher_test";
-        fs::remove_all(temp_dir);
+        temp_dir = scoped_temp_dir.Path();
         fs::create_directories(temp_dir / "bin");
         fs::create_directories(temp_dir / "lib");
         fs::create_directories(temp_dir / "lib64");
@@ -247,15 +235,14 @@ class LauncherTest : public testing::Test {
                 });
     }
 
-    void TearDown() override { fs::remove_all(temp_dir); }
-
     absl::StatusOr<int> RunLauncherStatus(
             std::unique_ptr<MockAvd> avd,
             std::unique_ptr<::goldfish::metrics::MetricsReporter> reporter = nullptr,
-            android::crashreport::CrashSystem* crash_system = nullptr,
+            LauncherConfig::GetCrashReportsFn get_crash_reports = nullptr,
             std::optional<AvdSessionLock> avd_session_lock = std::nullopt) {
         if (!reporter) {
-            reporter = std::make_unique<::goldfish::metrics::MetricsReporter>();
+            reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(
+                    ::goldfish::metrics::Uuid::Generate());
         }
         if (!avd_session_lock.has_value()) {
             absl::StatusOr<AvdSessionLock> acquired = AvdSessionLock::Acquire(
@@ -265,12 +252,17 @@ class LauncherTest : public testing::Test {
             }
             avd_session_lock.emplace(*std::move(acquired));
         }
+        if (!get_crash_reports) {
+            get_crash_reports = []() {
+                return absl::flat_hash_map<std::string, android::crashreport::CrashReportInfo>{};
+            };
+        }
         return android::goldfish::RunLauncher({
             .event_loop = *event_loop,
             .process_launcher = std::move(owned_launcher),
             .signal_handlers = std::move(owned_signal_handlers),
             .metrics_reporter = std::move(reporter),
-            .crash_system = crash_system != nullptr ? crash_system : &default_crash_system,
+            .get_crash_reports = std::move(get_crash_reports),
             .socket_factory = std::move(owned_socket_factory),
             .user_paths = std::move(user_paths),
             .emulator_paths = std::move(emulator_paths),
@@ -288,10 +280,10 @@ class LauncherTest : public testing::Test {
 
     int RunLauncher(std::unique_ptr<MockAvd> avd,
                     std::unique_ptr<::goldfish::metrics::MetricsReporter> reporter = nullptr,
-                    android::crashreport::CrashSystem* crash_system = nullptr,
+                    LauncherConfig::GetCrashReportsFn get_crash_reports = nullptr,
                     std::optional<AvdSessionLock> avd_session_lock = std::nullopt) {
-        auto status = RunLauncherStatus(std::move(avd), std::move(reporter), crash_system,
-                                        std::move(avd_session_lock));
+        auto status = RunLauncherStatus(std::move(avd), std::move(reporter),
+                                        std::move(get_crash_reports), std::move(avd_session_lock));
         EXPECT_TRUE(status.ok()) << status.status();
         return status.value_or(1);
     }
@@ -487,6 +479,7 @@ class LauncherTest : public testing::Test {
         EXPECT_THAT(launch_config->args, testing::Contains(std::string(expected_uwb_device)));
     }
 
+    android::base::TestTempDir scoped_temp_dir{"launcher_test"};
     fs::path temp_dir;
     UserPaths user_paths;
     EmulatorPaths emulator_paths;
@@ -504,7 +497,6 @@ class LauncherTest : public testing::Test {
     absl::Duration qemu_shutdown_timeout = absl::Seconds(60);
     absl::Duration device_hub_discovery_timeout = absl::Seconds(60);
     bool create_discovery_on_launch = true;
-    testing::NiceMock<MockCrashSystem> default_crash_system;
     std::unique_ptr<::goldfish::async::LibuvEventLoop> event_loop;
     std::unique_ptr<MockProcessLauncher> owned_launcher;
     MockProcessLauncher* mock_launcher;
@@ -537,7 +529,8 @@ TEST_F(LauncherTest, CanLaunchEmulator) {
 
     std::thread trigger = TriggerEmulatorExit(launched, emulator_exit_cb);
 
-    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>();
+    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(
+            ::goldfish::metrics::Uuid::Generate());
     auto mock_writer = std::make_unique<MockMetricsWriter>();
     bool saw_vulkan_icd_metric = false;
     bool saw_clean_exit_crashes_metric = false;
@@ -600,7 +593,8 @@ TEST_F(LauncherTest, ForwardsSignalToEmulator) {
             },
             &callback_set);
 
-    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>();
+    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(
+            ::goldfish::metrics::Uuid::Generate());
     auto mock_writer = std::make_unique<MockMetricsWriter>();
     EXPECT_CALL(*mock_writer, Write(_)).Times(testing::AtLeast(1));
     reporter->SetWriter(std::move(mock_writer));
@@ -1015,7 +1009,8 @@ TEST_F(LauncherTest, HandlesEmulatorExitFailure) {
 
     std::thread trigger = TriggerEmulatorExit(launched, emulator_exit_cb, 1);
 
-    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>();
+    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(
+            ::goldfish::metrics::Uuid::Generate());
     auto mock_writer = std::make_unique<MockMetricsWriter>();
     int64_t final_crashes = -1;
     EXPECT_CALL(*mock_writer, Write(_))
@@ -1684,6 +1679,120 @@ TEST_F(LauncherTest, LegacyApiUserBuildLogsErrorAndOmitsAvdstartLogcatOutput) {
                 testing::Not(testing::Contains(testing::HasSubstr("logcat_output="))));
 }
 
+TEST_F(LauncherTest, AllPciDevicesUseExplicitNonCollidingAddresses) {
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm64__)
+    GTEST_SKIP() << "PCI slot layout check applies to x86 guests.";
+#else
+    using S = android_studio::EmulatorFeatureFlagState;
+    const auto parse_pci_slot = [](std::string_view spec) -> std::optional<int> {
+        const size_t pos = spec.find(",addr=");
+        if (pos == std::string_view::npos) {
+            return std::nullopt;
+        }
+        const std::string_view rest = spec.substr(pos + 6);
+        const std::string_view hex = rest.substr(0, rest.find_first_of(".,"));
+        if (hex.empty()) {
+            return std::nullopt;
+        }
+        int slot = 0;
+        for (const char c : hex) {
+            slot *= 16;
+            if (c >= '0' && c <= '9') {
+                slot += c - '0';
+            } else if (c >= 'a' && c <= 'f') {
+                slot += 10 + (c - 'a');
+            } else if (c >= 'A' && c <= 'F') {
+                slot += 10 + (c - 'A');
+            } else {
+                return std::nullopt;
+            }
+        }
+        return slot;
+    };
+    const auto is_pci_device = [](std::string_view spec) {
+        const std::string_view type = spec.substr(0, spec.find(','));
+        return type.ends_with("-pci") || type == "intel-hda" || type == "goldfish_address_space" ||
+               type == "virtio-gpu-gfxstream";
+    };
+
+    opts.no_netsim = false;
+    opts.no_wifi = false;
+    EmulatorPorts ports{.serial_number = 5554, .adb_port = 5555};
+    ChardevEndpoints chardev_endpoints{.netsim_grpc = "localhost:1234"};
+
+    for (const bool legacy_gpu : {true, false}) {
+        for (const bool sdcard : {false, true}) {
+            SCOPED_TRACE(absl::StrCat(legacy_gpu ? "legacy_gpu" : "virtio_gpu", ", ",
+                                      sdcard ? "hw.sdCard=yes" : "hw.sdCard=no"));
+            auto avd = CreateMockAvd();
+            EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(Return(legacy_gpu ? 32 : 37));
+            hw.hw_sdCard = sdcard;
+            FeatureFlags flags = feature_flags;
+            flags.SetEnabledOverride(S::MINIGBM, !legacy_gpu);
+            flags.SetEnabledOverride(S::VIRTIO_WIFI, true);
+
+            LaunchQemu emulator{EmulatorConfig{ports,
+                                               chardev_endpoints,
+                                               {},
+                                               user_paths,
+                                               emulator_paths,
+                                               *avd,
+                                               opts,
+                                               flags,
+                                               gpu_selection,
+                                               std::nullopt,
+                                               {}}};
+            auto launch_config = emulator.launch_config();
+            ASSERT_TRUE(launch_config.ok()) << launch_config.status();
+
+            // Slots 00 (i440FX) and 01 (PIIX3) are occupied by the pc-i440fx board; slot 02 is
+            // left as an empty gap so x86 disks at 03.0..07.0 stay virtio0..virtio4.
+            absl::flat_hash_map<int, std::string> slots{{0x00, "i440FX"}, {0x01, "PIIX3"}};
+            const auto& args = launch_config->args;
+            for (size_t i = 0; i + 1 < args.size(); ++i) {
+                if (args[i] != "-device" || !is_pci_device(args[i + 1])) {
+                    continue;
+                }
+                const std::string& spec = args[i + 1];
+                const std::optional<int> pinned = parse_pci_slot(spec);
+                ASSERT_TRUE(pinned.has_value())
+                        << "PCI device must have an explicit addr=: '" << spec << "'";
+                EXPECT_NE(*pinned, 0x02)
+                        << "Slot 02.0 must stay unused so disks remain virtio0..virtio4: '" << spec
+                        << "'";
+                EXPECT_FALSE(slots.contains(*pinned))
+                        << "PCI slot 0x" << std::hex << *pinned << " already occupied by '"
+                        << slots[*pinned] << "' when registering '" << spec << "'";
+                slots[*pinned] = spec;
+            }
+
+            if (sdcard) {
+                EXPECT_THAT(args, testing::Contains(
+                                          testing::HasSubstr("virtio-blk-pci,addr=08.0,drive=sdcard")));
+                EXPECT_THAT(args, testing::Contains(
+                                          testing::StartsWith("virtio-net-pci,addr=0c.0,netdev=eth0,")));
+            } else {
+                EXPECT_THAT(args, testing::Contains(
+                                          testing::StartsWith("virtio-net-pci,addr=08.0,netdev=eth0,")));
+                EXPECT_THAT(args, testing::Not(testing::Contains(
+                                          testing::StartsWith("virtio-net-pci,addr=0c.0"))));
+            }
+            EXPECT_THAT(args, testing::Contains("virtio-serial-pci,addr=0a.0,max_ports=8"));
+            EXPECT_THAT(args, testing::Contains(testing::StartsWith("virtio-wifi-pci,netdev=wifi,addr=0b.0,")));
+            EXPECT_THAT(args, testing::Contains("virtio-rng-pci,addr=0e.0"));
+            EXPECT_THAT(args, testing::Contains("virtio-goldfish-vsock-pci,addr=1c.0,guest-cid=3"));
+            if (legacy_gpu) {
+                EXPECT_THAT(args, testing::Contains(
+                                          "goldfish_address_space,id=goldfish_address_space0,addr=1e.0"));
+            } else {
+                EXPECT_THAT(args, testing::Contains(
+                                          testing::StartsWith("virtio-gpu-gfxstream,addr=0f.0,")));
+            }
+        }
+    }
+#endif
+}
+
 TEST_F(LauncherTest, ShutsDownDirectlyWhenNoEmulatorProcess) {
     auto avd = CreateMockAvd();
 
@@ -2023,6 +2132,15 @@ TEST(UseNetsimModemTest, OnlyFromMinApiLevelAndWhenNotDisabled) {
     EXPECT_FALSE(UseNetsimModem(true, kNetsimModemMinApiLevel));
 }
 
+TEST(UsesLegacyGsmPipeTest, OnlyBelowTheVirtioSerialModemApiLevel) {
+    EXPECT_TRUE(UsesLegacyGsmPipe(kMinSupportedApiLevel));
+    EXPECT_TRUE(UsesLegacyGsmPipe(kVirtioSerialModemMinApiLevel - 1));
+    EXPECT_FALSE(UsesLegacyGsmPipe(kVirtioSerialModemMinApiLevel));
+    EXPECT_FALSE(UsesLegacyGsmPipe(kVirtioSerialModemMinApiLevel + 1));
+    EXPECT_FALSE(UsesLegacyGsmPipe(0));
+    EXPECT_FALSE(UsesLegacyGsmPipe(-1));
+}
+
 TEST(UseUwbVirtserialportTest, HonorsVendorPropertyAndSdkFullFallback) {
     EXPECT_TRUE(UseUwbVirtserialport("/dev/uwb0", "36.1", "CP41.260814.003.B1"));
     EXPECT_FALSE(UseUwbVirtserialport("/dev/hvc2", "37.2", "CP41.260831.015"));
@@ -2239,6 +2357,109 @@ TEST_F(LauncherTest, EndToEndMissingNetsimBinaryFallsBackToModemSimulator) {
     EXPECT_EQ(status, 0);
 }
 
+// API 24-30 guests open "pipe:qemud:gsm" in-process via LegacyModem rather than
+// talking to the Cuttlefish modem simulator over virtio-serial. The "modem"
+// virtio-serial port stays attached to a null chardev on API 24-30 so snapshots
+// keep an identical virtio-serial port map.
+TEST_F(LauncherTest, UsesNullModemChardevOnLegacyGsmApiAndSocketFromApi31) {
+    const auto initial_accel = GetCurrentCpuAccelerator();
+    const absl::Cleanup restore_accel = [initial_accel] {
+        ResetCurrentCpuAccelerator(initial_accel);
+    };
+    if (initial_accel == CpuAccelerator::CPU_ACCELERATOR_NONE) {
+        SetCurrentCpuAcceleratorForTesting(CpuAccelerator::CPU_ACCELERATOR_KVM,
+                                           AndroidCpuAcceleration::ANDROID_CPU_ACCELERATION_READY,
+                                           "");
+    }
+
+    struct TestCase {
+        int api_level;
+        bool use_socket_modem;
+    };
+    for (const TestCase& test_case :
+         {TestCase{24, false}, TestCase{30, false}, TestCase{31, true}, TestCase{36, true}}) {
+        SCOPED_TRACE(testing::Message() << "API " << test_case.api_level);
+        auto avd = CreateMockAvd();
+        EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(testing::Return(test_case.api_level));
+        EmulatorPorts ports{.serial_number = 5554, .adb_port = 5555};
+        // Leave modem_simulator empty for API 24-30 (matching Launcher skipping
+        // init_modem_simulator) and populated for API 31+.
+        ChardevEndpoints chardev_endpoints;
+        if (test_case.use_socket_modem) {
+            chardev_endpoints.modem_simulator = "port=5678,host=127.0.0.1,ipv4=on";
+            chardev_endpoints.modem_simulator_host_id = 5679;
+        }
+        LaunchQemu emulator{EmulatorConfig{ports,
+                                           chardev_endpoints,
+                                           {},
+                                           user_paths,
+                                           emulator_paths,
+                                           *avd,
+                                           opts,
+                                           feature_flags,
+                                           gpu_selection,
+                                           std::nullopt,
+                                           {}}};
+
+        auto launch_config = emulator.launch_config();
+        ASSERT_TRUE(launch_config.ok()) << launch_config.status();
+        EXPECT_THAT(launch_config->args,
+                    testing::Contains("virtserialport,chardev=modem,name=modem"));
+        if (test_case.use_socket_modem) {
+            EXPECT_THAT(launch_config->args,
+                        testing::Contains("socket,id=modem,nodelay=on,reconnect-ms=100,"
+                                          "port=5678,host=127.0.0.1,ipv4=on"));
+            EXPECT_THAT(launch_config->args, testing::Not(testing::Contains("null,id=modem")));
+        } else {
+            EXPECT_THAT(launch_config->args, testing::Contains("null,id=modem"));
+            EXPECT_THAT(launch_config->args,
+                        testing::Not(testing::Contains(testing::HasSubstr("socket,id=modem"))));
+            EXPECT_THAT(
+                    launch_config->args,
+                    testing::Not(testing::Contains(testing::HasSubstr("modem_simulator_port="))));
+        }
+    }
+}
+
+TEST_F(LauncherTest, EndToEndApi30SkipsModemSimulatorAndKeepsNullModemPort) {
+    const auto initial_accel = GetCurrentCpuAccelerator();
+    const absl::Cleanup restore_accel = [initial_accel] {
+        ResetCurrentCpuAccelerator(initial_accel);
+    };
+    if (initial_accel == CpuAccelerator::CPU_ACCELERATOR_NONE) {
+        SetCurrentCpuAcceleratorForTesting(CpuAccelerator::CPU_ACCELERATOR_KVM,
+                                           AndroidCpuAcceleration::ANDROID_CPU_ACCELERATION_READY,
+                                           "");
+    }
+
+    auto avd = CreateMockAvd();
+    EXPECT_CALL(*avd, ApiLevel()).WillRepeatedly(testing::Return(30));
+    opts.no_netsim = true;
+
+    absl::Notification launched;
+    ::goldfish::async::ProcessLauncher::ExitCallback emulator_exit_cb;
+
+    auto config_matcher = testing::AllOf(
+            testing::Field(&::goldfish::async::LaunchConfig::exe_path, ExpectedQemuBinary()),
+            testing::Field(
+                    &::goldfish::async::LaunchConfig::args,
+                    testing::AllOf(
+                            testing::Contains("null,id=modem"),
+                            testing::Contains("virtserialport,chardev=modem,name=modem"),
+                            testing::Not(testing::Contains(testing::HasSubstr("socket,id=modem"))),
+                            testing::Not(testing::Contains("netsim-cellular,id=modem")),
+                            testing::Not(testing::Contains(
+                                    testing::HasSubstr("modem_simulator_port="))))));
+
+    ExpectEmulatorLaunch(launched, emulator_exit_cb, nullptr, config_matcher);
+
+    std::thread trigger = TriggerEmulatorExit(launched, emulator_exit_cb);
+
+    int status = RunLauncher(std::move(avd));
+    trigger.join();
+    EXPECT_EQ(status, 0);
+}
+
 TEST_F(LauncherTest, ShutsDownMetricsAndFinalizesFilesBeforeClosingSignalHandlers) {
     auto avd = CreateMockAvd();
     opts.no_window = false;
@@ -2440,7 +2661,8 @@ TEST_F(LauncherTest, StartupFailureShutsDownMetricsBeforeClosingSignalHandlers) 
             .WillRepeatedly(Return(nullptr));
     EXPECT_CALL(*mock_launcher, Launch(_, _)).Times(0);
 
-    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>();
+    auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(
+            ::goldfish::metrics::Uuid::Generate());
     std::atomic<bool> writer_destroyed{false};
     reporter->SetWriter(std::make_unique<MockMetricsWriter>(&writer_destroyed));
 
@@ -2496,7 +2718,7 @@ TEST_F(LauncherTest, AcquiresShutdownSnapshotLockOnGracefulQuickbootShutdown) {
             },
             &callback_set);
 
-    EXPECT_EQ(RunLauncher(std::move(avd), /*reporter=*/nullptr, /*crash_system=*/nullptr,
+    EXPECT_EQ(RunLauncher(std::move(avd), /*reporter=*/nullptr, /*get_crash_reports=*/nullptr,
                           std::move(session_lock)),
               0);
     trigger.join();
@@ -2546,7 +2768,7 @@ TEST_F(LauncherTest, DoesNotAcquireShutdownSnapshotLockWhenNoSnapshotSaveSet) {
             },
             &callback_set);
 
-    EXPECT_EQ(RunLauncher(std::move(avd), /*reporter=*/nullptr, /*crash_system=*/nullptr,
+    EXPECT_EQ(RunLauncher(std::move(avd), /*reporter=*/nullptr, /*get_crash_reports=*/nullptr,
                           std::move(session_lock)),
               0);
     trigger.join();
@@ -2575,12 +2797,13 @@ TEST_F(LauncherTest, OmitsVirtioVsockDeviceOnApi30AndIncludesItOnApi31) {
         ASSERT_TRUE(launch_config.ok()) << launch_config.status();
         if (api_level < kVirtioVsockMinApiLevel) {
             EXPECT_THAT(launch_config->args,
-                        testing::Not(testing::Contains("virtio-goldfish-vsock-pci,guest-cid=3")));
+                        testing::Not(testing::Contains(
+                                testing::StartsWith("virtio-goldfish-vsock-pci"))));
             EXPECT_THAT(launch_config->args,
                         testing::Not(testing::Contains(testing::HasSubstr("virtio-goldfish-adb"))));
         } else {
             EXPECT_THAT(launch_config->args,
-                        testing::Contains("virtio-goldfish-vsock-pci,guest-cid=3"));
+                        testing::Contains("virtio-goldfish-vsock-pci,addr=1c.0,guest-cid=3"));
             EXPECT_THAT(launch_config->args,
                         testing::Contains("virtio-goldfish-adb,host_port=5555"));
         }
@@ -2690,7 +2913,7 @@ TEST_F(LauncherTest, DisablesVirtioIoeventfdOnNonKvmAccelerators) {
 
     auto launch_config = emulator.launch_config();
     ASSERT_TRUE(launch_config.ok()) << launch_config.status();
-    EXPECT_THAT(launch_config->args, testing::Contains("virtio-serial-pci,max_ports=8"));
+    EXPECT_THAT(launch_config->args, testing::Contains("virtio-serial-pci,addr=0a.0,max_ports=8"));
     EXPECT_THAT(launch_config->args, testing::Contains("virtio-serial-pci.ioeventfd=off"));
     EXPECT_THAT(launch_config->args, testing::Contains("virtio-blk-pci.ioeventfd=off"));
     EXPECT_THAT(launch_config->args, testing::Contains("virtio-net-pci.ioeventfd=off"));
@@ -2716,7 +2939,8 @@ TEST_F(LauncherTest, DisablesVirtioIoeventfdOnNonKvmAccelerators) {
                                            {}}};
     auto arm_launch_config = arm_emulator.launch_config();
     ASSERT_TRUE(arm_launch_config.ok()) << arm_launch_config.status();
-    EXPECT_THAT(arm_launch_config->args, testing::Contains("virtio-serial-pci,max_ports=8"));
+    EXPECT_THAT(arm_launch_config->args,
+                testing::Contains("virtio-serial-pci,addr=0a.0,max_ports=8"));
     EXPECT_THAT(arm_launch_config->args, testing::Contains("virtio-serial-pci.ioeventfd=off"));
     EXPECT_THAT(arm_launch_config->args, testing::Contains("virtio-blk-pci.ioeventfd=off"));
     EXPECT_THAT(arm_launch_config->args, testing::Contains("virtio-net-pci.ioeventfd=off"));
@@ -2755,7 +2979,7 @@ TEST_F(LauncherTest, KeepsVirtioIoeventfdOnKvm) {
 
     auto launch_config = emulator.launch_config();
     ASSERT_TRUE(launch_config.ok()) << launch_config.status();
-    EXPECT_THAT(launch_config->args, testing::Contains("virtio-serial-pci,max_ports=8"));
+    EXPECT_THAT(launch_config->args, testing::Contains("virtio-serial-pci,addr=0a.0,max_ports=8"));
     EXPECT_THAT(launch_config->args,
                 testing::Not(testing::Contains("virtio-serial-pci.ioeventfd=off")));
     EXPECT_THAT(launch_config->args,
@@ -3115,10 +3339,10 @@ TEST_F(LauncherTest, ShutdownFallsBackToKillWhenDiscoveryDirectoryIsNotADirector
     ExpectEmulatorLaunch(emulator_launched, emulator_exit_cb, &mock_emulator_ptr);
 
     absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
-    EXPECT_CALL(log,
-                Log(absl::LogSeverity::kWarning, _,
-                    testing::HasSubstr("Emulator discovery directory does not exist or is not a "
-                                       "directory")))
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                         testing::AllOf(
+                                 testing::HasSubstr("Emulator discovery directory"),
+                                 testing::HasSubstr("does not exist or is not a directory"))))
             .Times(1);
     log.StartCapturingLogs();
 
@@ -3345,7 +3569,6 @@ TEST_P(LauncherExitClassificationTest, ClassifiesCrashVsNonCrashExitsCorrectly) 
             });
     reporter->SetWriter(std::move(mock_writer));
 
-    testing::NiceMock<MockCrashSystem> crash_system;
     absl::flat_hash_map<std::string, android::crashreport::CrashReportInfo> reports;
     if (tc.has_minidump) {
         reports.emplace(session_id, android::crashreport::CrashReportInfo{
@@ -3353,9 +3576,8 @@ TEST_P(LauncherExitClassificationTest, ClassifiesCrashVsNonCrashExitsCorrectly) 
                                         .process_type = tc.minidump_process_type,
                                     });
     }
-    ON_CALL(crash_system, GetReportsBySession()).WillByDefault(Return(reports));
 
-    RunLauncher(std::move(avd), std::move(reporter), &crash_system);
+    RunLauncher(std::move(avd), std::move(reporter), [reports]() { return reports; });
     trigger.join();
     EXPECT_EQ(final_crashes, tc.expected_crashes);
 }
@@ -3407,6 +3629,35 @@ INSTANTIATE_TEST_SUITE_P(
                     .expected_crashes = kMetricsCrashesNone,
                 }),
         [](const testing::TestParamInfo<ExitClassificationCase>& info) { return info.param.name; });
+
+TEST_F(LauncherTest, ReturnsInvalidArgumentWhenGetCrashReportsIsNull) {
+    auto avd = CreateMockAvd();
+    ASSERT_OK_AND_ASSIGN(AvdSessionLock avd_session_lock,
+                         AvdSessionLock::Acquire(avd->GetContentPath(), avd->Name(),
+                                                 {.read_only = opts.read_only != 0}));
+    const absl::StatusOr<int> status = android::goldfish::RunLauncher({
+        .event_loop = *event_loop,
+        .process_launcher = std::move(owned_launcher),
+        .signal_handlers = std::move(owned_signal_handlers),
+        .metrics_reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(
+                ::goldfish::metrics::Uuid::Generate()),
+        .get_crash_reports = nullptr,
+        .socket_factory = std::move(owned_socket_factory),
+        .user_paths = std::move(user_paths),
+        .emulator_paths = std::move(emulator_paths),
+        .avd_session_lock = std::move(avd_session_lock),
+        .avd = std::move(avd),
+        .opts = std::move(opts),
+        .feature_flags = std::move(feature_flags),
+        .gpu_selection = std::move(gpu_selection),
+        .crash_annotations = std::move(crash_annotations),
+        .metrics_writer_config = metrics_writer_config,
+        .qemu_shutdown_timeout = qemu_shutdown_timeout,
+        .device_hub_discovery_timeout = device_hub_discovery_timeout,
+    });
+    EXPECT_THAT(status, absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                               testing::HasSubstr("get_crash_reports")));
+}
 
 }  // namespace
 }  // namespace android::goldfish

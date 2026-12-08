@@ -20,13 +20,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
 
 #include "absl/log/log.h"
+#include "absl/status/status.h"
 #include "absl/strings/escaping.h"
+
+#include "goldfish/archive/reader.h"
+#include "goldfish/archive/writer.h"
 #include "goldfish/devices/qemud/qemud.h"
 
 // Prevent Windows macro collisions with enum values in VehicleHalProto.proto.
@@ -51,9 +54,7 @@ namespace {
 
 constexpr int32_t kPropHwKeyInput = 0x11410A10;
 constexpr int32_t kPropHwRotaryInput = 0x11410A20;
-// Guest PipeComm::read() uses a fixed 2048-byte buffer (MAX_RX_MSG_SZ) and
-// terminates its read loop if a frame reaches or exceeds 2048 bytes.
-constexpr size_t kMaxGuestPipeRxMsgSize = 2048;
+constexpr uint32_t kSnapshotVersion = 1U;
 constexpr size_t kMaxLoggedPayloadPrefixBytes = 64;
 
 VehiclePropValue ConvertToHostPropValue(const vhal_proto::VehiclePropValue& guest_val) {
@@ -153,8 +154,21 @@ class VehicleDevice : public IVehicleDevice {
         VLOG(1) << "Vehicle device has been created";
     }
 
+    // Safety net in case the device is destroyed without a preceding OnClose().
+    ~VehicleDevice() override { DetachFromChannel(); }
+
     void OnConnect() override {
         VLOG(1) << "Vehicle device has been connected";
+        // AttachSender() atomically replaces any prior active sender on VehicleChannel
+        // (emitting guest_connected false -> true), so no separate DetachFromChannel() is needed.
+        std::shared_ptr<HalSocket> socket = Socket();
+        const VehicleChannel::ConnectionToken token = vehicle_channel_.AttachSender(
+                [socket = std::move(socket)](std::string_view payload) {
+                    socket->Send(qemud::EncodeQemudPacket(payload));
+                });
+        connection_token_.store(token, std::memory_order_release);
+        closed_.store(false, std::memory_order_release);
+
         // Request all initial property values so guest_state_map is populated
         // even on legacy AAOS system images that do not push properties on boot.
         vhal_proto::EmulatorMessage cmd;
@@ -162,11 +176,45 @@ class VehicleDevice : public IVehicleDevice {
         cmd.set_status(vhal_proto::RESULT_OK);
         std::string payload;
         if (cmd.SerializeToString(&payload)) {
-            Socket()->Send(qemud::EncodeQemudPacket(payload));
+            vehicle_channel_.SendToGuestForToken(token, payload,
+                                                 VehicleChannel::SendOrigin::kInternal);
         }
     }
 
-    void OnClose() override { VLOG(1) << "Vehicle device has been disconnected"; }
+    // Release the channel's sender/socket reference and notify listeners (guest_connected=false).
+    void OnClose() override {
+        VLOG(1) << "Vehicle device has been disconnected";
+        DetachFromChannel();
+    }
+
+    bool SupportsSnapshot() const override { return true; }
+
+    bool SaveToSnapshot(archive::IWriter& writer) const override {
+        writer << kSnapshotVersion << last_event_timestamp_ns_.load(std::memory_order_relaxed);
+        qemud_parser_.SaveToSnapshot(writer);
+        return true;
+    }
+
+    bool LoadFromSnapshot(archive::IReader& reader) override {
+        uint32_t version = 0;
+        int64_t saved_timestamp_ns = 0;
+        const absl::Status status = archive::ReadValue(reader, version, saved_timestamp_ns);
+        if (!status.ok()) {
+            LOG(WARNING) << "Failed to read vehicle snapshot header: " << status;
+            return false;
+        }
+        if (version != kSnapshotVersion) {
+            LOG(WARNING) << "Unsupported vehicle snapshot version " << version << " (expected "
+                         << kSnapshotVersion << ").";
+            return false;
+        }
+        if (!qemud_parser_.LoadFromSnapshot(reader)) {
+            LOG(WARNING) << "Corrupt qemud parser state in vehicle snapshot.";
+            return false;
+        }
+        last_event_timestamp_ns_.store(saved_timestamp_ns, std::memory_order_relaxed);
+        return true;
+    }
 
     void OnReceive(const std::string_view data) override {
         VLOG(1) << "VehicleDevice::OnReceive called with " << data.size() << " bytes";
@@ -190,22 +238,26 @@ class VehicleDevice : public IVehicleDevice {
             return;
         }
 
-        if (payload.size() >= kMaxGuestPipeRxMsgSize) {
+        if (payload.size() > VehicleChannel::kMaxOutboundPayloadBytes) {
             LOG(WARNING) << "Dropping VHAL property update (ID: " << prop_value.prop()
                          << ") because serialized payload size (" << payload.size()
-                         << " bytes) reaches or exceeds the guest PipeComm limit ("
-                         << kMaxGuestPipeRxMsgSize << " bytes).";
+                         << " bytes) exceeds the guest PipeComm limit ("
+                         << VehicleChannel::kMaxOutboundPayloadBytes << " bytes).";
             return;
         }
 
-        {
-            std::lock_guard<std::mutex> lock(vehicle_channel_.guest_state_mutex);
-            vehicle_channel_.guest_state_map[{prop_value.prop(), prop_value.area_id()}] =
-                    prop_value;
-        }
+        vehicle_channel_.SetGuestState(prop_value);
 
         VLOG(1) << "Sending VHAL property update to guest: " << prop_value.prop();
-        Socket()->Send(qemud::EncodeQemudPacket(payload));
+        const VehicleChannel::ConnectionToken token =
+                connection_token_.load(std::memory_order_acquire);
+        if (token != VehicleChannel::kInvalidConnectionToken) {
+            vehicle_channel_.SendToGuestForToken(token, payload,
+                                                 VehicleChannel::SendOrigin::kInternal);
+        } else if (!closed_.load(std::memory_order_acquire)) {
+            // Legacy unit tests drive host_to_guest without calling OnConnect().
+            Socket()->Send(qemud::EncodeQemudPacket(payload));
+        }
     }
 
     void SetVehicleChangeSubscription(VehicleDataUpdateSubscription subscription) {
@@ -229,7 +281,39 @@ class VehicleDevice : public IVehicleDevice {
         return next;
     }
 
+    // Atomically marks this device closed, clears its token, and detaches its sender from
+    // VehicleChannel. Idempotent across OnClose() and ~VehicleDevice(); if a newer VehicleDevice
+    // already replaced active_token_, DetachSender() leaves the newer connection untouched.
+    void DetachFromChannel() {
+        closed_.store(true, std::memory_order_release);
+        const VehicleChannel::ConnectionToken token = connection_token_.exchange(
+                VehicleChannel::kInvalidConnectionToken, std::memory_order_acq_rel);
+        if (token != VehicleChannel::kInvalidConnectionToken) {
+            vehicle_channel_.DetachSender(token);
+        }
+    }
+
+    // Returns true if this device owns the active channel connection, or if it has never been
+    // connected or closed (legacy unit tests call OnReceive() without OnConnect()).
+    bool IsCurrentConnection() const {
+        const VehicleChannel::ConnectionToken token =
+                connection_token_.load(std::memory_order_acquire);
+        if (token != VehicleChannel::kInvalidConnectionToken) {
+            return vehicle_channel_.IsActiveConnection(token);
+        }
+        return !closed_.load(std::memory_order_acquire);
+    }
+
+    void NotifyGuestMessageIfCurrent(std::string_view payload) {
+        if (IsCurrentConnection()) {
+            vehicle_channel_.GuestMessages().FireEvent(std::string(payload));
+        }
+    }
+
     bool HandleMessage(std::string_view payload) {
+        if (!IsCurrentConnection()) {
+            return false;
+        }
         vhal_proto::EmulatorMessage emulator_msg;
         if (!emulator_msg.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
             const std::string_view prefix = payload.substr(0, kMaxLoggedPayloadPrefixBytes);
@@ -238,6 +322,7 @@ class VehicleDevice : public IVehicleDevice {
                        "data payload from the Android guest system ("
                     << payload.size() << " bytes). Raw payload prefix (hex, up to "
                     << kMaxLoggedPayloadPrefixBytes << " bytes): " << absl::BytesToHexString(prefix);
+            NotifyGuestMessageIfCurrent(payload);
             return false;
         }
 
@@ -246,13 +331,8 @@ class VehicleDevice : public IVehicleDevice {
                 for (int i = 0; i < emulator_msg.value_size(); ++i) {
                     VehiclePropValue prop_value = ConvertToHostPropValue(emulator_msg.value(i));
                     VLOG(1) << "Received VHAL property update from guest: " << prop_value.prop();
-                    {
-                        std::lock_guard<std::mutex> lock(vehicle_channel_.guest_state_mutex);
-                        vehicle_channel_
-                                .guest_state_map[{prop_value.prop(), prop_value.area_id()}] =
-                                prop_value;
-                    }
-                    vehicle_channel_.guest_to_host.SetValue(std::move(prop_value));
+                    vehicle_channel_.SetGuestState(prop_value);
+                    vehicle_channel_.GuestToHost().SetValue(std::move(prop_value));
                 }
                 break;
             }
@@ -263,11 +343,8 @@ class VehicleDevice : public IVehicleDevice {
                             << vhal_proto::Status_Name(emulator_msg.status());
                     break;
                 }
-                std::lock_guard<std::mutex> lock(vehicle_channel_.guest_state_mutex);
                 for (int i = 0; i < emulator_msg.value_size(); ++i) {
-                    VehiclePropValue prop_value = ConvertToHostPropValue(emulator_msg.value(i));
-                    vehicle_channel_.guest_state_map[{prop_value.prop(), prop_value.area_id()}] =
-                            std::move(prop_value);
+                    vehicle_channel_.SetGuestState(ConvertToHostPropValue(emulator_msg.value(i)));
                 }
                 break;
             }
@@ -282,12 +359,16 @@ class VehicleDevice : public IVehicleDevice {
                 VLOG(1) << "Ignoring VHAL EmulatorMessage of type: " << emulator_msg.msg_type();
                 break;
         }
+        NotifyGuestMessageIfCurrent(payload);
         return true;
     }
 
     VehicleChannel& vehicle_channel_;
     qemud::Parser qemud_parser_;
     std::atomic<int64_t> last_event_timestamp_ns_{0};
+    std::atomic<VehicleChannel::ConnectionToken> connection_token_{
+        VehicleChannel::kInvalidConnectionToken};
+    std::atomic<bool> closed_{false};
     VehicleDataUpdateSubscription vehicle_data_update_subscription_;
 };
 
@@ -301,7 +382,7 @@ void IVehicleDevice::RegisterDevice(avd_universe::vehicle::VehicleChannel* chann
                 std::weak_ptr<VehicleDevice> weak_dev = dev;
 
                 auto change_subscription = MakeScopedCallback(
-                        channel->host_to_guest,
+                        channel->HostToGuest(),
                         [weak_dev = std::move(weak_dev)](const VehiclePropValue& val) {
                             if (const auto dev = weak_dev.lock()) {
                                 dev->SetContents(val);

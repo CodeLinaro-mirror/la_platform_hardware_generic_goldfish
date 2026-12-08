@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -49,6 +50,7 @@
 #include "goldfish/metrics/metrics_reporter.h"
 #include "goldfish/metrics/studio_stats_wrapper.h"
 #include "goldfish/metrics/testing/fake_metrics_writer.h"
+#include "goldfish/metrics/uuid.h"
 #include "goldfish/storage/storage_capacity.h"
 #include "vulkan/vulkan.h"
 
@@ -114,7 +116,7 @@ class PrelaunchTest : public ::testing::Test {
     HardwareConfig hw_{};
     NiceMock<MockAvd> avd_;
     FeatureFlags feature_flags_;
-    ::goldfish::metrics::MetricsReporter reporter_;
+    ::goldfish::metrics::MetricsReporter reporter_{::goldfish::metrics::Uuid::Generate()};
     FakeMetricsWriter* metrics_writer_ = nullptr;
 };
 
@@ -517,7 +519,8 @@ TEST_F(PrelaunchTest, RejectsReadOnlyCombinedWithWipeDataBeforeProbingLockingOrM
     ASSERT_TRUE(std::holds_alternative<PrelaunchExit>(result));
     const auto& exit_res = std::get<PrelaunchExit>(result);
     EXPECT_EQ(exit_res.exit_code, 1);
-    EXPECT_TRUE(exit_res.studio_fatal_message.empty());
+    EXPECT_THAT(exit_res.studio_fatal_message,
+                HasSubstr("-read-only and -wipe-data cannot be used together"));
     EXPECT_EQ(gpu_selector_calls, 0);
     EXPECT_FALSE(android::base::file::exists(avd_base_dir_ / "hardware-qemu.ini.lock"));
     EXPECT_FALSE(android::base::file::exists(avd_base_dir_ / "multiinstance.lock"));
@@ -1010,6 +1013,53 @@ TEST_F(PrelaunchTest, ForwardsTmpDirectoryIntoAvdWritableOptions) {
     });
 
     EXPECT_TRUE(std::holds_alternative<PrelaunchSession>(result));
+}
+
+TEST_F(PrelaunchTest, SessionLockIoErrorPopulatesStudioFatalMessage) {
+    // A non-Unavailable session lock error (e.g., content dir path is a regular file)
+    // populates studio_fatal_message and aborts before PrepareWritableState.
+    const std::filesystem::path file_as_content_dir = temp_dir_.path / "not_a_dir_测试_🚀_é";
+    {
+        std::ofstream ofs(file_as_content_dir, std::ios::trunc);
+        ofs << "not a directory";
+    }
+    ON_CALL(avd_, GetContentPath()).WillByDefault(Return(file_as_content_dir));
+    EXPECT_CALL(avd_, PrepareWritableState(_)).Times(0);
+
+    AndroidOptions opts{};
+    const PrelaunchResult result = PreparePrelaunchSession({
+        .avd = avd_,
+        .opts = opts,
+        .feature_flags = feature_flags_,
+        .reporter = reporter_,
+        .select_gpu_fn = FakeLavapipeGpuSelector(),
+    });
+
+    ASSERT_TRUE(std::holds_alternative<PrelaunchExit>(result));
+    const auto& exit = std::get<PrelaunchExit>(result);
+    EXPECT_EQ(exit.exit_code, 1);
+    EXPECT_THAT(exit.studio_fatal_message, HasSubstr("Failed to acquire AVD session lock:"));
+}
+
+TEST_F(PrelaunchTest, PrepareWritableStateErrorPopulatesStudioFatalMessage) {
+    EXPECT_CALL(avd_, PrepareWritableState(_))
+            .WillOnce(Return(absl::PermissionDeniedError("Cannot write hardware-qemu.ini")));
+
+    AndroidOptions opts{};
+    const PrelaunchResult result = PreparePrelaunchSession({
+        .avd = avd_,
+        .opts = opts,
+        .feature_flags = feature_flags_,
+        .reporter = reporter_,
+        .select_gpu_fn = FakeLavapipeGpuSelector(),
+    });
+
+    ASSERT_TRUE(std::holds_alternative<PrelaunchExit>(result));
+    const auto& exit = std::get<PrelaunchExit>(result);
+    EXPECT_EQ(exit.exit_code, 1);
+    EXPECT_EQ(exit.studio_fatal_message,
+              "Failed to prepare writable state for AVD 'Pixel_9_API_36': Cannot write "
+              "hardware-qemu.ini");
 }
 
 }  // namespace

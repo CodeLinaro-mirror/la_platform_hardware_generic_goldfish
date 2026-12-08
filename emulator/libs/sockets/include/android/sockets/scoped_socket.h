@@ -43,11 +43,7 @@ class ScopedSocket {
         }
     }
 
-    int release() {
-        int result = mSocket;
-        mSocket = -1;
-        return result;
-    }
+    int release() { return std::exchange(mSocket, -1); }
 
     void reset(int socket) {
         close();

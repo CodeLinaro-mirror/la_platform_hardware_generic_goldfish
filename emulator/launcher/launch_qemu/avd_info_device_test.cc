@@ -393,6 +393,31 @@ TEST(AvdInfoDeviceTest, PassesMonitorAdbWhenEnabled) {
                 HasSubstr(",monitor_adb=true,"));
 }
 
+TEST(AvdInfoDeviceTest, PassesLegacyWifiOnlyWhenLegacyWifiFeatureIsActive) {
+    using S = android_studio::EmulatorFeatureFlagState;
+    const auto get_props = [](bool no_wifi, bool virtio_wifi, bool wifi) {
+        AndroidOptions opts{};
+        opts.no_wifi = no_wifi;
+        FakeEmulator emu(opts);
+        emu.feature_flags().SetEnabledOverride(S::VIRTIO_WIFI, virtio_wifi);
+        emu.feature_flags().SetEnabledOverride(S::WIFI, wifi);
+        AvdInfoDevice dev(/*factory_boot=*/false);
+        EXPECT_THAT(dev.initialize(emu.config()), absl_testing::IsOk());
+        const std::vector<std::string> params = dev.getQemuParameters(emu.config());
+        EXPECT_THAT(params, ElementsAre(Eq("-device"), StartsWith("avdstart,")));
+        return params.back();
+    };
+
+    EXPECT_THAT(get_props(/*no_wifi=*/false, /*virtio_wifi=*/false, /*wifi=*/true),
+                HasSubstr(",legacy_wifi=true,"));
+    EXPECT_THAT(get_props(/*no_wifi=*/false, /*virtio_wifi=*/true, /*wifi=*/true),
+                Not(HasSubstr("legacy_wifi=")));
+    EXPECT_THAT(get_props(/*no_wifi=*/false, /*virtio_wifi=*/false, /*wifi=*/false),
+                Not(HasSubstr("legacy_wifi=")));
+    EXPECT_THAT(get_props(/*no_wifi=*/true, /*virtio_wifi=*/false, /*wifi=*/true),
+                Not(HasSubstr("legacy_wifi=")));
+}
+
 TEST(AvdInfoDeviceTest, PassesEscapedAndUnicodeLogcatOutputOnLegacyApi) {
     for (const std::string_view build_type : {"userdebug", "eng"}) {
         std::string logcat_path = "/tmp/测试_🚀_é/log,cat.txt";

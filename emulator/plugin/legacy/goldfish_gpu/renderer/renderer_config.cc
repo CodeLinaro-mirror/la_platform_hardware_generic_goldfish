@@ -55,7 +55,11 @@ absl::Status BuildFeatureSet(std::string_view renderer_features, bool egl_on_egl
     const bool vulkan_supported = IsGoldfishGpuVulkanSupported(guest_api_level);
     features->EglOnEgl.setEnabled(egl_on_egl);
     features->GlesDynamicVersion.setEnabled(true);
-    features->NoDelayCloseColorBuffer.setEnabled(true);
+    // Keep NoDelayCloseColorBuffer off (matching advancedFeatures.ini): API 26-27
+    // guests run with RefCountPipe disabled and rely on FrameBuffer's delayed-close
+    // grace window when SurfaceFlinger closes a ColorBuffer before another process
+    // (e.g. screencap via gralloc_lock/rcReadColorBuffer) opens or reads it.
+    features->NoDelayCloseColorBuffer.setEnabled(false);
     features->Surfaceless.setEnabled(true);
     // API 31..36 (goldfish_pipe) runs host Vulkan emulation alongside host GLES
     // by default, with HostComposition over renderControl. GuestAngle images opt
@@ -73,11 +77,9 @@ absl::Status BuildFeatureSet(std::string_view renderer_features, bool egl_on_egl
     features->VulkanEtc2Emulation.setEnabled(true);
 
     // GlDirectMem + HasSharedSlotsHostMemoryAllocator provide BAR 1 DMA via
-    // goldfish_address_space. Keep GlDma/GlDma2 disabled because they advertise
-    // ANDROID_EMU_dma_v1/v2 for the legacy /dev/goldfish_pipe DMA ioctl
-    // (kPipeCmdDmaHostMap), which is not supported and causes API <= 34
-    // GL2Encoder::s_glMapBufferRange/s_glUnmapBuffer to pass unmapped pipe
-    // physical addresses to s_glUnmapBufferDMA.
+    // goldfish_address_space. GlDma (ANDROID_EMU_dma_v1, legacy pipe DMA through
+    // kPipeCmdDmaHostMap) is off by default; the launcher turns it on for
+    // API <= 28 guests, which cannot use GlDirectMem. GlDma2 stays off.
     static constexpr const char* kGoldfishDefaultFeatures[] = {
         "RefCountPipe:enabled",           "HasSharedSlotsHostMemoryAllocator:enabled",
         "VirtioGpuNext:disabled",         "VirtioGpuNativeSync:disabled",

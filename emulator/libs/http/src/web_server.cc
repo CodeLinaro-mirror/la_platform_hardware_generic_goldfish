@@ -215,7 +215,7 @@ absl::Status WebServer::Start(bool blocking) {
         return absl::OkStatus();
     };
 
-    auto status = PostAndWaitOrRun(state_->loop, create_fn);
+    auto status = PostAndWaitOrRun(state_->loop, std::move(create_fn));
     if (!status.ok()) {
         return status;
     }
@@ -271,7 +271,7 @@ void WebServer::State::Stop() {
 
     if (loop != nullptr && !loop->IsOnLoopThread()) {
         if (loop->GetState() == async::LooperStatusEvent::State::kRunning) {
-            loop->PostAndWait(cleanup_fn).IgnoreError();
+            loop->PostAndWait(std::move(cleanup_fn)).IgnoreError();
         } else {
             cleanup_fn();
         }

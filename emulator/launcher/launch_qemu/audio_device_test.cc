@@ -233,8 +233,8 @@ TEST(AudioDeviceTest, DetectHostAudioBackendPlatformBehavior) {
     sys.EnvSet("XDG_RUNTIME_DIR", "");
     EXPECT_EQ(AudioDevice::detectHostAudioBackend(), "");
 
-    const std::filesystem::path unicode_runtime = std::filesystem::path(testing::TempDir()) /
-                                                  "pulse-\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E";
+    const std::filesystem::path unicode_runtime =
+            sys.GetTempRoot()->Path() / "pulse-\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E";
     const std::filesystem::path pulse_dir = unicode_runtime / "pulse";
     ASSERT_OK(base::file::mkdir_recursive(pulse_dir, 0700U));
     const std::filesystem::path pid_file = pulse_dir / "pid";
@@ -242,8 +242,6 @@ TEST(AudioDeviceTest, DetectHostAudioBackendPlatformBehavior) {
 
     sys.EnvSet("XDG_RUNTIME_DIR", unicode_runtime.string());
     EXPECT_EQ(AudioDevice::detectHostAudioBackend(), "pa");
-
-    EXPECT_OK(base::file::rm_recursive(unicode_runtime));
 #endif
 }
 

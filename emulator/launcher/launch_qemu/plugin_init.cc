@@ -33,8 +33,8 @@ namespace {
 constexpr std::string_view kPassthroughLoggingAndCrashVars[] = {
     "AEMU_NO_LOG_SINK",
     android::crashreport::kEnableCrashReportingEnvVar,
+    android::crashreport::kUploadConsentEnvVar,
     "ANDROID_EMU_PERFETTO_TRACE",
-    "ANDROID_TMP",
 };
 
 }  // namespace
@@ -73,8 +73,7 @@ absl::flat_hash_map<std::string, std::string> PluginInit::getQemuEnv(
         {std::string(android::crashreport::kCrashpadHandlerEnvVar),
          emulator.emulator_paths().crashpad_handler_binary.string()},
         {std::string(android::crashreport::kCrashDatabaseEnvVar),
-         android::crashreport::CrashSystem::ResolveDatabaseDirectory(
-                 emulator.user_paths().tmp_directory)
+         android::crashreport::ResolveDatabaseDirectory(emulator.user_paths().tmp_directory)
                  .string()},
         // ANDROID_EMULATOR_LIBRARY_DIR is used by QEMU's aemu_main.c to locate
         // the goldfish plugin library and by gfxstream to locate the GL and

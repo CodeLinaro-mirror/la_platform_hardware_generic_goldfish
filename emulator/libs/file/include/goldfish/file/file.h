@@ -36,6 +36,16 @@ absl::StatusOr<fs::path> make_relative(const fs::path& path, const fs::path& bas
 absl::StatusOr<fs::path> make_canonical(const fs::path& path) noexcept;
 absl::StatusOr<fs::path> read_symlink(const fs::path& path) noexcept;
 
+// Returns `path` with any trailing directory separators and `/.` segments
+// stripped while preserving root paths such as `/` or `C:\`. Does not collapse
+// `..` segments, so callers performing symlink-aware path validation can use
+// this without bypassing intermediate symlinks.
+fs::path strip_trailing_separators(const fs::path& path);
+
+// Returns `path` lexically normalized with any trailing directory separators
+// and `/.` segments stripped while preserving root paths such as `/` or `C:\`.
+fs::path normalize_path(const fs::path& path);
+
 bool exists(const fs::path& path) noexcept;
 
 bool is_file(const fs::path& path) noexcept;

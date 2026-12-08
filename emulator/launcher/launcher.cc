@@ -143,21 +143,14 @@ absl::StatusOr<PortRange> ParsePortsSearchRangeOption(const char* raw_value) {
 
 absl::Status send_emulator_grpc_shutdown(int serial_number,
                                          const std::filesystem::path& discovery_directory) {
-    if (discovery_directory.empty()) {
-        return absl::InvalidArgumentError("Emulator discovery directory must not be empty");
-    }
-    if (!android::base::file::is_dir(discovery_directory)) {
-        return absl::NotFoundError(
-                absl::StrCat("Emulator discovery directory does not exist or is not a directory: ",
-                             discovery_directory.string()));
-    }
+    ASSIGN_OR_RETURN(const auto advertisement,
+                     ::goldfish::discovery::EmulatorAdvertisement::Create(discovery_directory));
     // TODO it would be good to share this grpc connection with the telnet console.
     ASSIGN_OR_RETURN(
             auto client,
             android::emulation::control::EmulatorGrpcClientBuilder()
-                    .ForDiscoveredEmulator(
-                            {{"port.serial", std::to_string(serial_number)}},
-                            ::goldfish::discovery::EmulatorAdvertisement(discovery_directory))
+                    .ForDiscoveredEmulator({{"port.serial", std::to_string(serial_number)}},
+                                           advertisement)
                     .BuildBlocking());
     RETURN_IF_ERROR(client->Connect(absl::Seconds(2)));
 
@@ -303,8 +296,10 @@ class Launcher {
                             }
                         });
                     }
-                    if (!use_netsim_ ||
-                        !UseNetsimModem(config_.opts.no_netsim_modem, config_.avd->ApiLevel())) {
+                    const int api_level = config_.avd->ApiLevel();
+                    if (!UsesLegacyGsmPipe(api_level) &&
+                        (!use_netsim_ ||
+                         !UseNetsimModem(config_.opts.no_netsim_modem, api_level))) {
                         config_.event_loop
                                 .Post([this, chardevs]() { init_modem_simulator(chardevs); })
                                 .IgnoreError();
@@ -457,7 +452,8 @@ class Launcher {
     absl::Status setup_emulator_ports(const AndroidOptions& opts,
                                       ::goldfish::async::EventLoop& event_loop) {
         auto console_controller = std::make_unique<::goldfish::telnet::LegacyConsoleController>(
-                *config_.socket_factory, &event_loop, *config_.metrics_reporter);
+                *config_.socket_factory, &event_loop, *config_.metrics_reporter,
+                config_.user_paths.discovery_directory);
         // -port/-ports skip the free port search, so they may run with only IPv6
         // loopback (b/505949436).
         constexpr auto kExplicitPort =
@@ -645,10 +641,10 @@ class Launcher {
     }
 
     bool has_qemu_minidump() const {
-        if (!config_.metrics_reporter || config_.crash_system == nullptr) {
+        if (!config_.metrics_reporter) {
             return false;
         }
-        const auto reports = config_.crash_system->GetReportsBySession();
+        const auto reports = config_.get_crash_reports();
         const auto it = reports.find(config_.metrics_reporter->session_id());
         return it != reports.end() &&
                it->second.process_type != android::crashreport::ProcessType::kLauncher;
@@ -845,6 +841,9 @@ class Launcher {
 }  // namespace
 
 absl::StatusOr<int> RunLauncher(LauncherConfig config) {
+    if (!config.get_crash_reports) {
+        return absl::InvalidArgumentError("LauncherConfig::get_crash_reports must not be null.");
+    }
     auto& event_loop = config.event_loop;
 
     Launcher l(std::move(config));
