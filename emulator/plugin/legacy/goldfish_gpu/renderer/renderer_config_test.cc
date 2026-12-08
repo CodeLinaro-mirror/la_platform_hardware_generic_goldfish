@@ -74,6 +74,7 @@ TEST(RendererConfigTest, FeatureSetGoldfishDefaults) {
     EXPECT_TRUE(features.GlDirectMem.enabled());
     EXPECT_TRUE(features.HasSharedSlotsHostMemoryAllocator.enabled());
     EXPECT_TRUE(features.RefCountPipe.enabled());
+    EXPECT_FALSE(features.NoDelayCloseColorBuffer.enabled());
     EXPECT_TRUE(features.GlesDynamicVersion.enabled());
     EXPECT_TRUE(features.Surfaceless.enabled());
     EXPECT_FALSE(features.EglOnEgl.enabled());
