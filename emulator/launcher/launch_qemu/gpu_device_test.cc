@@ -390,6 +390,18 @@ TEST(GpuDeviceTest, LinuxStaticTlsTunablesEnv) {
                 testing::Contains(Pair("GLIBC_TUNABLES", "glibc.rtld.optional_static_tls=65536")));
 }
 
+namespace {
+
+::goldfish::gpu::GpuSelection MakeLinuxHostGpuSelection() {
+    return {
+        .requested_gpu_mode = "host",
+        .emu_renderer = "host",
+        .vulkan_icd = "",
+    };
+}
+
+}  // namespace
+
 TEST(GpuDeviceTest, LinuxAngleLibraryPathPrependsAngleAndPreservesExistingLdPath) {
     base::TestSystem sys("");
     const fs::path lib64_dir = sys.GetTempRoot()->Path() / "lib64";
@@ -400,6 +412,7 @@ TEST(GpuDeviceTest, LinuxAngleLibraryPathPrependsAngleAndPreservesExistingLdPath
 
     FakeEmulator emu;
     emu.emulator_paths().lib64_directory = lib64_dir;
+    emu.gpu_selection() = MakeLinuxHostGpuSelection();
     HardwareConfig hw;
     EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
 
@@ -407,7 +420,7 @@ TEST(GpuDeviceTest, LinuxAngleLibraryPathPrependsAngleAndPreservesExistingLdPath
     GpuDevice dev("gpu0", snapshot_dev);
     EXPECT_OK(dev.initialize(emu.config()));
 
-    // Unconditionally prepends lib64/gles_angle and lib64/vulkan and sets
+    // Prepends lib64/gles_angle and lib64/vulkan for host GPU mode and sets
     // ANGLE_DEFAULT_PLATFORM=vulkan regardless of host environment variables.
     EXPECT_THAT(
             dev.getQemuEnv(emu.config()),
@@ -431,6 +444,92 @@ TEST(GpuDeviceTest, LinuxAngleLibraryPathPrependsAngleAndPreservesExistingLdPath
                                                     ":", lib64_dir.string(), ":/custom/lib"))));
 }
 
+TEST(GpuDeviceTest, LinuxAngleLibraryPathSkipsAngleForLavapipe) {
+    base::TestSystem sys("");
+    const fs::path lib64_dir = sys.GetTempRoot()->Path() / "lib64";
+    const fs::path angle_dir = lib64_dir / "gles_angle";
+    const fs::path vulkan_dir = lib64_dir / "vulkan";
+    ASSERT_OK(base::file::mkdir_recursive(angle_dir, 0755));
+    ASSERT_OK(base::file::mkdir_recursive(vulkan_dir, 0755));
+
+    FakeEmulator emu;
+    emu.emulator_paths().lib64_directory = lib64_dir;
+    HardwareConfig hw;
+    EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+
+    SnapshotDevice snapshot_dev;
+    GpuDevice dev("gpu0", snapshot_dev);
+    EXPECT_OK(dev.initialize(emu.config()));
+    ASSERT_EQ(dev.getVulkanIcd(), "lavapipe");
+
+    // Even when lib64/gles_angle exists and ANGLE_DEFAULT_PLATFORM=vulkan or LD_LIBRARY_PATH is
+    // set in the host environment, Lavapipe leaves LD_LIBRARY_PATH untouched so QEMU uses bundled
+    // Mesa GLES in lib64/ (b/593462555), and logs nothing about ANGLE GLES libraries.
+    sys.EnvSet("ANGLE_DEFAULT_PLATFORM", "vulkan");
+    sys.EnvSet("LD_LIBRARY_PATH", "/custom/lib");
+    {
+        ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(_, _, HasSubstr("ANGLE GLES"))).Times(0);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kError, _, _)).Times(0);
+        log.StartCapturingLogs();
+        const auto env = dev.getQemuEnv(emu.config());
+        log.StopCapturingLogs();
+
+        EXPECT_THAT(env, Not(testing::Contains(Pair("LD_LIBRARY_PATH", _))));
+    }
+
+    // Missing lib64_directory does not log an ANGLE configuration error under Lavapipe.
+    emu.emulator_paths().lib64_directory.clear();
+    {
+        ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+        EXPECT_CALL(log, Log(absl::LogSeverity::kError, _, _)).Times(0);
+        log.StartCapturingLogs();
+        const auto env = dev.getQemuEnv(emu.config());
+        log.StopCapturingLogs();
+
+        EXPECT_THAT(env, Not(testing::Contains(Pair("LD_LIBRARY_PATH", _))));
+    }
+}
+
+TEST(GpuDeviceTest, LinuxAngleLibraryPathUsesAngleForLavapipeWhenEnabledByEnv) {
+    base::TestSystem sys("");
+    const fs::path lib64_dir = sys.GetTempRoot()->Path() / "lib64";
+    const fs::path angle_dir = lib64_dir / "gles_angle";
+    const fs::path vulkan_dir = lib64_dir / "vulkan";
+    ASSERT_OK(base::file::mkdir_recursive(angle_dir, 0755));
+    ASSERT_OK(base::file::mkdir_recursive(vulkan_dir, 0755));
+
+    FakeEmulator emu;
+    emu.emulator_paths().lib64_directory = lib64_dir;
+    HardwareConfig hw;
+    EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
+
+    SnapshotDevice snapshot_dev;
+    GpuDevice dev("gpu0", snapshot_dev);
+    EXPECT_OK(dev.initialize(emu.config()));
+    ASSERT_EQ(dev.getVulkanIcd(), "lavapipe");
+
+    // Only AEMU_ENABLE_GLES_ANGLE=1 opts Lavapipe in to host ANGLE.
+    sys.EnvSet("AEMU_ENABLE_GLES_ANGLE", "0");
+    EXPECT_THAT(dev.getQemuEnv(emu.config()), Not(testing::Contains(Pair("LD_LIBRARY_PATH", _))));
+
+    // Once opted in, Lavapipe gets the same LD_LIBRARY_PATH and log line as host GPU mode.
+    sys.EnvSet("AEMU_ENABLE_GLES_ANGLE", "1");
+    sys.EnvSet("LD_LIBRARY_PATH", "/custom/lib");
+    ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, _,
+                         AllOf(HasSubstr("Using ANGLE GLES libraries from"),
+                               HasSubstr(angle_dir.string()))));
+    EXPECT_CALL(log, Log(absl::LogSeverity::kError, _, _)).Times(0);
+    log.StartCapturingLogs();
+    const auto env = dev.getQemuEnv(emu.config());
+    log.StopCapturingLogs();
+
+    EXPECT_THAT(env, testing::Contains(Pair("LD_LIBRARY_PATH",
+                                            absl::StrCat(angle_dir.string(), ":",
+                                                         vulkan_dir.string(), ":/custom/lib"))));
+}
+
 TEST(GpuDeviceTest, LinuxAngleLibraryPathWithoutVulkanSubdirAndWithNonAsciiPath) {
     base::TestSystem sys("");
     const fs::path unicode_root =
@@ -443,6 +542,7 @@ TEST(GpuDeviceTest, LinuxAngleLibraryPathWithoutVulkanSubdirAndWithNonAsciiPath)
 
     FakeEmulator emu;
     emu.emulator_paths().lib64_directory = lib64_dir;
+    emu.gpu_selection() = MakeLinuxHostGpuSelection();
     HardwareConfig hw;
     EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
 
@@ -462,6 +562,7 @@ TEST(GpuDeviceTest, LinuxAngleLibraryPathLogsErrorWhenGlesAngleDirMissing) {
 
     FakeEmulator emu;
     emu.emulator_paths().lib64_directory = lib64_dir;
+    emu.gpu_selection() = MakeLinuxHostGpuSelection();
     HardwareConfig hw;
     EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
 
@@ -484,6 +585,7 @@ TEST(GpuDeviceTest, LinuxAngleLibraryPathLogsErrorWhenLib64DirEmptyOrNotDirector
 
     FakeEmulator emu;
     emu.emulator_paths().lib64_directory.clear();
+    emu.gpu_selection() = MakeLinuxHostGpuSelection();
     HardwareConfig hw;
     EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(ReturnRef(hw));
 
