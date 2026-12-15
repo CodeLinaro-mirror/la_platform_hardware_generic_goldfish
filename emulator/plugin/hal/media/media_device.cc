@@ -415,8 +415,7 @@ class MediaDevice final : public IMediaDevice, public std::enable_shared_from_th
             pending_reads_.pop_front();
             pending_read_bytes_ -= request.accounted_bytes;
             in_flight_read_bytes_ = request.accounted_bytes;
-            in_flight_read_trailing_queue_full_ = request.trailing_queue_full;
-            request.trailing_queue_full = 0;
+            in_flight_read_trailing_queue_full_ = std::exchange(request.trailing_queue_full, 0);
             reading_incoming_ = true;
         }
         for (;;) {
@@ -465,8 +464,8 @@ class MediaDevice final : public IMediaDevice, public std::enable_shared_from_th
                 pending_reads_.pop_front();
                 pending_read_bytes_ -= next_request.accounted_bytes;
                 in_flight_read_bytes_ = next_request.accounted_bytes;
-                in_flight_read_trailing_queue_full_ = next_request.trailing_queue_full;
-                next_request.trailing_queue_full = 0;
+                in_flight_read_trailing_queue_full_ =
+                        std::exchange(next_request.trailing_queue_full, 0);
             }
             request = std::move(next_request);
         }

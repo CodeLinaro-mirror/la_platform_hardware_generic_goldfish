@@ -26,6 +26,7 @@
 #include <system_error>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "absl/base/no_destructor.h"
@@ -785,50 +786,6 @@ class HostSystem : public System {
 #endif
     }
 
-    fs::path GetTempDir() const override {
-#ifdef _WIN32
-        Win32UnicodeString path(PATH_MAX);
-        DWORD retval = GetTempPathW(path.size(), path.data());
-        if (retval > path.size()) {
-            path.resize(static_cast<size_t>(retval));
-            retval = GetTempPathW(path.size(), path.data());
-        }
-        if (!retval) {
-            // Best effort!
-            return std::string("C:\\Temp");
-        }
-        path.resize(retval);
-        // The result of GetTempPath() is already user-dependent
-        // so don't append the username or userid to the result.
-        path.append(L"\\AndroidEmulator");
-        ::_wmkdir(path.c_str());
-        return path.toString();
-#else   // !_WIN32
-        std::string result;
-        const char* tmppath = getenv("ANDROID_TMP");
-        if (!tmppath) {
-            const char* user = getenv("USER");
-            if (user == nullptr || user[0] == '\0') {
-                user = "unknown";
-            }
-            result = "/tmp/android-";
-            result += user;
-        } else {
-            result = tmppath;
-        }
-
-        fs::path tmp(result);
-        if (!file::exists(tmp)) {
-            file::mkdir_recursive(tmp, 744).IgnoreError();
-        }
-
-        if (!file::exists(tmp)) {
-            LOG(FATAL) << "Failed to create: " << tmp;
-        }
-        return result;
-#endif  // !_WIN32
-    }
-
     bool GetEnableCrashReporting() const override {
         const bool defaultValue = true;
 
@@ -882,9 +839,7 @@ const char* System::k_library_search_list_env_var_name = "LD_LIBRARY_PATH";
 
 // static
 System* System::SetForTesting(System* system) {
-    System* result = sSystemForTesting;
-    sSystemForTesting = system;
-    return result;
+    return std::exchange(sSystemForTesting, system);
 }
 
 System* System::hostSystem() {

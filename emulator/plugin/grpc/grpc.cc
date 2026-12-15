@@ -18,12 +18,17 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <system_error>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/random/random.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/escaping.h"
 
 #include "android/control/interceptor/breadcrumb_interceptor.h"
@@ -34,6 +39,7 @@
 #include "android/emulation/control/allow_list.h"
 #include "android/emulation/control/basic_token_auth.h"
 #include "android/emulation/control/emulator_controller.h"
+#include "android/emulation/control/incubating/car_service.h"
 #include "android/emulation/control/incubating/modem_service.h"
 #include "android/emulation/control/incubating/screen_recording_impl.h"
 #include "android/emulation/control/incubating/sensor_service_incubating.h"
@@ -42,6 +48,7 @@
 #include "android/emulation/control/service_forwarder_impl.h"
 #include "android/emulation/control/snapshot_service_impl.h"
 #include "android/emulation/control/ui_controller_forwarder.h"
+#include "android/goldfish/constants.h"
 #include "android/sockets/scoped_socket.h"
 #include "android/sockets/socket_utils.h"
 #include "android/status/status_macros.h"
@@ -52,6 +59,7 @@
 #include "goldfish/async/qemu_event_loop.h"
 #include "goldfish/avd/avd_info.h"
 #include "goldfish/avd/global_event_loop.h"
+#include "goldfish/discovery/discovery_cmdline.h"
 #include "goldfish/discovery/emulator_advertisement.h"
 #include "goldfish/display/abstract_multi_display.h"
 #include "goldfish/file/file.h"
@@ -86,6 +94,8 @@ using namespace ::android::emulation::control;
 using ::android::goldfish::VmOperations;
 using ::goldfish::async::EventLoop;
 using ::goldfish::async::QemuEventLoop;
+using ::goldfish::discovery::BuildDiscoveryCmdline;
+using ::goldfish::discovery::DecodeCmdlineTags;
 using ::goldfish::discovery::EmulatorAdvertisement;
 using ::goldfish::discovery::EmulatorProperties;
 using ::goldfish::display::IMultiDisplay;
@@ -103,6 +113,7 @@ struct GrpcConfig {
     fs::path allow_list_path;
     fs::path discovery_path;
     fs::path launcher_dir;
+    std::vector<std::string> cmdline_tags;
     std::vector<std::string> custom_jwt_public_keys;
     bool enable_logging{false};
     bool enable_embedded{false};
@@ -143,6 +154,9 @@ std::vector<std::shared_ptr<::grpc::Service>> CreateServices(avd::AvdUniverse& a
     services.emplace_back(std::make_shared<SnapshotServiceImpl>(*vm_operations));
     services.emplace_back(std::make_shared<::android::emulation::control::VehicleServiceImpl>(
             avd_universe.GetVehicleChannel()));
+    services.emplace_back(
+            std::make_shared<::android::emulation::control::incubating::CarServiceImpl>(
+                    avd_universe.GetVehicleChannel()));
     auto service_forwarder =
             std::make_shared<::android::emulation::forwarding::ServiceForwarderImpl>();
     services.emplace_back(service_forwarder);
@@ -171,6 +185,11 @@ std::vector<std::shared_ptr<::grpc::Service>> CreateServices(avd::AvdUniverse& a
                      << avd_universe.Props().avd_display_name
                      << "': netsim_modem=true, but no netsimd endpoint is available. Verify that "
                         "netsimd started successfully and '-no-netsim' is not set.";
+    } else if (::android::goldfish::UsesLegacyGsmPipe(avd_universe.Props().avd_api)) {
+        LOG(INFO) << "Skipping gRPC ModemService registration on API "
+                  << avd_universe.Props().avd_api
+                  << ": guest telephony uses the in-process LegacyModem over pipe:qemud:gsm "
+                     "(gRPC ModemService is not yet wired to LegacyModem).";
     } else {
         LOG(WARNING) << "Skipping gRPC ModemService registration: modem_simulator_port="
                      << modem_simulator_port
@@ -223,6 +242,17 @@ bool IsLocalAddress(const std::string& addr) {
 void GrpcSetNetsimModem(Object* obj, bool v, Error** /*errp*/) {
     GrpcDev* grpc_device = GRPC_DEV(obj);
     grpc_device->config->netsim_modem = v;
+}
+
+void GrpcSetCmdlineTags(Object* obj, const char* value, Error** errp) {
+    GrpcDev* grpc_device = GRPC_DEV(obj);
+    const std::string_view encoded = value != nullptr ? value : "";
+    absl::StatusOr<std::vector<std::string>> decoded = DecodeCmdlineTags(encoded);
+    if (!decoded.ok()) {
+        error_setg(errp, "%s", std::string(decoded.status().message()).c_str());
+        return;
+    }
+    grpc_device->config->cmdline_tags = std::move(*decoded);
 }
 
 struct PortRes {
@@ -376,10 +406,11 @@ EmulatorProperties CreateProps(const GrpcConfig* config, const avd::AvdUniverse&
         {"avd.id", avdprops.avd_id},
         {"avd.dir", avdprops.avd_content_path.string()},
         {"launcher.dir", config->launcher_dir.string()},
-        {"cmdline", absl::StrJoin({"\"qemu-system-x86_64\"", "\"@dummy\"",
-                                   (config->enable_embedded ? "\"-qt-hide-window\"" : ""),
-                                   (config->use_token ? "\"-grpc-use-token\"" : "")},
-                                  " ")},
+        {"cmdline", BuildDiscoveryCmdline({
+                        .enable_embedded = config->enable_embedded,
+                        .use_token = config->use_token,
+                        .cmdline_tags = config->cmdline_tags,
+                    })},
         {"grpc.port", std::to_string(config->port)},
         {"grpc.allowlist", config->allow_list_path.string()},
     };
@@ -494,7 +525,14 @@ void grpc_realize(DeviceState* dev, Error** errp) {
         config->allow_list = loadAllowlist(config->allow_list_path);
     }
 
-    config->advertiser = std::make_unique<EmulatorAdvertisement>(config->discovery_path);
+    auto advertiser = EmulatorAdvertisement::Create(config->discovery_path);
+    if (!advertiser.ok()) {
+        LOG(ERROR) << "Failed to initialize emulator advertiser: " << advertiser.status();
+        error_setg(errp, "failed to initialize emulator advertiser: %s",
+                   std::string(advertiser.status().message()).c_str());
+        return;
+    }
+    config->advertiser = std::make_unique<EmulatorAdvertisement>(*std::move(advertiser));
     auto cred_conf = GetCredConf(*config);
     if (!cred_conf.ok()) {
         LOG(ERROR) << "failed to load grpc credentials config: " << cred_conf.status();
@@ -521,6 +559,16 @@ void grpc_realize(DeviceState* dev, Error** errp) {
     avd::AvdUniverse& avd_universe = goldfish::avd::GetAvd();
     config->grpc_services =
             CreateServices(avd_universe, config->modem_simulator_port, config->netsim_modem);
+    if (config->modem_simulator_port > 0) {
+        const int modem_port = config->modem_simulator_port;
+        avd_universe.RegisterPostSnapshotLoadCallback([modem_port]() {
+            if (auto status = ModemSimulatorClient(modem_port).OnSnapshotLoaded(); !status.ok()) {
+                LOG(WARNING) << "Failed to restore modem simulator state after snapshot load on "
+                                "port "
+                             << modem_port << ": " << status;
+            }
+        });
+    }
     auto interceptors = CreateInterceptors(config->enable_logging, config->idle_timeout);
 
     ::grpc::ServerBuilder builder;
@@ -743,6 +791,12 @@ void grpc_class_init(ObjectClass* oc, const void* data) {
     object_class_property_add_bool(oc, "netsim_modem", nullptr, GrpcSetNetsimModem);
     object_class_property_set_description(
             oc, "netsim_modem", "Enable gRPC ModemService backed by netsimd's CellService.");
+
+    object_class_property_add_str(oc, "cmdline_tags", nullptr, GrpcSetCmdlineTags);
+    object_class_property_set_description(
+            oc, "cmdline_tags",
+            "Optional encoded metadata tags appended in order to the discovery file cmdline as "
+            "-tag <value> pairs.");
 
     DeviceClass* dc = DEVICE_CLASS(oc);
     dc->realize = grpc_realize;

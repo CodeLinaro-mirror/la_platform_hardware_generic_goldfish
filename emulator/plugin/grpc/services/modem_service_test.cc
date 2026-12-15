@@ -538,9 +538,7 @@ class ModemServiceAsyncPollTest : public ModemServiceTest {
     // Completes the poll that is in flight.
     void CompletePoll(absl::StatusOr<std::vector<ClientCall>> result) {
         ASSERT_TRUE(pending_poll_) << "CompletePoll called with no poll in flight.";
-        ListCallsCallback callback = std::move(pending_poll_);
-        pending_poll_ = nullptr;
-        std::move(callback)(std::move(result));
+        std::exchange(pending_poll_, nullptr)(std::move(result));
     }
 
     static ClientCall IncomingCall(std::string number) {

@@ -61,7 +61,9 @@ class TestSystem : public System {
             , app_data_dir_(std::move(app_data_dir))
             , temp_dir_(std::make_unique<TestTempDir>("TestSystem"))
             , prev_system_(System::SetForTesting(this))
-            , times_() {}
+            , times_() {
+        EnvSet("ANDROID_TMP", temp_dir_->PathString());
+    }
 
     ~TestSystem() override { System::SetForTesting(prev_system_); }
 
@@ -179,9 +181,6 @@ class TestSystem : public System {
     CpuTime GetCpuTime() const override { return cpu_time_; }
 
     void SetCpuTime(const CpuTime& cpu_time) { cpu_time_ = cpu_time; }
-
-    // TODO remove.
-    fs::path GetTempDir() const override { return "/tmp"; }
 
     bool GetEnableCrashReporting() const override { return true; }
 

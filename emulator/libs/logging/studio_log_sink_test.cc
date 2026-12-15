@@ -20,9 +20,10 @@
 
 #include "absl/log/globals.h"
 #include "absl/log/log_sink_registry.h"
-#include "android/base/color_log_sink.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+
+#include "android/base/color_log_sink.h"
 
 namespace android::base {
 namespace {
@@ -87,8 +88,15 @@ TEST_F(StudioLogSinkTest, OwnsConstructedLabelAfterTemporaryExpires) {
 TEST_F(StudioLogSinkTest, ExitWithStudioFatalMessageExitsQuietlyWithCodeOne) {
     SetStudioLogStreamForTesting(&std::cerr);
     EXPECT_EXIT(ExitWithStudioFatalMessage("Insufficient disk space."),
+                ::testing::ExitedWithCode(1), "FATAL        \\| Insufficient disk space\\.");
+}
+
+TEST_F(StudioLogSinkTest, ExitWithStudioFatalMessageCollapsesMultilineMessageOntoSingleFatalLine) {
+    SetStudioLogStreamForTesting(&std::cerr);
+    EXPECT_EXIT(ExitWithStudioFatalMessage(
+                        "Unknown AVD name [foo].\r\n\n  ANDROID_AVD_HOME has no foo.ini  \n"),
                 ::testing::ExitedWithCode(1),
-                "FATAL        \\| Insufficient disk space\\.");
+                "FATAL        \\| Unknown AVD name \\[foo\\]\\. ANDROID_AVD_HOME has no foo\\.ini");
 }
 
 }  // namespace

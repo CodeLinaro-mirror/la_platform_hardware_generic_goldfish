@@ -49,8 +49,8 @@ namespace goldfish::memory {
  * @code
  * // Proc1: The owner/creator
  * const std::string message = "Hello world!";
- * // Creates a file named "my_shared_mem" in the system's temp directory.
- * std::string path = (std::filesystem::temp_directory_path() / "my_shared_mem").string();
+ * // Creates a file named "my_shared_mem" in a private temporary directory.
+ * std::string path = (temp_dir.Path() / "my_shared_mem").string();
  * SharedMemory writer(path, 4096);
  * auto status = writer.Create(std::filesystem::perms::owner_read |
  *                             std::filesystem::perms::owner_write);

@@ -24,6 +24,7 @@
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "android/base/system.h"
+#include "android/base/testing/test_temp_dir.h"
 #include "goldfish/file/file.h"
 
 namespace android::base::file {
@@ -33,14 +34,9 @@ using ::absl_testing::StatusIs;
 
 class FileAtomicTest : public ::testing::Test {
   protected:
-    void SetUp() override {
-        // Use a temporary directory for each test
-        temp_dir_ = fs::temp_directory_path() / "FileAtomicTest";
-        fs::create_directories(temp_dir_);
-    }
+    void SetUp() override { temp_dir_ = scoped_temp_dir_.Path(); }
 
-    void TearDown() override { fs::remove_all(temp_dir_); }
-
+    android::base::TestTempDir scoped_temp_dir_{"FileAtomicTest"};
     fs::path temp_dir_;
 };
 

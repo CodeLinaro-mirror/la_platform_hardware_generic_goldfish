@@ -125,7 +125,8 @@ TEST_F(GrallocImplTest, GoldfishAddressSpaceGrallocTransfersViaSharedSlotsBar1) 
     EXPECT_TRUE(gralloc->IsRangeValid(offset_str, kFrameSize));
     EXPECT_FALSE(gralloc->IsRangeValid("not-a-number", kFrameSize));
     EXPECT_FALSE(gralloc->IsRangeValid("0", kFrameSize));
-    EXPECT_FALSE(gralloc->IsRangeValid(offset_str, ping.size + 65536U));
+    EXPECT_FALSE(
+            gralloc->IsRangeValid(offset_str, ping.size + legacy::kDefaultSharedSlotsBackingSize));
 
     std::vector<uint8_t> pixels(kFrameSize);
     for (size_t i = 0; i < pixels.size(); ++i) {

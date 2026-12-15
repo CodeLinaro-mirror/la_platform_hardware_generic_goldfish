@@ -320,9 +320,22 @@ bool saveRGBAToJPEG(const char* filename, const uint8_t* rgbaData, int width, in
 
 }  // namespace
 
-std::optional<TextureUtils::Result> StreetViewUtils::fetch360Panorama(double latitude,
-                                                                      double longitude,
-                                                                      const std::string& mapsKey) {
+std::optional<std::filesystem::path> StreetViewUtils::resolveSaveDir(
+        const std::filesystem::path& tempDir) {
+    if (System::Get()->EnvGet("ANDROID_EMU_SAVE_STREETVIEW_IMAGES") != "1") {
+        return std::nullopt;
+    }
+    if (tempDir.empty()) {
+        dwarning("StreetView: ANDROID_EMU_SAVE_STREETVIEW_IMAGES=1 ignored because tempDir is "
+                 "empty; pass a non-empty tempDir to ver_initialize()");
+        return std::nullopt;
+    }
+    return tempDir;
+}
+
+std::optional<TextureUtils::Result> StreetViewUtils::fetch360Panorama(
+        double latitude, double longitude, const std::string& mapsKey,
+        const std::filesystem::path& tempDir) {
     std::string sessionToken;
     std::string panoId = fetchPanoId(latitude, longitude, mapsKey, &sessionToken);
     if (panoId.empty()) {
@@ -335,10 +348,7 @@ std::optional<TextureUtils::Result> StreetViewUtils::fetch360Panorama(double lat
     int numTilesY = 2;
 
     std::vector<std::vector<android::ver::TextureUtils::Result>> tiles(numTilesY);
-    std::string tempDir = System::Get()->GetTempDir().string();
-
-    const std::string saveImagesVar = System::Get()->EnvGet("ANDROID_EMU_SAVE_STREETVIEW_IMAGES");
-    const bool saveImages = (saveImagesVar == "1");
+    const std::optional<std::filesystem::path> saveDir = resolveSaveDir(tempDir);
 
     for (int y = 0; y < numTilesY; ++y) {
         tiles[y].resize(numTilesX);
@@ -349,9 +359,9 @@ std::optional<TextureUtils::Result> StreetViewUtils::fetch360Panorama(double lat
                 return std::nullopt;
             }
 
-            if (saveImages) {
+            if (saveDir) {
                 std::filesystem::path tempTilePath =
-                        std::filesystem::path(tempDir) /
+                        *saveDir /
                         ("sv_tile_" + std::to_string(x) + "_" + std::to_string(y) + ".jpg");
                 std::ofstream tileFile(tempTilePath, std::ios_base::binary | std::ios_base::trunc);
                 if (tileFile.is_open()) {
@@ -377,8 +387,8 @@ std::optional<TextureUtils::Result> StreetViewUtils::fetch360Panorama(double lat
     std::vector<uint8_t> stitched =
             stitchTilesToRGBA(tiles, numTilesX, numTilesY, &totalW, &totalH);
 
-    if (saveImages) {
-        std::string filename = (std::filesystem::path(tempDir) / "streetview.jpg").string();
+    if (saveDir) {
+        std::string filename = (*saveDir / "streetview.jpg").string();
         if (saveRGBAToJPEG(filename.c_str(), stitched.data(), totalW, totalH, 90)) {
             dprint("StreetView: saved stitched 360 equirectangular image (%dx%d) to %s", totalW,
                    totalH, filename.c_str());
@@ -396,7 +406,8 @@ std::optional<TextureUtils::Result> StreetViewUtils::fetch360Panorama(double lat
 }
 
 std::optional<TextureUtils::Result> StreetViewUtils::downloadStaticImage(
-        double latitude, double longitude, const std::string& mapsKey) {
+        double latitude, double longitude, const std::string& mapsKey,
+        const std::filesystem::path& tempDir) {
     char url[1024];
     if (!mapsKey.empty()) {
         snprintf(url, sizeof(url), "%s?size=1024x512&location=%.6f,%.6f&fov=120&key=%s",
@@ -407,10 +418,8 @@ std::optional<TextureUtils::Result> StreetViewUtils::downloadStaticImage(
     }
     std::string res = downloadUrl(url);
     if (!res.empty()) {
-        const std::string saveImagesVar =
-                System::Get()->EnvGet("ANDROID_EMU_SAVE_STREETVIEW_IMAGES");
-        if (saveImagesVar == "1") {
-            std::filesystem::path filename = System::Get()->GetTempDir() / "streetview.jpg";
+        if (const auto saveDir = resolveSaveDir(tempDir)) {
+            std::filesystem::path filename = *saveDir / "streetview.jpg";
             std::ofstream outFile(filename, std::ios_base::binary | std::ios_base::trunc);
             if (outFile.is_open()) {
                 outFile.write(res.data(), res.size());

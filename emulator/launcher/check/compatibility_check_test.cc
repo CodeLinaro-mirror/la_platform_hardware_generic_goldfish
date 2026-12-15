@@ -49,6 +49,7 @@
 #include "goldfish/metrics/metrics_reporter.h"
 #include "goldfish/metrics/studio_stats_wrapper.h"
 #include "goldfish/metrics/testing/fake_metrics_writer.h"
+#include "goldfish/metrics/uuid.h"
 #include "goldfish/storage/storage_capacity.h"
 
 namespace android::goldfish {
@@ -410,7 +411,7 @@ TEST_F(CompatibilityCheckTest,
         android::base::SetStudioLogStreamForTesting(&captured_studio_log);
         const auto restore_studio_log =
                 absl::MakeCleanup([] { android::base::SetStudioLogStreamForTesting(&std::cout); });
-        ::goldfish::metrics::MetricsReporter reporter;
+        ::goldfish::metrics::MetricsReporter reporter(::goldfish::metrics::Uuid::Generate());
         auto writer = std::make_unique<FakeMetricsWriter>();
         auto* writer_ptr = writer.get();
         reporter.SetWriter(std::move(writer));
@@ -437,7 +438,7 @@ TEST_F(CompatibilityCheckTest,
     // 2. Error path synchronously flushes MetricsReporter BEFORE returning FailedPreconditionError,
     // even when MetricsWriter has a 25ms write latency.
     {
-        ::goldfish::metrics::MetricsReporter reporter;
+        ::goldfish::metrics::MetricsReporter reporter(::goldfish::metrics::Uuid::Generate());
         auto writer = std::make_unique<DelayedMetricsWriter>(absl::Milliseconds(25));
         auto* writer_ptr = writer.get();
         reporter.SetWriter(std::move(writer));

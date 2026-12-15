@@ -28,6 +28,8 @@
 #include "qemu/main-loop.h"
 #include "qom/object.h"
 #include "standard-headers/linux/input.h"
+
+#include "goldfish/legacy/common/c/reset_policy.h"
 // IWYU pragma: end_keep
 // clang-format on
 
@@ -329,7 +331,11 @@ static void goldfish_evdev_realize(DeviceState* dev, Error** errp) {
 }
 
 static void goldfish_evdev_reset_hold(Object* obj, ResetType type) {
-    (void)type;
+    if (goldfish_reset_keeps_guest_state(type)) {
+        // ACPI S3 wakeup: the guest does not re-probe, so STATE_INIT would
+        // buffer every later event without raising the IRQ.
+        return;
+    }
     GoldfishEvDevState* s = GOLDFISH_EVDEV(obj);
     const bool was_live = (s->state == STATE_LIVE);
     s->page = 0;

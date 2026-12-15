@@ -34,6 +34,7 @@
 #include "goldfish/async/testing/test_event_loop.h"
 #include "goldfish/metrics/metrics_reporter.h"
 #include "goldfish/metrics/testing/fake_metrics_writer.h"
+#include "goldfish/metrics/uuid.h"
 
 namespace android::control::interceptor {
 
@@ -338,7 +339,7 @@ struct PeriodicTestHarness {
         return writer->WaitForEvents(expected_total_events, kEventWaitTimeout);
     }
 
-    ::goldfish::metrics::MetricsReporter reporter;
+    ::goldfish::metrics::MetricsReporter reporter{::goldfish::metrics::Uuid::Generate()};
     ::goldfish::metrics::testing::FakeMetricsWriter* writer = nullptr;
     std::unique_ptr<::goldfish::async::testing::TestEventLoop> loop;
 };

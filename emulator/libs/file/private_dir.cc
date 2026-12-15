@@ -26,7 +26,6 @@
 #include <sddl.h>
 // clang-format on
 
-#include <algorithm>
 #include <cstdint>
 #include <string_view>
 
@@ -63,44 +62,12 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 
+#include "goldfish/file/file.h"
+
 namespace android::base::file {
 namespace {
 
 namespace fs = std::filesystem;
-
-bool IsPathSeparator(char ch) noexcept {
-#ifdef _WIN32
-    return ch == '\\' || ch == '/';
-#else
-    return ch == '/';
-#endif
-}
-
-}  // namespace
-
-fs::path StripTrailingSeparators(const fs::path& path) {
-    std::string s = path.string();
-#ifdef _WIN32
-    const size_t min_len = std::max<size_t>(1U, path.root_path().string().size());
-#else
-    const size_t min_len = 1U;
-#endif
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        while (s.size() > min_len && IsPathSeparator(s.back())) {
-            s.pop_back();
-            changed = true;
-        }
-        if (s.size() >= min_len + 1U && s.back() == '.' && IsPathSeparator(s[s.size() - 2U])) {
-            s.pop_back();
-            changed = true;
-        }
-    }
-    return fs::path(std::move(s));
-}
-
-namespace {
 
 #ifndef _WIN32
 constexpr mode_t kPrivateDirMode = 0700;
@@ -563,7 +530,7 @@ absl::Status EnsurePosixPrivateDir(const fs::path& clean) {
         return absl::ErrnoToStatus(ec.value(),
                                    absl::StrCat("Failed to resolve path '", clean.string(), "'"));
     }
-    abs_clean = StripTrailingSeparators(abs_clean);
+    abs_clean = strip_trailing_separators(abs_clean);
 
     std::vector<std::string> components;
     for (const fs::path& part : abs_clean.relative_path()) {
@@ -602,7 +569,7 @@ absl::Status EnsurePosixPrivateDir(const fs::path& clean) {
 class Win32PrivateDirSecurity {
   public:
     absl::Status Init() {
-        auto pacl = android::base::Win32Security::SetPrivateDacl(&sd_);
+        auto pacl = android::base::Win32Security::SetPrivateDirectoryDacl(&sd_);
         if (!pacl.ok()) {
             return pacl.status();
         }
@@ -767,10 +734,7 @@ absl::StatusOr<std::string> GetWin32FinalPath(HANDLE handle, const std::string& 
                 absl::StrFormat("Directory '%s' changed while resolving final path", label));
     }
     buf.resize(static_cast<size_t>(written));
-    while (buf.size() > 1U && IsPathSeparator(buf.back())) {
-        buf.pop_back();
-    }
-    return buf;
+    return strip_trailing_separators(fs::path(std::move(buf))).string();
 }
 
 absl::Status VerifyWin32HandleOwner(HANDLE handle, const Win32TrustedOwnerSids& trusted_sids,
@@ -870,7 +834,7 @@ absl::Status VerifyWin32HandleAnchoredToParent(HANDLE parent_handle,
                 absl::StrFormat("Ancestor directory changed while preparing '%s'", current_str));
     }
     const std::string child_parent =
-            StripTrailingSeparators(fs::path(child_final).parent_path()).string();
+            strip_trailing_separators(fs::path(child_final).parent_path()).string();
     if (!absl::EqualsIgnoreCase(child_parent, *parent_final_now)) {
         return absl::FailedPreconditionError(absl::StrFormat(
                 "Directory '%s' resolved outside its validated parent directory", current_str));
@@ -968,7 +932,7 @@ absl::Status EnsureWin32PrivateDir(const fs::path& clean) {
         return absl::InternalError(
                 absl::StrFormat("Failed to resolve path '%s': %s", clean_str, ec.message()));
     }
-    abs_clean = StripTrailingSeparators(abs_clean);
+    abs_clean = strip_trailing_separators(abs_clean);
 
     std::vector<std::string> components;
     for (const fs::path& part : abs_clean.relative_path()) {
@@ -1023,7 +987,7 @@ absl::Status EnsurePrivateDir(const fs::path& dir) noexcept {
     if (dir.empty()) {
         return absl::InvalidArgumentError("Directory path is empty");
     }
-    const fs::path clean = StripTrailingSeparators(dir);
+    const fs::path clean = strip_trailing_separators(dir);
 #ifndef _WIN32
     return EnsurePosixPrivateDir(clean);
 #else
@@ -1035,7 +999,7 @@ absl::Status CreatePrivateDirExclusive(const fs::path& dir) noexcept {
     if (dir.empty()) {
         return absl::InvalidArgumentError("Directory path is empty");
     }
-    const fs::path clean = StripTrailingSeparators(dir);
+    const fs::path clean = strip_trailing_separators(dir);
 #ifndef _WIN32
     if (::mkdir(clean.c_str(), kPrivateDirMode) == 0) {
         return absl::OkStatus();

@@ -19,12 +19,13 @@
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
 
-#include "android/base/testing/test_temp_dir.h"
+#include "android/base/system.h"
 #include "goldfish/async/async_socket_factory.h"
 #include "goldfish/async/async_socket_server.h"
 #include "goldfish/async/event_loop.h"
 #include "goldfish/async/libuv_event_loop.h"
 #include "goldfish/async/libuv_socket_factory.h"
+#include "goldfish/file/scoped_temp_dir.h"
 #include "goldfish/network/dns_resolver.h"
 #include "goldfish/network/endpoint.h"
 
@@ -250,17 +251,23 @@ TEST_F(AsyncSocketTest, EchoTest) {
 
 TEST_F(AsyncSocketTest, EchoTest_un) {
 #ifdef _WIN32
-    const std::string un_path(
-            absl::StrFormat("\\\\.\\pipe\\EchoTest_un_%d", GetCurrentProcessId()));
+    const std::string un_path(absl::StrFormat("\\\\.\\pipe\\EchoTest_un_%d",
+                                              android::base::System::GetCurrentProcessPid()));
 #else
-    android::base::TestTempDir tmpdir("EchoTest_un");
-    const std::filesystem::path un_path = tmpdir.MakeSubPath("sock");
-    ASSERT_LT(un_path.string().size(), 108)
-            << "AF_UNIX has a limit (108) on the path size, the test path (" << un_path << ") is "
+    // Bind under /tmp rather than $TEST_TMPDIR so the path fits within
+    // sockaddr_un::sun_path (104 bytes on macOS, 108 bytes on Linux).
+    auto tmpdir = android::base::file::ScopedTempDir::Create("/tmp", "un");
+    ASSERT_THAT(tmpdir, IsOk());
+    const std::filesystem::path un_path = tmpdir->Path() / "sock";
+    ASSERT_LT(un_path.string().size(), UnEndpoint::kMaxSize)
+            << "AF_UNIX has a limit (" << UnEndpoint::kMaxSize
+            << ") on the path size, the test path (" << un_path << ") is "
             << un_path.string().size();
 #endif
 
-    const auto endpoint = Endpoint(*UnEndpoint::Create(un_path));
+    const absl::StatusOr<UnEndpoint> un_ep = UnEndpoint::Create(un_path);
+    ASSERT_THAT(un_ep, IsOk());
+    const auto endpoint = Endpoint(*un_ep);
 
     const std::string original_message = "Ping";
     std::promise<std::string> echo_promise;

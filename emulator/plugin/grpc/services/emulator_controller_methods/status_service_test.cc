@@ -19,6 +19,7 @@
 #include <fstream>
 #include <memory>
 
+#include "android/base/testing/test_temp_dir.h"
 #include "android/cpu/cpu_accelerator.h"
 #include "android/goldfish/fake_hardware_config.h"
 #include "emulator_controller.grpc.pb.h"
@@ -173,11 +174,11 @@ TEST_F(StatusServiceTest, GetStatusWithCpuAcceleration) {
 
 TEST_F(StatusServiceTest, GetStatusWithAvdConfigIni) {
     // 1. Create a temporary config.ini file
-    std::filesystem::path tempDir = std::filesystem::path(testing::TempDir()) / "fake_avd_content";
-    std::filesystem::create_directories(tempDir);
-    std::filesystem::path configIniPath = tempDir / "config.ini";
+    android::base::TestTempDir scoped_temp_dir("fake_avd_content");
+    const std::filesystem::path temp_dir = scoped_temp_dir.Path();
+    const std::filesystem::path config_ini_path = temp_dir / "config.ini";
 
-    std::ofstream out(configIniPath);
+    std::ofstream out(config_ini_path);
     ASSERT_TRUE(out.is_open());
     out << "hw.cpu.arch = x86_64\n";
     out << "disk.dataPartition.size = 2G\n";
@@ -188,7 +189,7 @@ TEST_F(StatusServiceTest, GetStatusWithAvdConfigIni) {
     out.close();
 
     // 2. Assign temporary directory to avd content path
-    avd_properties_.avd_content_path = tempDir;
+    avd_properties_.avd_content_path = temp_dir;
 
     Empty request;
     EmulatorStatus reply;
@@ -211,9 +212,6 @@ TEST_F(StatusServiceTest, GetStatusWithAvdConfigIni) {
     EXPECT_EQ(details.find("AvdId"), std::string::npos);
     EXPECT_EQ(details.find("avd.id"), std::string::npos);
     EXPECT_EQ(details.find("avd.name"), std::string::npos);
-
-    // Cleanup temp files
-    std::filesystem::remove_all(tempDir);
 }
 
 TEST_F(StatusServiceTest, GetStatusWithCpuAccelerationUnknownVersion) {

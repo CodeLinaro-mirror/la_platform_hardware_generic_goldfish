@@ -56,8 +56,7 @@ class PropertyChangeEvent {
      */
     void Update(const T& latest) {
         const absl::MutexLock lock(&mutex_);
-        prev_ = last_;
-        last_ = latest;
+        prev_ = std::exchange(last_, latest);
     }
 
     /**

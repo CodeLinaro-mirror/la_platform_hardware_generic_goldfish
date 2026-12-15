@@ -27,6 +27,7 @@
 #include "MeshSceneObject.h"
 #include "TestUtils.h"
 #include "android/base/system.h"
+#include "android/base/testing/test_temp_dir.h"
 
 using namespace android::base;
 using namespace android::ver;
@@ -34,7 +35,8 @@ using namespace android::ver;
 namespace {
 
 TEST(MeshSceneObjectTest, LoadGltf) {
-    std::string tempGltfPath = (System::Get()->GetTempDir() / "test_mesh.gltf").string();
+    TestTempDir tempDir("ver_gltf");
+    std::string tempGltfPath = (tempDir.Path() / "test_mesh.gltf").string();
     std::ofstream out(tempGltfPath);
     out << R"({
   "asset": { "version": "2.0" },
@@ -84,7 +86,6 @@ TEST(MeshSceneObjectTest, LoadGltf) {
     out.close();
 
     EXPECT_TRUE(android::ver::MeshSceneObject::canLoad(tempGltfPath.c_str()));
-    std::filesystem::remove(tempGltfPath);
 }
 
 class SceneRenderingGltfTest
@@ -103,7 +104,7 @@ class SceneRenderingGltfTest
 
         std::filesystem::path vulkanDir = testProgDir / "lib64" / "vulkan";
 
-        bool success = ver_initialize(resourcePaths, vulkanDir);
+        bool success = ver_initialize(resourcePaths, vulkanDir, mTempDir.Path());
         ASSERT_TRUE(success) << "Failed to initialize VER with backend: " << backend;
     }
 
@@ -111,6 +112,8 @@ class SceneRenderingGltfTest
         ver_cleanup();
         System::Get()->EnvSet("VER_RENDERER_BACKEND", "");
     }
+
+    TestTempDir mTempDir{"ver_gltf_scene"};
 };
 
 TEST_P(SceneRenderingGltfTest, RenderGltfModel) {

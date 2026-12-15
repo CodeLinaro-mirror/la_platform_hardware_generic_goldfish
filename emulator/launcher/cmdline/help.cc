@@ -1619,6 +1619,16 @@ static void help_vmodule(stralloc_t* out) {
            " <log level> desired log level for the matching modules.\n\n");
 }
 
+static void help_tag(stralloc_t* out) {
+    PRINTF(" Optional metadata tag, passed as -tag <value> (repeatable; for example:\n"
+           " -tag Studio -tag experimental). Ignored functionally by the emulator and\n"
+           " recorded in order as \"-tag\" \"<value>\" pairs in the running emulator\n"
+           " discovery file cmdline.\n"
+           " AVDs that run on the legacy emulator do not record the tag. For those,\n"
+           " including -tag Studio also adds -qt-hide-window while keeping -no-window\n"
+           " unchanged.\n\n");
+}
+
 #define help_no_skin NULL          // NOLINT(readability-identifier-naming)
 #define help_netspeed help_shaper  // NOLINT(readability-identifier-naming)
 #define help_netdelay help_shaper  // NOLINT(readability-identifier-naming)

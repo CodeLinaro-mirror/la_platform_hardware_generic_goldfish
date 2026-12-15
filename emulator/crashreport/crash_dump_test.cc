@@ -42,7 +42,6 @@ using crashpad::CrashReportDatabase;
 namespace fs = std::filesystem;
 
 const std::string kCrashMe = "crash-me";
-using android::crashreport::CrashSystem;
 
 class CrashTest : public ::testing::Test {
   protected:
@@ -61,12 +60,6 @@ class CrashTest : public ::testing::Test {
                                   crashpad_handler);
             System::Get()->EnvSet(std::string(android::crashreport::kCrashDatabaseEnvVar),
                                   sDbPath.string());
-            const absl::Status status = CrashSystem::Get().Initialize({
-                .handler_path = crashpad_handler,
-                .database_directory = sDbPath,
-                .process_type = android::crashreport::ProcessType::kLauncher,
-            });
-            ASSERT_TRUE(status.ok()) << status;
         }
 #endif
     }
@@ -188,13 +181,15 @@ TEST_F(CrashTest, minidump_preserves_session_id_process_type_and_replaced_annota
     crash({"--process_type=qemu", "--attach_test_annotations"});
     ASSERT_TRUE(waitForNewReportCount(before));
 
-    const auto by_session = CrashSystem::Get().GetReportsBySession();
-    const auto session_it = by_session.find(kSessionId);
-    ASSERT_NE(session_it, by_session.end());
+    const auto by_session = android::crashreport::GetCrashReportsBySession(mDbPath);
+    ASSERT_TRUE(by_session.ok()) << by_session.status();
+    const auto session_it = by_session->find(kSessionId);
+    ASSERT_NE(session_it, by_session->end());
     EXPECT_FALSE(session_it->second.uuid.empty());
     EXPECT_EQ(session_it->second.process_type, android::crashreport::ProcessType::kQemu);
 
-    const auto params = CrashSystem::ReadMinidumpAnnotations(session_it->second.minidump_path);
+    const auto params =
+            android::crashreport::ReadMinidumpAnnotations(session_it->second.minidump_path);
     ASSERT_TRUE(params.ok()) << params.status();
     EXPECT_EQ(params->at("session_id"), kSessionId);
     EXPECT_EQ(params->at("process_type"), "qemu");
@@ -206,7 +201,7 @@ TEST_F(CrashTest, prefers_qemu_minidump_when_both_launcher_and_qemu_crash_in_sam
     constexpr char kSessionId[] = "22222222-3333-4444-5555-666666666666";
     System::Get()->EnvSet(std::string(android::crashreport::kMetricsSessionIdEnvVar), kSessionId);
 
-    // Crash QEMU first, then Launcher later in the same session: GetReportsBySession()
+    // Crash QEMU first, then Launcher later in the same session: GetCrashReportsBySession()
     // must still prefer QEMU's minidump over the newer Launcher minidump.
     size_t count = getAllReports().size();
     crash({"--process_type=qemu", "--attach_test_annotations"});
@@ -216,9 +211,10 @@ TEST_F(CrashTest, prefers_qemu_minidump_when_both_launcher_and_qemu_crash_in_sam
     crash({"--process_type=launcher"});
     ASSERT_TRUE(waitForNewReportCount(count));
 
-    const auto by_session = CrashSystem::Get().GetReportsBySession();
-    const auto session_it = by_session.find(kSessionId);
-    ASSERT_NE(session_it, by_session.end());
+    const auto by_session = android::crashreport::GetCrashReportsBySession(mDbPath);
+    ASSERT_TRUE(by_session.ok()) << by_session.status();
+    const auto session_it = by_session->find(kSessionId);
+    ASSERT_NE(session_it, by_session->end());
     EXPECT_EQ(session_it->second.process_type, android::crashreport::ProcessType::kQemu);
 }
 
@@ -226,7 +222,7 @@ TEST_F(CrashTest, prefers_qemu_minidump_when_launcher_crashes_before_qemu_in_sam
     constexpr char kSessionId[] = "33333333-4444-5555-6666-777777777777";
     System::Get()->EnvSet(std::string(android::crashreport::kMetricsSessionIdEnvVar), kSessionId);
 
-    // Crash Launcher first, then QEMU second in the same session: GetReportsBySession()
+    // Crash Launcher first, then QEMU second in the same session: GetCrashReportsBySession()
     // must replace the existing Launcher entry with the intact QEMU CrashReportInfo.
     size_t count = getAllReports().size();
     crash({"--process_type=launcher"});
@@ -236,11 +232,13 @@ TEST_F(CrashTest, prefers_qemu_minidump_when_launcher_crashes_before_qemu_in_sam
     crash({"--process_type=qemu", "--attach_test_annotations"});
     ASSERT_TRUE(waitForNewReportCount(count));
 
-    const auto by_session = CrashSystem::Get().GetReportsBySession();
-    const auto session_it = by_session.find(kSessionId);
-    ASSERT_NE(session_it, by_session.end());
+    const auto by_session = android::crashreport::GetCrashReportsBySession(mDbPath);
+    ASSERT_TRUE(by_session.ok()) << by_session.status();
+    const auto session_it = by_session->find(kSessionId);
+    ASSERT_NE(session_it, by_session->end());
     EXPECT_EQ(session_it->second.process_type, android::crashreport::ProcessType::kQemu);
-    const auto params = CrashSystem::ReadMinidumpAnnotations(session_it->second.minidump_path);
+    const auto params =
+            android::crashreport::ReadMinidumpAnnotations(session_it->second.minidump_path);
     ASSERT_TRUE(params.ok()) << params.status();
     EXPECT_EQ(params->at("session_phase"), "RUNNING_GENERAL");
     EXPECT_EQ(params->at("exit_started"), "true");
@@ -255,28 +253,32 @@ TEST_F(CrashTest, minidump_records_upload_consent_from_child_env) {
     crash({"--process_type=qemu"});
     ASSERT_TRUE(waitForNewReportCount(before));
 
-    const auto by_session = CrashSystem::Get().GetReportsBySession();
-    const auto session_it = by_session.find(kSessionId);
-    ASSERT_NE(session_it, by_session.end());
+    const auto by_session = android::crashreport::GetCrashReportsBySession(mDbPath);
+    ASSERT_TRUE(by_session.ok()) << by_session.status();
+    const auto session_it = by_session->find(kSessionId);
+    ASSERT_NE(session_it, by_session->end());
 
-    const auto params = CrashSystem::ReadMinidumpAnnotations(session_it->second.minidump_path);
+    const auto params =
+            android::crashreport::ReadMinidumpAnnotations(session_it->second.minidump_path);
     ASSERT_TRUE(params.ok()) << params.status();
     EXPECT_EQ(params->at("upload_consent"), "never");
 }
 
-TEST_F(CrashTest, launcher_initialize_tags_minidump_from_config) {
+TEST_F(CrashTest, launcher_tags_minidump_from_explicit_flags) {
     constexpr char kSessionId[] = "55555555-6666-7777-8888-999999999999";
 
     const size_t before = getAllReports().size();
     crash({"--process_type=launcher", "--session_id", kSessionId, "--upload_consent=always"});
     ASSERT_TRUE(waitForNewReportCount(before));
 
-    const auto by_session = CrashSystem::Get().GetReportsBySession();
-    const auto session_it = by_session.find(kSessionId);
-    ASSERT_NE(session_it, by_session.end());
+    const auto by_session = android::crashreport::GetCrashReportsBySession(mDbPath);
+    ASSERT_TRUE(by_session.ok()) << by_session.status();
+    const auto session_it = by_session->find(kSessionId);
+    ASSERT_NE(session_it, by_session->end());
     EXPECT_EQ(session_it->second.process_type, android::crashreport::ProcessType::kLauncher);
 
-    const auto params = CrashSystem::ReadMinidumpAnnotations(session_it->second.minidump_path);
+    const auto params =
+            android::crashreport::ReadMinidumpAnnotations(session_it->second.minidump_path);
     ASSERT_TRUE(params.ok()) << params.status();
     EXPECT_EQ(params->at("process_type"), "launcher");
     EXPECT_EQ(params->at("session_id"), kSessionId);

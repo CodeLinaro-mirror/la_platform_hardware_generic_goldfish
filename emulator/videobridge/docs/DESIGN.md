@@ -140,7 +140,7 @@ conversions:
     transcodes for hardware encoders (NVENC, VA-API, Media Foundation, VideoToolbox).
   - _Future Pipelines:_ `NativeTexturePipeline` (for zero-copy GPU texture streaming).
 
-### 3.3 `Switchboard` & `Participant`
+### 3.4 `Switchboard` & `Participant`
 
 - **`Participant`**: Represents a single WebRTC connection. It wraps the
   `webrtc::PeerConnection` object, listens to WebRTC connection state changes,
@@ -150,7 +150,7 @@ conversions:
   thread-safe FIFO message queues for each participant so that gRPC signaling
   requests are safely routed to the correct WebRTC signaling threads.
 
-### 3.4 `EventForwarder`
+### 3.5 `EventForwarder`
 
 An observer registered on WebRTC **Data Channels**:
 
@@ -160,7 +160,7 @@ An observer registered on WebRTC **Data Channels**:
   to the emulator's `StreamInputEvent` gRPC channel to inject input into the
   guest OS with sub-millisecond latency.
 
-### 3.5 Platform Codec Factories & Hardware Acceleration
+### 3.6 Platform Codec Factories & Hardware Acceleration
 
 To deliver low-latency high-resolution video streams (such as `1080x2400` @ 60
 FPS) without overloading the host CPU, the `videobridge` leverages
@@ -214,10 +214,16 @@ wrapped into a native `webrtc::VideoEncoderFactory` via the
 
 #### Linux (NVIDIA / VA-API)
 
-_(Planned)_ Future versions will implement hardware-accelerated H.264 encoding
-on Linux using NVIDIA's NVENC or Intel/AMD's VA-API to support GPU-accelerated
-video encoding in Linux cloud environments. Currently, Linux hosts fall back to
-WebRTC's built-in software codecs.
+On Linux, `CreatePlatformVideoEncoderFactory()`
+(`core/linux/codec_factories_linux.cc`) registers `NvencVideoEncoderFactory`
+(NVIDIA NVENC) and then `VaapiVideoEncoderFactory` (Intel/AMD VA-API), each only
+if it reports supported formats; both advertise H.264 only. For a negotiated
+codec, the composite factory tries the registered hardware factories in that
+order and falls back to WebRTC's built-in software encoders. The
+`ANDROID_EMU_VIDEO_ENCODER` environment variable (`nvenc`, `vaapi`, or
+`software`) limits which hardware factories are registered. Decoding on Linux
+uses WebRTC's built-in software decoders. See
+[`core/linux/ARCHITECTURE.md`](../core/linux/ARCHITECTURE.md).
 
 ---
 

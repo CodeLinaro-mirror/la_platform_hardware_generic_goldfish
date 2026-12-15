@@ -233,9 +233,6 @@ class System {
     static bool IsUtf8CodePage();
     static WallDuration GetSystemTimeUs();
 
-    // Return the path of a temporary directory appropriate for the system.
-    virtual fs::path GetTempDir() const = 0;
-
   protected:
     size_t memory_size_ = 0;
 

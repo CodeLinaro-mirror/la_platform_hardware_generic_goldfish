@@ -110,7 +110,7 @@ class MockScreenRecordingStub : public ScreenRecording::StubInterface {
 };
 
 struct MockConsoleContext : public LegacyConsoleBridge::ConsoleContext {
-    explicit MockConsoleContext(int port) : ConsoleContext(port, {}) {}
+    explicit MockConsoleContext(int port) : ConsoleContext(port, {}, {}) {}
 
     absl::StatusOr<std::unique_ptr<
             android::emulation::control::incubating::ScreenRecording::StubInterface>>

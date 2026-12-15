@@ -28,14 +28,29 @@ struct MetricsEvent {
 
 class MetricsWriter {
   public:
+    /// Default interval between periodic Flush() calls on MetricsReporter's
+    /// worker thread. Matches emu-main-dev's AsyncMetricsReporter::kFlushIntervalMs.
+    static constexpr absl::Duration kDefaultFlushInterval = absl::Minutes(20);
+
     virtual ~MetricsWriter() = default;
     virtual void Write(MetricsEvent event) = 0;
 
-    /// Uploads or flushes buffered events written so far.
+    /// Performs periodic writer maintenance (uploading buffered events,
+    /// refreshing lock files, or rotating spool files).
     ///
-    /// Called by MetricsReporter on its worker thread every
-    /// MetricsReporter::kFlushInterval without holding the reporter's queue lock.
+    /// Called by MetricsReporter on its worker thread every FlushInterval()
+    /// without holding the reporter's queue lock.
     virtual void Flush() {}
+
+    /// Returns the interval between periodic Flush() calls on MetricsReporter's
+    /// worker thread.
+    ///
+    /// Called once by MetricsReporter::SetWriter() before the worker thread
+    /// starts, so it never runs concurrently with Write(), Flush(), or
+    /// BeginShutdown(). Must return a positive duration.
+    ///
+    /// @return Positive maintenance interval (defaults to kDefaultFlushInterval).
+    virtual absl::Duration FlushInterval() const { return kDefaultFlushInterval; }
 
     /// Signals that shutdown has begun and starts the final upload budget.
     ///

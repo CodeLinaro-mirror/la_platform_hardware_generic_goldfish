@@ -43,6 +43,7 @@ cc_library(
     deps = [
         ":goldfish_address_space",
         "//emulator/plugin/legacy/common:c_hdrs",
+        "//emulator/plugin/legacy/common:reset_policy",
         "@qemu//:aemu_func_defs",
         "@qemu//:qemu-headers-exported",
     ],
@@ -66,6 +67,7 @@ cc_test(
         "//emulator/plugin/legacy/common:fake_qemu_file",
         "//emulator/plugin/legacy/goldfish_gpu",
         "//emulator/plugin/legacy/goldfish_gpu:fake_goldfish_gpu",
+        "//emulator/plugin/legacy/goldfish_gpu/transport:deallocation_callback_table",
         "//emulator/plugin/media",
         "//emulator/plugin/media:media_test_helpers",
         "@abseil-cpp//absl/status",

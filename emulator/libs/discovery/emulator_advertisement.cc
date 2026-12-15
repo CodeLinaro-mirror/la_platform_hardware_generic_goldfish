@@ -29,7 +29,6 @@
 #include "absl/strings/str_format.h"
 #include "absl/time/time.h"
 
-#include "android/base/system.h"
 #include "android/goldfish/ini_file.h"
 #include "android/process/process.h"
 #include "goldfish/file/file.h"
@@ -38,92 +37,10 @@
 namespace goldfish::discovery {
 
 namespace fs = std::filesystem;
-namespace base = android::base;
 
 using android::base::Process;
 using android::goldfish::IniFile;
 namespace file = android::base::file;
-
-namespace {
-
-using android::base::System;
-
-static const std::string_view kAndroidSubDir = ".android";
-
-using discovery_dir = struct DiscoveryDir {
-    const char* root_env;
-    const char* subdir;
-};
-
-#if defined(_WIN32)
-discovery_dir discovery{"LOCALAPPDATA", "Temp"};
-#elif defined(__linux__)
-discovery_dir discovery{"XDG_RUNTIME_DIR", ""};
-#elif defined(__APPLE__)
-discovery_dir discovery{"HOME", "Library/Caches/TemporaryItems"};
-#else
-#error This platform is not supported.
-#endif
-
-fs::path GetUserDirectory() {
-    fs::path home = System::Get()->EnvGet("ANDROID_EMULATOR_HOME");
-    if (!home.empty()) {
-        return home;
-    }
-
-    home = System::Get()->EnvGet("ANDROID_PREFS_ROOT");
-    if (!home.empty()) {
-        auto home_new_way = fs::path(home) / kAndroidSubDir;
-        return file::is_dir(home_new_way) ? home_new_way : home;
-    }
-    home = System::Get()->EnvGet("ANDROID_SDK_HOME");
-    if (!home.empty()) {
-        auto home_old_way = fs::path(home) / kAndroidSubDir;
-        return file::exists(home_old_way) ? home_old_way : home;
-    }
-
-    home = android::base::System::Get()->GetHomeDirectory();
-    if (home.empty()) {
-        return fs::temp_directory_path();
-    }
-    return home / kAndroidSubDir;
-}
-
-fs::path GetAlternativeRoot() {
-#ifdef __linux__
-    auto uid = getuid();
-    auto discovery_path = fs::path("/run/user/") / std::to_string(uid);
-    if (file::exists(discovery_path)) {
-        return discovery_path;
-    }
-#endif
-
-    return GetUserDirectory();
-}
-
-}  // namespace
-
-fs::path EmulatorAdvertisement::GetDiscoveryDirectory() {
-    fs::path root = System::Get()->EnvGet(discovery.root_env);
-    if (root.empty()) {
-        LOG(WARNING) << "Using fallback path for the emulator registration directory.";
-        root = GetAlternativeRoot();
-    } else {
-        root = root / discovery.subdir;
-    }
-    const std::error_code ec;
-
-    auto desired_directory = root / "avd" / "running";
-    if (!file::exists(desired_directory)) {
-        if (auto s = file::mkdir_recursive(desired_directory, 0700); !s.ok()) {
-            LOG(WARNING) << "Unable to create directories: " << desired_directory << " due to "
-                         << s;
-        }
-    } else {
-        file::chmod(desired_directory, 0700).IgnoreError();
-    }
-    return desired_directory;
-}
 
 constexpr const char* kLocationFormat = "pid_%d.ini";
 
@@ -192,6 +109,22 @@ bool EmulatorAdvertisement::IsPidAlive(fs::path my_file, fs::path discovery_file
     return false;
 }
 
+absl::StatusOr<EmulatorAdvertisement> EmulatorAdvertisement::Create(
+        fs::path discovery_directory, LivenessChecker liveness_checker) {
+    if (discovery_directory.empty()) {
+        return absl::InvalidArgumentError(
+                "Emulator discovery directory must not be empty; pass a valid discovery "
+                "directory.");
+    }
+    if (!file::is_dir(discovery_directory)) {
+        return absl::NotFoundError(
+                absl::StrCat("Emulator discovery directory '", discovery_directory.string(),
+                             "' does not exist or is not a directory. Start an emulator or check "
+                             "discovery directory permissions."));
+    }
+    return EmulatorAdvertisement(std::move(discovery_directory), std::move(liveness_checker));
+}
+
 EmulatorAdvertisement::EmulatorAdvertisement(fs::path discovery_directory,
                                              LivenessChecker liveness_checker)
 
@@ -202,6 +135,9 @@ EmulatorAdvertisement::EmulatorAdvertisement(fs::path discovery_directory,
 }
 
 EmulatorAdvertisement::~EmulatorAdvertisement() {
+    if (shared_directory_.empty()) {
+        return;
+    }
     Remove().IgnoreError();
     GarbageCollect();
 }

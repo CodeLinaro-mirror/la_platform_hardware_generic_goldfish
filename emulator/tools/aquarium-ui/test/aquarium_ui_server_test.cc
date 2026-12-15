@@ -20,6 +20,7 @@
 #include <fstream>
 #include <string>
 
+#include "android/base/testing/test_temp_dir.h"
 #include "goldfish/http/http_response.h"
 
 namespace fs = std::filesystem;
@@ -49,8 +50,7 @@ TEST(AquariumUiServerTest, GetMimeTypeDetectsStandardWebFormats) {
 class ServeStaticFileTest : public ::testing::Test {
   protected:
     void SetUp() override {
-        temp_dir_ = fs::temp_directory_path() / ("aquarium_test_" + std::to_string(std::rand()));
-        fs::create_directories(temp_dir_);
+        temp_dir_ = scoped_temp_dir_.Path();
         fs::create_directories(temp_dir_ / "assets");
 
         // Write index.html
@@ -64,11 +64,7 @@ class ServeStaticFileTest : public ::testing::Test {
         js_file.close();
     }
 
-    void TearDown() override {
-        std::error_code ec;
-        fs::remove_all(temp_dir_, ec);
-    }
-
+    android::base::TestTempDir scoped_temp_dir_{"aquarium_test"};
     fs::path temp_dir_;
 };
 
@@ -105,8 +101,8 @@ TEST_F(ServeStaticFileTest, PreventsPathTraversal) {
 }
 
 TEST(AquariumUiServerTest, LocateStaticDirReturnsCustomDirIfValid) {
-    auto tmp = fs::temp_directory_path();
-    EXPECT_EQ(LocateStaticDir(tmp.string()), fs::canonical(tmp));
+    android::base::TestTempDir tmp("aquarium_static_dir");
+    EXPECT_EQ(LocateStaticDir(tmp.PathString()), fs::canonical(tmp.Path()));
 }
 
 }  // namespace

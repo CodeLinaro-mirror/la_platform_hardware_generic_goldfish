@@ -14,19 +14,24 @@
 
 #include "android/emulation/control/incubating/screen_recording_impl.h"
 
+#include <chrono>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
+#include <memory>
 #include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
+#include "android/base/testing/test_temp_dir.h"
 #include "goldfish/async/libuv_event_loop.h"
 #include "goldfish/async/threaded_event_loop.h"
 #include "goldfish/display/test/display_test_peer.h"
@@ -101,29 +106,25 @@ class TestRgbSlot final : public ::goldfish::display::Slot {
 class ScreenRecordingServiceImplTest : public ::testing::Test {
   protected:
     ::goldfish::display::Dimensions NativeDimensions() const {
-        return fake_display->GetDisplay(0).value().lock()->GetDimensions();
+        return fake_display_->GetDisplay(0).value().lock()->GetDimensions();
     }
 
     void SetUp() override {
+        temp_dir_ = scoped_temp_dir_.Path();
         // The display posts demand changes and captures to its loop, so the
         // loop must run for the recorder to receive frames.
-        loop = ThreadedEventLoop::Create(LibuvEventLoop::Create());
-        fake_display = std::make_unique<FakeMultiDisplay>(loop.get());
+        loop_ = ThreadedEventLoop::Create(LibuvEventLoop::Create());
+        fake_display_ = std::make_unique<FakeMultiDisplay>(loop_.get());
         // Create default display 0
-        fake_display->CreateDisplay(0, 1080, 2400, 440, 0).IgnoreError();
-        service = std::make_unique<ScreenRecordingServiceImpl>(fake_display.get());
-
-        // Setup platform-independent temp path
-        temp_dir_ = std::filesystem::temp_directory_path();
-        if (const char* bazel_tmp = std::getenv("TEST_TMPDIR")) {
-            temp_dir_ = bazel_tmp;
-        }
+        fake_display_->CreateDisplay(0, 1080, 2400, 440, 0).IgnoreError();
+        service_ = std::make_unique<ScreenRecordingServiceImpl>(fake_display_.get());
     }
 
-    std::unique_ptr<::goldfish::async::EventLoop> loop;
-    std::unique_ptr<FakeMultiDisplay> fake_display;
-    std::unique_ptr<ScreenRecordingServiceImpl> service;
+    android::base::TestTempDir scoped_temp_dir_{"screen_recording_test"};
     std::filesystem::path temp_dir_;
+    std::unique_ptr<::goldfish::async::EventLoop> loop_;
+    std::unique_ptr<FakeMultiDisplay> fake_display_;
+    std::unique_ptr<ScreenRecordingServiceImpl> service_;
 };
 
 TEST_F(ScreenRecordingServiceImplTest, StartRecordingAppliesDefaults) {
@@ -137,7 +138,7 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingAppliesDefaults) {
     RecordingInfo response;
     grpc::ServerContext context;
 
-    auto status = service->StartRecording(&context, &request, &response);
+    auto status = service_->StartRecording(&context, &request, &response);
 
     EXPECT_TRUE(status.ok()) << status.error_message();
     EXPECT_EQ(response.fps(), kFPS);
@@ -145,8 +146,7 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingAppliesDefaults) {
     EXPECT_EQ(response.time_limit(), kDefaultTimeLimit);
     EXPECT_EQ(response.state(), RecordingInfo::RECORDER_STATE_RECORDING);
 
-    service->StopRecording(&context, &request, &response);
-    std::remove(test_file.c_str());
+    service_->StopRecording(&context, &request, &response);
 }
 
 TEST_F(ScreenRecordingServiceImplTest, StartRecordingDefaultsToNativeDisplaySize) {
@@ -158,15 +158,14 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingDefaultsToNativeDisplaySize
     RecordingInfo response;
     grpc::ServerContext context;
 
-    auto status = service->StartRecording(&context, &request, &response);
+    auto status = service_->StartRecording(&context, &request, &response);
 
     ASSERT_TRUE(status.ok()) << status.error_message();
     const auto native = NativeDimensions();
     EXPECT_EQ(response.width(), native.width);
     EXPECT_EQ(response.height(), native.height);
 
-    service->StopRecording(&context, &request, &response);
-    std::remove(test_file.c_str());
+    service_->StopRecording(&context, &request, &response);
 }
 
 TEST_F(ScreenRecordingServiceImplTest, StartRecordingHonorsRequestedSize) {
@@ -180,14 +179,13 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingHonorsRequestedSize) {
     RecordingInfo response;
     grpc::ServerContext context;
 
-    auto status = service->StartRecording(&context, &request, &response);
+    auto status = service_->StartRecording(&context, &request, &response);
 
     ASSERT_TRUE(status.ok()) << status.error_message();
     EXPECT_EQ(response.width(), 480U);
     EXPECT_EQ(response.height(), 800U);
 
-    service->StopRecording(&context, &request, &response);
-    std::remove(test_file.c_str());
+    service_->StopRecording(&context, &request, &response);
 }
 
 TEST_F(ScreenRecordingServiceImplTest, StartRecordingUsesNativeSizeWhenOneDimensionIsUnset) {
@@ -200,15 +198,14 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingUsesNativeSizeWhenOneDimens
     RecordingInfo response;
     grpc::ServerContext context;
 
-    auto status = service->StartRecording(&context, &request, &response);
+    auto status = service_->StartRecording(&context, &request, &response);
 
     ASSERT_TRUE(status.ok()) << status.error_message();
     const auto native = NativeDimensions();
     EXPECT_EQ(response.width(), native.width);
     EXPECT_EQ(response.height(), native.height);
 
-    service->StopRecording(&context, &request, &response);
-    std::remove(test_file.c_str());
+    service_->StopRecording(&context, &request, &response);
 }
 
 TEST_F(ScreenRecordingServiceImplTest, StartRecordingRejectsOversizedRequest) {
@@ -224,7 +221,7 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingRejectsOversizedRequest) {
         RecordingInfo response;
         grpc::ServerContext context;
 
-        auto status = service->StartRecording(&context, &request, &response);
+        auto status = service_->StartRecording(&context, &request, &response);
 
         EXPECT_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
         EXPECT_THAT(
@@ -238,7 +235,7 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingRejectsOversizedRequest) {
 
 TEST_F(ScreenRecordingServiceImplTest, StartRecordingWithFoldableResolution) {
     // Create display 1 with resolution 1260x2400 (where 1260 / 2 = 630, which is odd)
-    fake_display->CreateDisplay(1, 1260, 2400, 440, 0).IgnoreError();
+    fake_display_->CreateDisplay(1, 1260, 2400, 440, 0).IgnoreError();
 
     std::string test_file = (temp_dir_ / "test_foldable.webm").string();
 
@@ -251,7 +248,7 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingWithFoldableResolution) {
     RecordingInfo response;
     grpc::ServerContext context;
 
-    auto status = service->StartRecording(&context, &request, &response);
+    auto status = service_->StartRecording(&context, &request, &response);
 
     EXPECT_TRUE(status.ok()) << status.error_message();
 
@@ -261,23 +258,22 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingWithFoldableResolution) {
     // encode to about 1.7 KB: two keyframes and nine small delta frames.
     constexpr uint64_t kMinEncodedFrames = 11;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-    while (service->FramesEncodedForTesting() < kMinEncodedFrames &&
+    while (service_->FramesEncodedForTesting() < kMinEncodedFrames &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    EXPECT_GE(service->FramesEncodedForTesting(), kMinEncodedFrames);
+    EXPECT_GE(service_->FramesEncodedForTesting(), kMinEncodedFrames);
 
-    service->StopRecording(&context, &request, &response);
+    service_->StopRecording(&context, &request, &response);
     EXPECT_GT(std::filesystem::file_size(test_file), 1000)
             << "Recording output should contain valid WebM video frames and header";
-    std::remove(test_file.c_str());
 }
 
 TEST_F(ScreenRecordingServiceImplTest, DISABLED_StartRecording5Seconds) {
     std::string test_file = (temp_dir_ / "test_5s.webm").string();
 
     // Start the fake display generator so it produces varying frames (changing colors)
-    auto display_ptr = fake_display->GetDisplay(0).value().lock();
+    auto display_ptr = fake_display_->GetDisplay(0).value().lock();
     auto active_display =
             std::static_pointer_cast<::goldfish::display::test::ActiveFakePixmanDisplay>(
                     display_ptr);
@@ -292,13 +288,13 @@ TEST_F(ScreenRecordingServiceImplTest, DISABLED_StartRecording5Seconds) {
     RecordingInfo response;
     grpc::ServerContext context;
 
-    auto status = service->StartRecording(&context, &request, &response);
+    auto status = service_->StartRecording(&context, &request, &response);
     EXPECT_TRUE(status.ok()) << status.error_message();
 
     // Record for 5 seconds
     std::this_thread::sleep_for(std::chrono::seconds(5));
 
-    status = service->StopRecording(&context, &request, &response);
+    status = service_->StopRecording(&context, &request, &response);
     EXPECT_TRUE(status.ok()) << status.error_message();
 
     active_display->Stop();
@@ -310,8 +306,6 @@ TEST_F(ScreenRecordingServiceImplTest, DISABLED_StartRecording5Seconds) {
     // We can also print the size for verification
     std::cout << "[Test] 5s Recording file size with dynamic content: " << size << " bytes"
               << std::endl;
-
-    std::remove(test_file.c_str());
 }
 
 TEST_F(ScreenRecordingServiceImplTest, StartRecordingFailsForInvalidFileName) {
@@ -323,7 +317,7 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingFailsForInvalidFileName) {
     RecordingInfo response;
     grpc::ServerContext context;
 
-    auto status = service->StartRecording(&context, &request, &response);
+    auto status = service_->StartRecording(&context, &request, &response);
 
     EXPECT_FALSE(status.ok());
     EXPECT_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
@@ -343,7 +337,7 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingFailsForInvalidFps) {
     RecordingInfo response;
     grpc::ServerContext context;
 
-    auto status = service->StartRecording(&context, &request, &response);
+    auto status = service_->StartRecording(&context, &request, &response);
 
     EXPECT_FALSE(status.ok());
     EXPECT_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
@@ -363,7 +357,7 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingFailsForInvalidBitRate) {
     RecordingInfo response;
     grpc::ServerContext context;
 
-    auto status = service->StartRecording(&context, &request, &response);
+    auto status = service_->StartRecording(&context, &request, &response);
 
     EXPECT_FALSE(status.ok());
     EXPECT_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
@@ -385,7 +379,7 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingFailsForExcessiveTimeLimit)
     RecordingInfo response;
     grpc::ServerContext context;
 
-    auto status = service->StartRecording(&context, &request, &response);
+    auto status = service_->StartRecording(&context, &request, &response);
 
     EXPECT_FALSE(status.ok());
     EXPECT_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
@@ -407,22 +401,21 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingFailsWhenAlreadyInProgress)
     RecordingInfo first_response;
     grpc::ServerContext context1;
 
-    ASSERT_TRUE(service->StartRecording(&context1, &first_request, &first_response).ok());
+    ASSERT_TRUE(service_->StartRecording(&context1, &first_request, &first_response).ok());
 
     RecordingInfo second_request;
     second_request.set_file_name(second_file);
     RecordingInfo second_response;
     grpc::ServerContext context2;
 
-    auto status = service->StartRecording(&context2, &second_request, &second_response);
+    auto status = service_->StartRecording(&context2, &second_request, &second_response);
     EXPECT_EQ(status.error_code(), grpc::StatusCode::ALREADY_EXISTS);
     EXPECT_THAT(status.error_message(), AllOf(HasSubstr("second_attempt.webm"),
                                               HasSubstr("screen recording is already in progress"),
                                               HasSubstr("Call StopRecording")));
 
     grpc::ServerContext stop_context;
-    EXPECT_TRUE(service->StopRecording(&stop_context, &first_request, &first_response).ok());
-    android::base::file::rm(first_file).IgnoreError();
+    EXPECT_TRUE(service_->StopRecording(&stop_context, &first_request, &first_response).ok());
 }
 
 TEST_F(ScreenRecordingServiceImplTest, StartRecordingFailsForMissingAndExpiredDisplay) {
@@ -435,14 +428,14 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingFailsForMissingAndExpiredDi
     RecordingInfo response;
     grpc::ServerContext context;
 
-    auto status = service->StartRecording(&context, &request, &response);
+    auto status = service_->StartRecording(&context, &request, &response);
     EXPECT_EQ(status.error_code(), grpc::StatusCode::NOT_FOUND);
     EXPECT_THAT(status.error_message(),
                 AllOf(HasSubstr("test_missing_display.webm"), HasSubstr("on display 99"),
                       HasSubstr("Display with id 99 not found"),
                       HasSubstr("Verify that display 99 exists and is active")));
 
-    ExpiredDisplayMultiDisplay expired_display(loop.get());
+    ExpiredDisplayMultiDisplay expired_display(loop_.get());
     ScreenRecordingServiceImpl expired_service(&expired_display);
     request.set_display(7);
     grpc::ServerContext expired_context;
@@ -464,13 +457,11 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingFailsWhenExistingPathCannot
     RecordingInfo response;
     grpc::ServerContext context;
 
-    auto status = service->StartRecording(&context, &request, &response);
+    auto status = service_->StartRecording(&context, &request, &response);
     EXPECT_EQ(status.error_code(), grpc::StatusCode::INTERNAL);
     EXPECT_THAT(status.error_message(),
                 AllOf(HasSubstr("unable to remove existing recording file"),
                       HasSubstr("locked_dir.webm"), HasSubstr("write permissions")));
-
-    android::base::file::rm_recursive(conflict_dir).IgnoreError();
 }
 
 TEST_F(ScreenRecordingServiceImplTest, StartRecordingFailsForMissingParentDirWithUnicodePath) {
@@ -481,7 +472,7 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingFailsForMissingParentDirWit
     RecordingInfo response;
     grpc::ServerContext context;
 
-    auto status = service->StartRecording(&context, &request, &response);
+    auto status = service_->StartRecording(&context, &request, &response);
     EXPECT_EQ(status.error_code(), grpc::StatusCode::INTERNAL);
     EXPECT_THAT(status.error_message(),
                 AllOf(HasSubstr("unable to create recording file"), HasSubstr("täst_中文_missing"),
@@ -490,7 +481,7 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingFailsForMissingParentDirWit
 
 TEST_F(ScreenRecordingServiceImplTest, StartRecordingFailsWhenEncoderInitFails) {
     // VP9 supports at most 65536 pixels per side.
-    ASSERT_TRUE(fake_display->CreateDisplay(2, 65537, 2, 440, 0).ok());
+    ASSERT_TRUE(fake_display_->CreateDisplay(2, 65537, 2, 440, 0).ok());
     const std::string test_file = (temp_dir_ / "test_encoder_fail.webm").string();
 
     RecordingInfo request;
@@ -499,14 +490,12 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingFailsWhenEncoderInitFails) 
     RecordingInfo response;
     grpc::ServerContext context;
 
-    auto status = service->StartRecording(&context, &request, &response);
+    auto status = service_->StartRecording(&context, &request, &response);
     EXPECT_EQ(status.error_code(), grpc::StatusCode::INTERNAL);
     EXPECT_THAT(status.error_message(),
                 AllOf(HasSubstr("test_encoder_fail.webm"), HasSubstr("on display 2"),
                       HasSubstr("unable to initialize WebM video encoder for 65537x2"),
                       HasSubstr("check emulator logs")));
-
-    android::base::file::rm(test_file).IgnoreError();
 }
 
 TEST_F(ScreenRecordingServiceImplTest, StopRecordingReportsActionableNotFoundErrors) {
@@ -516,7 +505,7 @@ TEST_F(ScreenRecordingServiceImplTest, StopRecordingReportsActionableNotFoundErr
     RecordingInfo response;
     grpc::ServerContext context1;
 
-    auto status = service->StopRecording(&context1, &stop_request, &response);
+    auto status = service_->StopRecording(&context1, &stop_request, &response);
     EXPECT_EQ(status.error_code(), grpc::StatusCode::NOT_FOUND);
     EXPECT_THAT(status.error_message(), AllOf(HasSubstr("inactive_vidéo.webm"),
                                               HasSubstr("no screen recording is currently active"),
@@ -526,20 +515,19 @@ TEST_F(ScreenRecordingServiceImplTest, StopRecordingReportsActionableNotFoundErr
     RecordingInfo start_request;
     start_request.set_file_name(active_file);
     grpc::ServerContext start_context;
-    ASSERT_TRUE(service->StartRecording(&start_context, &start_request, &response).ok());
+    ASSERT_TRUE(service_->StartRecording(&start_context, &start_request, &response).ok());
 
     const std::string wrong_file = (temp_dir_ / "wrong_target.webm").string();
     stop_request.set_file_name(wrong_file);
     grpc::ServerContext wrong_context;
-    status = service->StopRecording(&wrong_context, &stop_request, &response);
+    status = service_->StopRecording(&wrong_context, &stop_request, &response);
     EXPECT_EQ(status.error_code(), grpc::StatusCode::NOT_FOUND);
     EXPECT_THAT(status.error_message(),
                 AllOf(HasSubstr("no recording found for"), HasSubstr("wrong_target.webm"),
                       HasSubstr("ListRecordings")));
 
     grpc::ServerContext valid_stop_context;
-    EXPECT_TRUE(service->StopRecording(&valid_stop_context, &start_request, &response).ok());
-    android::base::file::rm(active_file).IgnoreError();
+    EXPECT_TRUE(service_->StopRecording(&valid_stop_context, &start_request, &response).ok());
 }
 
 TEST_F(ScreenRecordingServiceImplTest, StartRecordingOverwritesExistingFile) {
@@ -555,12 +543,10 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingOverwritesExistingFile) {
     RecordingInfo response;
     grpc::ServerContext context;
 
-    auto status = service->StartRecording(&context, &request, &response);
+    auto status = service_->StartRecording(&context, &request, &response);
     EXPECT_TRUE(status.ok()) << status.error_message();
 
-    service->StopRecording(&context, &request, &response);
-    // Clean up
-    std::remove(test_file.c_str());
+    service_->StopRecording(&context, &request, &response);
 }
 
 TEST_F(ScreenRecordingServiceImplTest, StartRecordingSucceedsOnSecondAttempt) {
@@ -573,23 +559,20 @@ TEST_F(ScreenRecordingServiceImplTest, StartRecordingSucceedsOnSecondAttempt) {
     grpc::ServerContext context1;
 
     // First recording attempt
-    auto status = service->StartRecording(&context1, &request, &response);
+    auto status = service_->StartRecording(&context1, &request, &response);
     EXPECT_TRUE(status.ok()) << status.error_message();
 
-    status = service->StopRecording(&context1, &request, &response);
+    status = service_->StopRecording(&context1, &request, &response);
     EXPECT_TRUE(status.ok()) << status.error_message();
     EXPECT_TRUE(std::filesystem::exists(test_file));
 
     // Second recording attempt to the same file path (e.g. Studio / Extended Controls staging)
     grpc::ServerContext context2;
-    status = service->StartRecording(&context2, &request, &response);
+    status = service_->StartRecording(&context2, &request, &response);
     EXPECT_TRUE(status.ok()) << status.error_message();
 
-    status = service->StopRecording(&context2, &request, &response);
+    status = service_->StopRecording(&context2, &request, &response);
     EXPECT_TRUE(status.ok()) << status.error_message();
-
-    // Clean up
-    std::remove(test_file.c_str());
 }
 
 TEST_F(ScreenRecordingServiceImplTest, FrameGeneratorAvoidsDuplicateFullFrameBuffer) {
@@ -601,7 +584,7 @@ TEST_F(ScreenRecordingServiceImplTest, FrameGeneratorAvoidsDuplicateFullFrameBuf
     constexpr int kRepeatedTicks = 60;
 
     auto display = std::make_shared<::goldfish::display::test::FakePixmanDisplay>(
-            loop.get(), 1, static_cast<::pixman_image_t*>(nullptr));
+            loop_.get(), 1, static_cast<::pixman_image_t*>(nullptr));
     const auto& frames = ::goldfish::display::DisplayTestPeer::frames(*display);
     ASSERT_NE(frames, nullptr);
 
@@ -665,7 +648,7 @@ TEST_F(ScreenRecordingServiceImplTest,
     constexpr uint8_t kFullFill = 0xA5;
 
     auto display = std::make_shared<::goldfish::display::test::FakePixmanDisplay>(
-            loop.get(), 1, static_cast<::pixman_image_t*>(nullptr));
+            loop_.get(), 1, static_cast<::pixman_image_t*>(nullptr));
     const auto& frames = ::goldfish::display::DisplayTestPeer::frames(*display);
     ASSERT_NE(frames, nullptr);
 

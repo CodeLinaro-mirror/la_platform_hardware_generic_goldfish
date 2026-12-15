@@ -28,8 +28,16 @@
 #include <vector>
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <malloc.h>
+#include <windows.h>
 #else
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -54,7 +62,8 @@ namespace goldfish::legacy {
 namespace {
 
 constexpr uint32_t kAddressSpaceSnapshotMagic = 0x47464153U;  // "GFAS"
-constexpr uint32_t kAddressSpaceSnapshotVersion = 1U;
+constexpr uint32_t kAddressSpaceSnapshotVersionV1 = 1U;
+constexpr uint32_t kAddressSpaceSnapshotVersion = 2U;
 // Most handles a guest may hold at once. Enforced on the live kAsCmdGenHandle path (ENOMEM) so
 // that whatever the device accepted can also be loaded back; UniqueIdAllocator recycles ids, so
 // live ids never exceed the peak handle count either.
@@ -115,6 +124,7 @@ uint64_t QueryHostPageSize() {
 class AlignedHostBuffer {
   public:
     AlignedHostBuffer() = default;
+    ~AlignedHostBuffer() { Reset(); }
 
     AlignedHostBuffer(const AlignedHostBuffer&) = delete;
     AlignedHostBuffer& operator=(const AlignedHostBuffer&) = delete;
@@ -122,6 +132,32 @@ class AlignedHostBuffer {
     static std::shared_ptr<AlignedHostBuffer> Allocate(uint64_t size, uint64_t align) {
         if (size == 0ULL || !std::has_single_bit(align)) {
             return nullptr;
+        }
+        // Back large page-aligned allocations (such as 64 MiB SharedSlots blocks) with OS-zeroed
+        // demand-paged virtual memory so creating a block neither stalls the QEMU BQL on a
+        // multi-megabyte memset nor commits unused pages upfront.
+        constexpr uint64_t kVmAllocThreshold = 1ULL << 20;  // 1 MiB
+        const uint64_t host_page_size = QueryHostPageSize();
+        if (size >= kVmAllocThreshold && align <= host_page_size &&
+            (size % host_page_size) == 0ULL) {
+#if defined(_WIN32)
+            void* raw = VirtualAlloc(nullptr, static_cast<size_t>(size), MEM_RESERVE | MEM_COMMIT,
+                                     PAGE_READWRITE);
+#else
+            void* raw = mmap(nullptr, static_cast<size_t>(size), PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (raw == MAP_FAILED) {
+                raw = nullptr;
+            }
+#endif
+            if (raw == nullptr) {
+                return nullptr;
+            }
+            auto buf = std::make_shared<AlignedHostBuffer>();
+            buf->ptr_ = raw;
+            buf->size_ = size;
+            buf->is_vm_alloc_ = true;
+            return buf;
         }
         const uint64_t eff_align = std::max<uint64_t>(align, sizeof(void*));
         void* raw = nullptr;
@@ -137,32 +173,40 @@ class AlignedHostBuffer {
         }
         std::memset(raw, 0, static_cast<size_t>(size));
         auto buf = std::make_shared<AlignedHostBuffer>();
-        buf->ptr_.reset(raw);
+        buf->ptr_ = raw;
         buf->size_ = size;
         return buf;
     }
 
-    void* Data() const { return ptr_.get(); }
+    void* Data() const { return ptr_; }
     uint64_t Size() const { return size_; }
 
     void Reset() {
-        ptr_.reset();
+        if (ptr_ == nullptr) {
+            return;
+        }
+        if (is_vm_alloc_) {
+#if defined(_WIN32)
+            VirtualFree(ptr_, 0, MEM_RELEASE);
+#else
+            munmap(ptr_, static_cast<size_t>(size_));
+#endif
+        } else {
+#if defined(_WIN32)
+            _aligned_free(ptr_);
+#else
+            std::free(ptr_);
+#endif
+        }
+        ptr_ = nullptr;
         size_ = 0ULL;
+        is_vm_alloc_ = false;
     }
 
   private:
-    struct AlignedDeleter {
-        void operator()(void* ptr) const {
-#if defined(_WIN32)
-            _aligned_free(ptr);
-#else
-            std::free(ptr);
-#endif
-        }
-    };
-
-    std::unique_ptr<void, AlignedDeleter> ptr_;
+    void* ptr_ = nullptr;
     uint64_t size_ = 0ULL;
+    bool is_vm_alloc_ = false;
 };
 
 // ============================================================================
@@ -217,8 +261,8 @@ class GraphicsAsgSubdevice final : public IAddressSpaceSubdevice {
         if (!bar1->Map(*bar_off, blob->external_addr, alloc_size)) {
             LOG(ERROR) << "goldfish_address_space: BAR 1 Map failed for ASG ring+buffer "
                        << "(offset=" << *bar_off << ", size=" << alloc_size
-                       << ", end=" << (*bar_off + alloc_size)
-                       << ", bar1_size=" << bar1->Size() << ")";
+                       << ", end=" << (*bar_off + alloc_size) << ", bar1_size=" << bar1->Size()
+                       << ")";
             allocator->Free(*bar_off);
             gpu.CloseAsg(*blob);
             return nullptr;
@@ -873,9 +917,13 @@ class MediaSubdevice final : public IAddressSpaceSubdevice {
 // ============================================================================
 class SharedSlotsPool {
   public:
-    SharedSlotsPool(Bar1Allocator* allocator, IBar1Mapper* bar1, uint64_t page_size)
+    SharedSlotsPool(Bar1Allocator* allocator, IBar1Mapper* bar1, uint64_t page_size,
+                    uint64_t default_backing_size)
             : allocator_(allocator)
             , bar1_(bar1)
+            , host_page_size_(bar1->HostPageSize() == 0ULL ? 4096ULL : bar1->HostPageSize())
+            , default_backing_size_(default_backing_size == 0ULL ? kDefaultSharedSlotsBackingSize
+                                                                 : default_backing_size)
             , page_size_(page_size == 0ULL ? 4096ULL : page_size) {
         DCHECK(allocator_ != nullptr);
         DCHECK(bar1_ != nullptr);
@@ -910,13 +958,22 @@ class SharedSlotsPool {
             }
         }
 
-        constexpr uint64_t kDefaultBackingSize = 64ULL * 1024ULL;
-        const uint64_t backing_size = std::max(aligned_size, kDefaultBackingSize);
-        const auto bar_off = allocator_->AllocateHostRegion(backing_size, page_size_);
+        const auto backing_opt = AlignUp(std::max(aligned_size, default_backing_size_), page_size_);
+        if (!backing_opt.has_value()) {
+            return static_cast<uint64_t>(-static_cast<int64_t>(kAsErrnoEnomem));
+        }
+        const uint64_t backing_size = *backing_opt;
+        auto bar_off = allocator_->AllocateHostRegion(backing_size, page_size_);
+        if (!bar_off.has_value() && RetireEmptyBlocks()) {
+            bar_off = allocator_->AllocateHostRegion(backing_size, page_size_);
+        }
         if (!bar_off.has_value()) {
             return static_cast<uint64_t>(-static_cast<int64_t>(kAsErrnoEnomem));
         }
-        auto buf = AlignedHostBuffer::Allocate(backing_size, page_size_);
+        auto buf = AlignedHostBuffer::Allocate(backing_size, host_page_size_);
+        if (buf == nullptr && RetireEmptyBlocks()) {
+            buf = AlignedHostBuffer::Allocate(backing_size, host_page_size_);
+        }
         if (buf == nullptr) {
             allocator_->Free(*bar_off);
             return static_cast<uint64_t>(-static_cast<int64_t>(kAsErrnoEnomem));
@@ -952,7 +1009,7 @@ class SharedSlotsPool {
                 return static_cast<uint64_t>(-static_cast<int64_t>(kAsErrnoEinval));
             }
             MarkSpanFree(&block, span_it);
-            if (IsEntirelyFree(block)) {
+            if (IsEntirelyFree(block) && HasOtherEmptyBlock(it)) {
                 RetireBlock(it);
             }
             return 0ULL;
@@ -968,7 +1025,7 @@ class SharedSlotsPool {
                     span_it = MarkSpanFree(&block, span_it);
                 }
             }
-            if (IsEntirelyFree(block)) {
+            if (IsEntirelyFree(block) && HasOtherEmptyBlock(it)) {
                 it = RetireBlock(it);
             } else {
                 ++it;
@@ -985,19 +1042,35 @@ class SharedSlotsPool {
         blocks_.clear();
     }
 
+    bool RetireEmptyBlocks() {
+        bool retired_any = false;
+        for (auto it = blocks_.begin(); it != blocks_.end();) {
+            if (IsEntirelyFree(it->second)) {
+                it = RetireBlock(it);
+                retired_any = true;
+            } else {
+                ++it;
+            }
+        }
+        return retired_any;
+    }
+
     void Save(archive::IWriter& w) const {
         w << static_cast<uint32_t>(blocks_.size());
         for (const auto& [bar_offset, block] : blocks_) {
             w << block.bar_offset << block.size;
-            WriteBytes(w, block.buffer->Data(), static_cast<size_t>(block.size));
             w << static_cast<uint32_t>(block.spans.size());
             for (const auto& [rel_off, span] : block.spans) {
                 w << rel_off << span.size << span.owner_id << span.free;
+                if (!span.free) {
+                    WriteBytes(w, static_cast<const uint8_t*>(block.buffer->Data()) + rel_off,
+                               static_cast<size_t>(span.size));
+                }
             }
         }
     }
 
-    absl::Status Restore(archive::IReader& r) {
+    absl::Status Restore(archive::IReader& r, uint32_t snapshot_version) {
         uint32_t block_count = 0;
         RETURN_IF_ERROR(ReadFields(r, "shared_slots block_count", block_count));
         const uint64_t max_blocks = MaxSnapshotRecords(bar1_->Size(), page_size_);
@@ -1024,13 +1097,15 @@ class SharedSlotsPool {
                 return absl::DataLossError(absl::StrCat("shared_slots block ", i, " bar_offset ",
                                                         bar_offset, " appears twice"));
             }
-            auto buf = AlignedHostBuffer::Allocate(size, page_size_);
+            auto buf = AlignedHostBuffer::Allocate(size, host_page_size_);
             if (buf == nullptr) {
                 return absl::ResourceExhaustedError(absl::StrCat(
                         "shared_slots block ", i, ": failed to allocate ", size, " bytes"));
             }
-            RETURN_IF_ERROR(ReadBytes(r, buf->Data(), static_cast<size_t>(size),
-                                      absl::StrCat("shared_slots block ", i, " bytes")));
+            if (snapshot_version == kAddressSpaceSnapshotVersionV1) {
+                RETURN_IF_ERROR(ReadBytes(r, buf->Data(), static_cast<size_t>(size),
+                                          absl::StrCat("shared_slots block ", i, " bytes")));
+            }
             uint32_t span_count = 0;
             RETURN_IF_ERROR(ReadFields(r, absl::StrCat("shared_slots block ", i, " span_count"),
                                        span_count));
@@ -1051,9 +1126,8 @@ class SharedSlotsPool {
                 uint64_t span_size = 0;
                 uint32_t owner_id = 0;
                 bool is_free = false;
-                RETURN_IF_ERROR(ReadFields(
-                        r, absl::StrCat("shared_slots block ", i, " span ", s), rel_off, span_size,
-                        owner_id, is_free));
+                RETURN_IF_ERROR(ReadFields(r, absl::StrCat("shared_slots block ", i, " span ", s),
+                                           rel_off, span_size, owner_id, is_free));
                 if (rel_off != expected_rel) {
                     return absl::DataLossError(absl::StrCat(
                             "shared_slots block ", i, " span ", s, " rel_off ", rel_off,
@@ -1064,10 +1138,15 @@ class SharedSlotsPool {
                                                             " size ", span_size, " is outside [1, ",
                                                             size - expected_rel, "]"));
                 }
+                if (snapshot_version >= kAddressSpaceSnapshotVersion && !is_free) {
+                    RETURN_IF_ERROR(ReadBytes(
+                            r, static_cast<uint8_t*>(block.buffer->Data()) + rel_off,
+                            static_cast<size_t>(span_size),
+                            absl::StrCat("shared_slots block ", i, " span ", s, " bytes")));
+                }
                 expected_rel += span_size;
                 block.spans.emplace(
-                        rel_off,
-                        SubSpan{.size = span_size, .owner_id = owner_id, .free = is_free});
+                        rel_off, SubSpan{.size = span_size, .owner_id = owner_id, .free = is_free});
             }
             if (expected_rel != size) {
                 return absl::DataLossError(absl::StrCat("shared_slots block ", i, " spans cover ",
@@ -1143,6 +1222,15 @@ class SharedSlotsPool {
         return block.spans.size() == 1U && block.spans.begin()->second.free;
     }
 
+    bool HasOtherEmptyBlock(std::map<uint64_t, BackingBlock>::const_iterator current) const {
+        for (auto it = blocks_.begin(); it != blocks_.end(); ++it) {
+            if (it != current && IsEntirelyFree(it->second)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     std::map<uint64_t, BackingBlock>::iterator RetireBlock(
             std::map<uint64_t, BackingBlock>::iterator it) {
         const uint64_t bar_offset = it->first;
@@ -1155,6 +1243,8 @@ class SharedSlotsPool {
 
     Bar1Allocator* const allocator_;
     IBar1Mapper* const bar1_;
+    const uint64_t host_page_size_;
+    const uint64_t default_backing_size_;
     uint64_t page_size_;
     std::map<uint64_t, BackingBlock> blocks_;
 };
@@ -1381,6 +1471,13 @@ class TrackingBar1Mapper final : public IBar1Mapper {
 GoldfishAddressSpaceDevice::GoldfishAddressSpaceDevice(std::unique_ptr<IGuestMemory> memory,
                                                        std::unique_ptr<IBar1Mapper> bar1,
                                                        SetIrqCallback set_irq, IGoldfishGpu& gpu)
+        : GoldfishAddressSpaceDevice(std::move(memory), std::move(bar1), std::move(set_irq), gpu,
+                                     kDefaultSharedSlotsBackingSize) {}
+
+GoldfishAddressSpaceDevice::GoldfishAddressSpaceDevice(std::unique_ptr<IGuestMemory> memory,
+                                                       std::unique_ptr<IBar1Mapper> bar1,
+                                                       SetIrqCallback set_irq, IGoldfishGpu& gpu,
+                                                       uint64_t shared_slots_backing_size)
         : memory_(std::move(memory))
         , mapping_table_(std::make_shared<Bar1MappingTable>(bar1->Size()))
         , bar1_(std::make_shared<TrackingBar1Mapper<Bar1MappingTable>>(std::move(bar1),
@@ -1391,8 +1488,8 @@ GoldfishAddressSpaceDevice::GoldfishAddressSpaceDevice(std::unique_ptr<IGuestMem
         , host_page_size_(bar1_->HostPageSize() == 0ULL ? 4096ULL : bar1_->HostPageSize())
         , effective_page_size_(std::max<uint64_t>(4096ULL, host_page_size_))
         , allocator_(bar1_->Size(), effective_page_size_)
-        , shared_slots_pool_(std::make_unique<SharedSlotsPool>(&allocator_, bar1_.get(),
-                                                               effective_page_size_)) {
+        , shared_slots_pool_(std::make_unique<SharedSlotsPool>(
+                  &allocator_, bar1_.get(), effective_page_size_, shared_slots_backing_size)) {
     DCHECK(memory_ != nullptr);
     DCHECK(bar1_ != nullptr);
     DCHECK(set_irq_ != nullptr);
@@ -1435,10 +1532,10 @@ GoldfishAddressSpaceDevice::GoldfishAddressSpaceDevice(std::unique_ptr<IGuestMem
 }
 
 GoldfishAddressSpaceDevice::~GoldfishAddressSpaceDevice() {
+    TeardownAllSubdevices();
     user_memory_link_->device.store(nullptr, std::memory_order_release);
     gpu_.SetMemoryMappingCallbacks(nullptr, nullptr, nullptr);
     gpu_.SetBar1AccessCallbacks(nullptr, nullptr);
-    TeardownAllSubdevices();
 }
 
 uint64_t GoldfishAddressSpaceDevice::EffectivePhysStart() const {
@@ -1462,6 +1559,10 @@ void GoldfishAddressSpaceDevice::TeardownAllSubdevices() {
     handles_.clear();
     shared_slots_pool_->Reset();
 
+    // Run gfxstream direct-map deallocation callbacks first while BAR 1 unmap
+    // callbacks are still connected so DirectMapState entries retire cleanly;
+    // then sweep any residual non-callback mappings (such as gralloc).
+    gpu_.DrainDeallocationCallbacks();
     for (const auto& [gpa, mapping] : user_mappings_) {
         bar1_->Unmap(mapping.bar_offset);
     }
@@ -1616,7 +1717,10 @@ void GoldfishAddressSpaceDevice::ExecuteCommand(uint32_t cmd) {
         }
         const uint64_t aligned_size =
                 ((block_size_ + pad) / effective_page_size_) * effective_page_size_;
-        const auto offset_opt = allocator_.AllocateGuestBlock(aligned_size, effective_page_size_);
+        auto offset_opt = allocator_.AllocateGuestBlock(aligned_size, effective_page_size_);
+        if (!offset_opt.has_value() && shared_slots_pool_->RetireEmptyBlocks()) {
+            offset_opt = allocator_.AllocateGuestBlock(aligned_size, effective_page_size_);
+        }
         if (!offset_opt.has_value()) {
             status_ = kAsErrnoEnomem;
             break;
@@ -1653,6 +1757,10 @@ void GoldfishAddressSpaceDevice::ExecuteCommand(uint32_t cmd) {
             if (slot.subdevice != nullptr) {
                 slot.subdevice->OnGuestBlockDeallocate(block_offset_, *guest_size);
             }
+        }
+        const uint64_t phys_start = EffectivePhysStart();
+        if (block_offset_ <= std::numeric_limits<uint64_t>::max() - phys_start) {
+            gpu_.RunDeallocationCallbacksInRange(phys_start + block_offset_, *guest_size);
         }
         UnmapUserMappingsInRange(block_offset_, *guest_size);
         if (!allocator_.Free(block_offset_)) {
@@ -1729,6 +1837,10 @@ void GoldfishAddressSpaceDevice::ExecutePing(uint32_t handle) {
         case AddressSpaceSubdeviceType::kGraphics:
             slot.subdevice = GraphicsAsgSubdevice::Create(&allocator_, bar1_.get(), gpu_,
                                                           effective_page_size_, guest_page_size_);
+            if (slot.subdevice == nullptr && shared_slots_pool_->RetireEmptyBlocks()) {
+                slot.subdevice = GraphicsAsgSubdevice::Create(
+                        &allocator_, bar1_.get(), gpu_, effective_page_size_, guest_page_size_);
+            }
             if (slot.subdevice == nullptr) {
                 status_ = kAsErrnoEnomem;
                 return;
@@ -1906,10 +2018,10 @@ absl::Status GoldfishAddressSpaceDevice::LoadStateImpl(archive::IReader& r, bool
                                                 " does not match 0x",
                                                 absl::Hex(kAddressSpaceSnapshotMagic)));
     }
-    if (version != kAddressSpaceSnapshotVersion) {
-        return absl::FailedPreconditionError(absl::StrCat("snapshot version ", version,
-                                                          " is not the supported version ",
-                                                          kAddressSpaceSnapshotVersion));
+    if (version != kAddressSpaceSnapshotVersionV1 && version != kAddressSpaceSnapshotVersion) {
+        return absl::FailedPreconditionError(absl::StrCat(
+                "snapshot version ", version, " is not supported (expected ",
+                kAddressSpaceSnapshotVersionV1, " or ", kAddressSpaceSnapshotVersion, ")"));
     }
 
     uint64_t effective_page_size = 0;
@@ -1936,8 +2048,7 @@ absl::Status GoldfishAddressSpaceDevice::LoadStateImpl(archive::IReader& r, bool
     RETURN_IF_ERROR(ReadFields(r, "bar1 span_count", min_align, span_count));
     const uint64_t max_spans = MaxSnapshotRecords(bar1_->Size(), host_page_size_);
     if (span_count > max_spans) {
-        return absl::DataLossError(
-                absl::StrCat("span_count ", span_count, " exceeds ", max_spans));
+        return absl::DataLossError(absl::StrCat("span_count ", span_count, " exceeds ", max_spans));
     }
     std::vector<Bar1Allocator::Span> spans;
     for (uint32_t i = 0; i < span_count; ++i) {
@@ -1964,7 +2075,7 @@ absl::Status GoldfishAddressSpaceDevice::LoadStateImpl(archive::IReader& r, bool
             allocator_.RestoreSpans(std::max(min_align, host_page_size_), std::move(spans)));
 
     shared_slots_pool_->SetPageSize(effective_page_size_);
-    RETURN_IF_ERROR(shared_slots_pool_->Restore(r));
+    RETURN_IF_ERROR(shared_slots_pool_->Restore(r, version));
 
     uint32_t last_handle_id = 0;
     uint32_t handle_count = 0;
@@ -1983,8 +2094,7 @@ absl::Status GoldfishAddressSpaceDevice::LoadStateImpl(archive::IReader& r, bool
         uint32_t h = 0;
         uint64_t ping_gpa = 0;
         uint32_t raw_type = 0;
-        RETURN_IF_ERROR(
-                ReadFields(r, absl::StrCat("handle record ", i), h, ping_gpa, raw_type));
+        RETURN_IF_ERROR(ReadFields(r, absl::StrCat("handle record ", i), h, ping_gpa, raw_type));
         const auto type = static_cast<AddressSpaceSubdeviceType>(raw_type);
         if (h == 0U) {
             return absl::DataLossError(absl::StrCat("handle record ", i, " has handle 0"));

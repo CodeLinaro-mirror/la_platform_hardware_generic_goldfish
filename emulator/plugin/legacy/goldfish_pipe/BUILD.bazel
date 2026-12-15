@@ -53,6 +53,7 @@ cc_library(
     deps = [
         ":goldfish_pipe",
         "//emulator/plugin/legacy/common:c_hdrs",
+        "//emulator/plugin/legacy/common:reset_policy",
         "//emulator/plugin/legacy/goldfish_gpu:impl",
         "@pixman//:pixman-1",
         "@qemu//:aemu_func_defs",

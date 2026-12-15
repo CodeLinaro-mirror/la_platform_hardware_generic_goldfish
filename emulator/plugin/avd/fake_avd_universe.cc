@@ -31,6 +31,7 @@
 #include "goldfish/avd/avd_info.h"
 #include "goldfish/avd/avd_properties.h"
 #include "goldfish/metrics/metrics_reporter.h"
+#include "goldfish/metrics/uuid.h"
 #include "input_service.pb.h"
 
 namespace goldfish::avd {
@@ -70,6 +71,7 @@ FakeAvdUniverse::FakeAvdUniverse() : FakeAvdUniverse(std::make_unique<AvdPropert
 
 FakeAvdUniverse::FakeAvdUniverse(std::unique_ptr<AvdProperties> props)
         : AvdUniverse(std::move(props), virtual_clock_)
+        , metrics_reporter_(metrics::Uuid::Generate())
         , input_loop_(async::testing::TestEventLoop::Create("FakeAvdUniverseInput"))
         , touch_devices_(std::make_unique<NoTouchDevices>())
         , keyboard_(std::make_unique<NoOpKeyboard>())

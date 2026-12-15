@@ -63,7 +63,7 @@ class Scene {
     // null if there was an error.
     static std::unique_ptr<Scene> create(
             const SceneConfig& config, const std::vector<std::filesystem::path>& resourceBasePaths,
-            const std::filesystem::path& vulkanBasePath);
+            const std::filesystem::path& vulkanBasePath, const std::filesystem::path& tempDir);
 
     // Check if the argument file for the scene config exists
     static bool configArgumentFileExists(
@@ -136,7 +136,7 @@ class Scene {
   private:
     // Private constructor, use Scene::create to create an instance.
     Scene(const SceneConfig& config, const std::vector<std::filesystem::path>& basePaths,
-          const std::filesystem::path& vulkanBasePath);
+          const std::filesystem::path& vulkanBasePath, const std::filesystem::path& tempDir);
 
     // Load the scene and create SceneObjects.
     //
@@ -162,6 +162,7 @@ class Scene {
     const SceneConfig mConfig;
     const std::vector<std::filesystem::path> mResourceBasePaths;
     const std::filesystem::path mVulkanBasePath;
+    const std::filesystem::path mTempDir;
     std::unique_ptr<Renderer> mRenderer;
 
     std::optional<TextureUtils::Result> mStreetViewImageResult;

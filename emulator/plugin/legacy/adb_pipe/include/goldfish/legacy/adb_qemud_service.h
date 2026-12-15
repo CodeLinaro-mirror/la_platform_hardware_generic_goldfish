@@ -103,6 +103,18 @@ class AdbQemudService {
     // Must be called on `client_loop_`.
     void ShutdownOnClientLoop();
 
+    /// Whether a connection was closed because guest adbd left the host
+    /// unanswered (`AdbQemudPipePlug::kGuestReplyTimeout`) and adbd has not
+    /// answered a connection since. Meanwhile no further connection starts
+    /// being timed, so that a guest that is only slow is not disconnected again
+    /// and again. Must be called on `client_loop_`.
+    bool GuestReplyOverdue() const;
+
+    /// Sets `GuestReplyOverdue()`: an `AdbQemudPipePlug` passes true when it
+    /// gives up waiting for adbd's answer and false when adbd answers it.
+    /// Must be called on `client_loop_`.
+    void SetGuestReplyOverdue(bool overdue);
+
     void SetSerialNumber(int serial_number) { serial_number_ = serial_number; }
     void SetMonitorAdb(bool monitor_adb) { monitor_adb_ = monitor_adb; }
     void SetSnifferFactory(SnifferFactory sniffer_factory) {
@@ -139,6 +151,7 @@ class AdbQemudService {
     std::atomic<uint16_t> listen_port_{0};
     bool monitor_adb_ = false;
     bool notified_host_adb_ = false;
+    bool guest_reply_overdue_ = false;
     bool shutting_down_ = false;
     mutable absl::Mutex endpoint_mu_;
 };

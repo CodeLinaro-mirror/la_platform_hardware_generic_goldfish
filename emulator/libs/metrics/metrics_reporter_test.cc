@@ -36,13 +36,14 @@
 
 #include "goldfish/metrics/metrics_writer.h"
 #include "goldfish/metrics/testing/fake_metrics_writer.h"
+#include "goldfish/metrics/uuid.h"
 
 namespace goldfish::metrics {
 
 using ::goldfish::metrics::testing::FakeMetricsWriter;
 
 TEST(MetricsReporterTest, ReportPing) {
-    MetricsReporter reporter;
+    MetricsReporter reporter(Uuid::Generate());
     auto writer = std::make_unique<FakeMetricsWriter>();
     auto* writer_ptr = writer.get();
     reporter.SetWriter(std::move(writer));
@@ -60,7 +61,7 @@ TEST(MetricsReporterTest, ReportPing) {
 }
 
 TEST(MetricsReporterTest, ReportMultiple) {
-    MetricsReporter reporter;
+    MetricsReporter reporter(Uuid::Generate());
     auto writer = std::make_unique<FakeMetricsWriter>();
     auto* writer_ptr = writer.get();
     reporter.SetWriter(std::move(writer));
@@ -81,7 +82,7 @@ TEST(MetricsReporterTest, ReportMultiple) {
 }
 
 TEST(MetricsReporterTest, ReportWithCustomCallback) {
-    MetricsReporter reporter;
+    MetricsReporter reporter(Uuid::Generate());
     auto writer = std::make_unique<FakeMetricsWriter>();
     auto* writer_ptr = writer.get();
     reporter.SetWriter(std::move(writer));
@@ -100,7 +101,7 @@ TEST(MetricsReporterTest, ReportWithCustomCallback) {
 }
 
 TEST(MetricsReporterTest, NoWriterNoCrash) {
-    MetricsReporter reporter;
+    MetricsReporter reporter(Uuid::Generate());
     // No writer set.
     reporter.Report([](android_studio::AndroidStudioEvent& /*event*/) {});
     // Should not crash.
@@ -108,7 +109,7 @@ TEST(MetricsReporterTest, NoWriterNoCrash) {
 
 TEST(MetricsReporterTest, ReportWithoutWriterRunsCallbackOnlyWhenDebugVlogEnabled) {
     const int old_vlog = absl::SetVLogLevel("metrics_reporter", 0);
-    MetricsReporter reporter;
+    MetricsReporter reporter(Uuid::Generate());
     int callback_calls = 0;
     reporter.Report([&](android_studio::AndroidStudioEvent& /*event*/) { ++callback_calls; });
     EXPECT_EQ(callback_calls, 0);
@@ -124,7 +125,7 @@ TEST(MetricsReporterTest, ReportWithoutWriterRunsCallbackOnlyWhenDebugVlogEnable
 }
 
 TEST(MetricsReporterTest, SetWriterNullBeforeStartIsNoOp) {
-    MetricsReporter reporter;
+    MetricsReporter reporter(Uuid::Generate());
     reporter.SetWriter(nullptr);
     reporter.Report([](android_studio::AndroidStudioEvent& /*event*/) {});
     reporter.Flush();
@@ -179,7 +180,7 @@ TEST(MetricsReporterTest, ShutdownDrainsPendingEventsAndDestroysWriterSynchronou
     absl::Notification allow_writes;
     std::vector<int> delivered_values;
     std::atomic<bool> writer_destroyed{false};
-    MetricsReporter reporter;
+    MetricsReporter reporter(Uuid::Generate());
 
     reporter.SetWriter(std::make_unique<LifecycleTrackingWriter>(
             &first_write_entered, &allow_writes, &delivered_values, &writer_destroyed));
@@ -245,7 +246,7 @@ TEST(MetricsReporterTest, ShutdownWithoutWriterIsNoOpAndRejectsLateWriter) {
     absl::Notification unused_allow;
     std::vector<int> unused_values;
     std::atomic<bool> late_writer_destroyed{false};
-    MetricsReporter reporter;
+    MetricsReporter reporter(Uuid::Generate());
     reporter.Shutdown();
 
     reporter.SetWriter(std::make_unique<LifecycleTrackingWriter>(
@@ -298,7 +299,7 @@ TEST(MetricsReporterDeathTest, ShutdownFromWorkerThreadDiesInDebugBuilds) {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     EXPECT_DEATH(
             {
-                MetricsReporter reporter;
+                MetricsReporter reporter(Uuid::Generate());
                 reporter.SetWriter(std::make_unique<SelfShuttingDownWriter>(&reporter));
                 reporter.Report([](android_studio::AndroidStudioEvent& /*event*/) {});
                 reporter.Shutdown();
@@ -310,7 +311,7 @@ TEST(MetricsReporterDeathTest, FlushFromWorkerThreadDiesInDebugBuilds) {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     EXPECT_DEATH(
             {
-                MetricsReporter reporter;
+                MetricsReporter reporter(Uuid::Generate());
                 reporter.SetWriter(std::make_unique<SelfFlushingWriter>(&reporter));
                 reporter.Report([](android_studio::AndroidStudioEvent& /*event*/) {});
                 reporter.Flush();
@@ -322,7 +323,7 @@ TEST(MetricsReporterDeathTest, SetWriterFromWorkerThreadDiesInDebugBuilds) {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     EXPECT_DEATH(
             {
-                MetricsReporter reporter;
+                MetricsReporter reporter(Uuid::Generate());
                 reporter.SetWriter(std::make_unique<SelfSettingWriter>(&reporter));
                 reporter.Report([](android_studio::AndroidStudioEvent& /*event*/) {});
                 reporter.Flush();
@@ -334,7 +335,7 @@ TEST(MetricsReporterDeathTest, SetWriterAfterStartDiesInDebugBuilds) {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     EXPECT_DEATH(
             {
-                MetricsReporter reporter;
+                MetricsReporter reporter(Uuid::Generate());
                 reporter.SetWriter(std::make_unique<FakeMetricsWriter>());
                 reporter.SetWriter(std::make_unique<FakeMetricsWriter>());
             },
@@ -345,11 +346,45 @@ TEST(MetricsReporterDeathTest, SetWriterNullAfterStartDiesInDebugBuilds) {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     EXPECT_DEATH(
             {
-                MetricsReporter reporter;
+                MetricsReporter reporter(Uuid::Generate());
                 reporter.SetWriter(std::make_unique<FakeMetricsWriter>());
                 reporter.SetWriter(nullptr);
             },
             "worker thread has started");
+}
+#endif
+
+#if defined(GTEST_HAS_DEATH_TEST)
+namespace {
+
+class NonPositiveFlushIntervalWriter final : public MetricsWriter {
+  public:
+    explicit NonPositiveFlushIntervalWriter(absl::Duration interval) : interval_(interval) {}
+    void Write(MetricsEvent /*event*/) override {}
+    absl::Duration FlushInterval() const override { return interval_; }
+
+  private:
+    const absl::Duration interval_;
+};
+
+}  // namespace
+
+TEST(MetricsReporterDeathTest, WriterNonPositiveFlushIntervalDies) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+            {
+                MetricsReporter reporter(Uuid::Generate());
+                reporter.SetWriter(
+                        std::make_unique<NonPositiveFlushIntervalWriter>(absl::ZeroDuration()));
+            },
+            "FlushInterval\\(\\) must be positive");
+    EXPECT_DEATH(
+            {
+                MetricsReporter reporter(Uuid::Generate());
+                reporter.SetWriter(
+                        std::make_unique<NonPositiveFlushIntervalWriter>(-absl::Seconds(1)));
+            },
+            "FlushInterval\\(\\) must be positive");
 }
 #endif
 
@@ -373,7 +408,7 @@ class BlockingMetricsWriter final : public MetricsWriter {
 }  // namespace
 
 TEST(MetricsReporterTest, FlushWaitsForInFlightWriteToComplete) {
-    MetricsReporter reporter;
+    MetricsReporter reporter(Uuid::Generate());
     auto writer = std::make_unique<BlockingMetricsWriter>();
     auto* writer_ptr = writer.get();
     reporter.SetWriter(std::move(writer));
@@ -401,7 +436,7 @@ TEST(MetricsReporterTest, FlushWaitsForInFlightWriteToComplete) {
 }
 
 TEST(MetricsReporterTest, ConcurrentReportAndFlush) {
-    MetricsReporter reporter;
+    MetricsReporter reporter(Uuid::Generate());
     auto writer = std::make_unique<FakeMetricsWriter>();
     auto* writer_ptr = writer.get();
     reporter.SetWriter(std::move(writer));
@@ -442,8 +477,12 @@ namespace {
 // Counts Flush() calls. With `block_flush`, Flush() waits for `release_flush`, like a slow upload.
 class FlushTrackingWriter : public FakeMetricsWriter {
   public:
-    FlushTrackingWriter() : FlushTrackingWriter(/*block_flush=*/false) {}
-    explicit FlushTrackingWriter(bool block_flush) : block_flush_(block_flush) {}
+    explicit FlushTrackingWriter(
+            bool block_flush = false,
+            absl::Duration flush_interval = MetricsWriter::kDefaultFlushInterval)
+            : block_flush_(block_flush), flush_interval_(flush_interval) {}
+
+    absl::Duration FlushInterval() const override { return flush_interval_; }
 
     void Flush() override {
         {
@@ -469,6 +508,7 @@ class FlushTrackingWriter : public FakeMetricsWriter {
 
   private:
     const bool block_flush_;
+    const absl::Duration flush_interval_;
 };
 
 // What a ShutdownTrackingWriter saw. Outlives the writer, which the reporter deletes.
@@ -484,9 +524,14 @@ struct ShutdownRecord {
 // cancels.
 class ShutdownTrackingWriter final : public MetricsWriter {
   public:
-    explicit ShutdownTrackingWriter(ShutdownRecord& record) : record_(record) {}
+    explicit ShutdownTrackingWriter(
+            ShutdownRecord& record,
+            absl::Duration flush_interval = MetricsWriter::kDefaultFlushInterval)
+            : record_(record), flush_interval_(flush_interval) {}
 
     void Write(MetricsEvent /*event*/) override {}
+
+    absl::Duration FlushInterval() const override { return flush_interval_; }
 
     void Flush() override {
         if (!record_.flush_started.HasBeenNotified()) {
@@ -506,6 +551,7 @@ class ShutdownTrackingWriter final : public MetricsWriter {
 
   private:
     ShutdownRecord& record_;
+    const absl::Duration flush_interval_;
 };
 
 // The calls a CallOrderWriter got, in order. Outlives the writer, which the reporter deletes.
@@ -570,14 +616,16 @@ MetricsReporter::Callback WithWallTime(int wall_time) {
 
 // Same interval and exit budget as the emu-main-dev emulator and go/aemu-tdd-metrics.
 TEST(MetricsReporterTest, FlushesEvery20MinutesWith2SecondExitBudget) {
-    EXPECT_EQ(MetricsReporter::kFlushInterval, absl::Minutes(20));
+    EXPECT_EQ(MetricsWriter::kDefaultFlushInterval, absl::Minutes(20));
+    EXPECT_EQ(FakeMetricsWriter().FlushInterval(), absl::Minutes(20));
     EXPECT_EQ(MetricsReporter::kExitUploadBudget, absl::Seconds(2));
 }
 
-// The worker thread flushes the writer every flush interval, with or without new events.
+// The worker thread flushes the writer every FlushInterval(), with or without new events.
 TEST(MetricsReporterTest, FlushesPeriodically) {
-    MetricsReporter reporter(Uuid::Generate(), absl::Milliseconds(10));
-    auto writer = std::make_unique<FlushTrackingWriter>();
+    MetricsReporter reporter(Uuid::Generate());
+    auto writer =
+            std::make_unique<FlushTrackingWriter>(/*block_flush=*/false, absl::Milliseconds(10));
     auto* writer_ptr = writer.get();
     reporter.SetWriter(std::move(writer));
 
@@ -586,8 +634,9 @@ TEST(MetricsReporterTest, FlushesPeriodically) {
 
 // An upload can take 15 s: Report() must not wait for it.
 TEST(MetricsReporterTest, SlowFlushDoesNotBlockReport) {
-    MetricsReporter reporter(Uuid::Generate(), absl::Milliseconds(10));
-    auto writer = std::make_unique<FlushTrackingWriter>(/*block_flush=*/true);
+    MetricsReporter reporter(Uuid::Generate());
+    auto writer =
+            std::make_unique<FlushTrackingWriter>(/*block_flush=*/true, absl::Milliseconds(10));
     auto* writer_ptr = writer.get();
     reporter.SetWriter(std::move(writer));
 
@@ -613,8 +662,8 @@ TEST(MetricsReporterTest, SlowFlushDoesNotBlockReport) {
 // writer can cancel an upload in progress when the budget runs out.
 TEST(MetricsReporterTest, ShutdownStartsUploadBudgetBeforeJoin) {
     ShutdownRecord record;
-    MetricsReporter reporter(Uuid::Generate(), absl::Milliseconds(10));
-    reporter.SetWriter(std::make_unique<ShutdownTrackingWriter>(record));
+    MetricsReporter reporter(Uuid::Generate());
+    reporter.SetWriter(std::make_unique<ShutdownTrackingWriter>(record, absl::Milliseconds(10)));
     ASSERT_TRUE(record.flush_started.WaitForNotificationWithTimeout(absl::Seconds(5)));
 
     reporter.Shutdown();
@@ -639,6 +688,8 @@ TEST(MetricsReporterTest, ShutdownDuringWriteOnFlushTickDoesNotCallFlush) {
                 , release_second_write_(release_second_write) {}
 
         ~FlushTickCallOrderWriter() override { log_.Add("destroyed"); }
+
+        absl::Duration FlushInterval() const override { return absl::Milliseconds(250); }
 
         void Write(MetricsEvent event) override {
             const int wall_time = static_cast<int>(event.as_event.emulator_details().wall_time());
@@ -676,7 +727,7 @@ TEST(MetricsReporterTest, ShutdownDuringWriteOnFlushTickDoesNotCallFlush) {
     absl::Notification second_write_entered;
     absl::Notification release_second_write;
 
-    MetricsReporter reporter(Uuid::Generate(), absl::Milliseconds(250));
+    MetricsReporter reporter(Uuid::Generate());
     reporter.SetWriter(std::make_unique<FlushTickCallOrderWriter>(
             log, first_flush_entered, release_first_flush, second_write_entered,
             release_second_write));
@@ -709,7 +760,7 @@ TEST(MetricsReporterTest, ShutdownDuringWriteOnFlushTickDoesNotCallFlush) {
 // destroyed: its destructor sends them. The reporter doesn't flush during shutdown.
 TEST(MetricsReporterTest, ShutdownWritesQueuedEventsAfterStartingBudget) {
     CallLog log;
-    MetricsReporter reporter;
+    MetricsReporter reporter(Uuid::Generate());
     reporter.SetWriter(std::make_unique<CallOrderWriter>(log));
     reporter.Report(WithWallTime(1));
     ASSERT_TRUE(log.first_write_entered.WaitForNotificationWithTimeout(absl::Seconds(5)));
@@ -730,8 +781,9 @@ TEST(MetricsReporterTest, ShutdownWritesQueuedEventsAfterStartingBudget) {
 // Periodic writer flushes must not advance MetricsReporter's written sequence counter, so
 // MetricsReporter::Flush() still waits for all previously reported events to be written.
 TEST(MetricsReporterTest, PeriodicFlushDoesNotSatisfyReporterFlushPrematurely) {
-    MetricsReporter reporter(Uuid::Generate(), absl::Milliseconds(10));
-    auto writer = std::make_unique<FlushTrackingWriter>(/*block_flush=*/true);
+    MetricsReporter reporter(Uuid::Generate());
+    auto writer =
+            std::make_unique<FlushTrackingWriter>(/*block_flush=*/true, absl::Milliseconds(10));
     auto* writer_ptr = writer.get();
     reporter.SetWriter(std::move(writer));
 

@@ -772,7 +772,7 @@ class MultiDisplayImpl : public IMultiDisplay {
     // Serializes display-mode transitions (SetDisplayMode/Load/Reset) so display_mode_
     // and PhysicalModel::foldable_active_ cannot diverge under concurrent calls.
     // Lock order: mode_switch_mutex_ -> PhysicalModel::mutex_ / display_access_.
-    absl::Mutex mode_switch_mutex_;
+    absl::Mutex mode_switch_mutex_ ABSL_ACQUIRED_BEFORE(display_access_);
     mutable absl::Mutex display_access_;
 };
 

@@ -23,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -447,18 +448,17 @@ class LinuxImpl : public WebcamSource::Impl {
         FrameBuffer(const FrameBuffer&) = delete;
         FrameBuffer& operator=(const FrameBuffer&) = delete;
         FrameBuffer(FrameBuffer&& other) noexcept
-                : start(other.start), length(other.length), deleter(std::move(other.deleter)) {
-            other.start = nullptr;
-        }
+                : start(std::exchange(other.start, nullptr))
+                , length(other.length)
+                , deleter(std::move(other.deleter)) {}
         FrameBuffer& operator=(FrameBuffer&& other) noexcept {
             if (this != &other) {
                 if (start && deleter) {
                     deleter(start, length);
                 }
-                start = other.start;
+                start = std::exchange(other.start, nullptr);
                 length = other.length;
                 deleter = std::move(other.deleter);
-                other.start = nullptr;
             }
             return *this;
         }

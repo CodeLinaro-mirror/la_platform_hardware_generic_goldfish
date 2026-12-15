@@ -26,6 +26,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
+
+#include <algorithm>
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -78,6 +80,46 @@ absl::StatusOr<fs::path> read_symlink(const fs::path& path) noexcept {
     }
     return absl::InternalError(
             absl::StrCat("Failed to read symlink: ", path.string(), " - ", ec.message()));
+}
+
+namespace {
+
+bool is_path_separator(fs::path::value_type ch) noexcept {
+#ifdef _WIN32
+    return ch == L'\\' || ch == L'/';
+#else
+    return ch == '/';
+#endif
+}
+
+}  // namespace
+
+fs::path strip_trailing_separators(const fs::path& path) {
+    fs::path::string_type s = path.native();
+#ifdef _WIN32
+    const size_t min_len = std::max<size_t>(1U, path.root_path().native().size());
+    constexpr fs::path::value_type kDot = L'.';
+#else
+    const size_t min_len = 1U;
+    constexpr fs::path::value_type kDot = '.';
+#endif
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        while (s.size() > min_len && is_path_separator(s.back())) {
+            s.pop_back();
+            changed = true;
+        }
+        if (s.size() >= min_len + 1U && s.back() == kDot && is_path_separator(s[s.size() - 2U])) {
+            s.pop_back();
+            changed = true;
+        }
+    }
+    return fs::path(std::move(s));
+}
+
+fs::path normalize_path(const fs::path& path) {
+    return strip_trailing_separators(path.lexically_normal());
 }
 
 bool exists(const fs::path& path) noexcept {

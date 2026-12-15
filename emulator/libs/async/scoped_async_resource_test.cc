@@ -13,7 +13,11 @@
 // limitations under the License.
 #include "goldfish/async/scoped_async_resource.h"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
+
+#include <memory>
+#include <optional>
 
 #include "goldfish/async/libuv_event_loop.h"
 #include "goldfish/async/testing/fake_async_socket.h"
@@ -60,6 +64,30 @@ TEST_F(ScopedAsyncResourceTest, DestructorOnLoopThread) {
     });
 
     EXPECT_TRUE(status.ok());
+}
+
+// Records whether it was destroyed on its loop's thread.
+class LoopBoundResource {
+  public:
+    LoopBoundResource(EventLoop* loop, std::optional<bool>* destroyed_on_loop)
+            : loop_(loop), destroyed_on_loop_(destroyed_on_loop) {}
+    ~LoopBoundResource() { *destroyed_on_loop_ = loop_->IsOnLoopThread(); }
+
+    void Close() {}
+    EventLoop* GetLoop() const { return loop_; }
+
+  private:
+    EventLoop* loop_;
+    std::optional<bool>* destroyed_on_loop_;
+};
+
+TEST_F(ScopedAsyncResourceTest, DestructorOffLoopThreadReleasesResourceOnLoopThread) {
+    std::optional<bool> destroyed_on_loop;
+    {
+        ScopedAsyncResource<LoopBoundResource> scoped(
+                std::make_shared<LoopBoundResource>(loop_.get(), &destroyed_on_loop));
+    }
+    EXPECT_THAT(destroyed_on_loop, ::testing::Optional(true));
 }
 
 }  // namespace goldfish::async

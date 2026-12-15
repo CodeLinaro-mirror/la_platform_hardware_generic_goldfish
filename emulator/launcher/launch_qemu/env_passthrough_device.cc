@@ -32,10 +32,6 @@ constexpr std::string_view kAllowedEnvVars[] = {
     "HOMEDRIVE",
     "HOMEPATH",
 
-    // Used by System::GetTempDir() in the plugin (/tmp/android-$USER for
-    // CrashSystem and StreetViewUtils).
-    "USER",
-
     // Used by System::AddLibrarySearchDir() (e.g., RendererVulkan) and the OS
     // dynamic linker when loading shared libraries and Vulkan ICDs.
     "PATH",
@@ -46,10 +42,6 @@ constexpr std::string_view kAllowedEnvVars[] = {
     // SystemRoot is missing from a custom environment block) and Win32 DLLs.
     "SystemRoot",
     "WINDIR",
-
-    // Used by CrashSystem::Config::FromEnv() in the QEMU plugin to tag
-    // child-process minidumps with the resolved crash upload consent.
-    "AEMU_UPLOAD_CONSENT",
 
     // Used by PulseAudio / PipeWire client libraries in QEMU's audio backend
     // on Linux to locate the user audio socket and authentication cookie.

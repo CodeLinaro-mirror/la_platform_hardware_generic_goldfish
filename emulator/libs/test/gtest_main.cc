@@ -73,6 +73,12 @@ extern "C" const char* __tsan_default_suppressions() {
             "race:lp_fence_destroy\n"
             "race:lvp_queue_submit\n"
             "race:util_queue_thread_func\n"
+            // Since Mesa 99c1fd04581c util_queue_finish() destroys that
+            // barrier itself, after waiting on a fence per worker. @mesa3d is
+            // built with THREAD_SANITIZER=0, so the fence is a futex that TSAN
+            // cannot observe, and the destroy is misreported as a race with
+            // the workers' pthread_barrier_wait() (b/590762231).
+            "race:util_queue_finish\n"
             // libuv's uv__signal_lock() synchronizes via a pipe that TSAN
             // cannot observe, misreporting handle->signum reads in
             // uv__signal_handler() as a race with uv_signal_start().

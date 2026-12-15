@@ -48,6 +48,7 @@ TEST(EnvPassthroughDeviceTest, PassesThroughAllowedVarsAndIgnoresDisallowedVars)
     sys.EnvSet("TMPDIR", "/host/tmpdir");
     sys.EnvSet("TEMP", "/host/temp");
     sys.EnvSet("TMP", "/host/tmp");
+    sys.EnvSet("USER", "should_not_be_passed");
     sys.EnvSet("UNALLOWED_SECRET_VAR", "should_not_be_passed");
 
     FakeEmulator emu;
@@ -55,10 +56,10 @@ TEST(EnvPassthroughDeviceTest, PassesThroughAllowedVarsAndIgnoresDisallowedVars)
     EnvPassthroughDevice dev;
     EXPECT_OK(dev.initialize(emu.config()));
     EXPECT_THAT(dev.getQemuEnv(emu.config()),
-                UnorderedElementsAre(
-                        Pair("PATH", "/usr/bin:/bin"), Pair("XDG_RUNTIME_DIR", "/run/user/1000"),
-                        Pair("PULSE_RUNTIME_PATH", "/run/user/cat/audio"),
-                        Pair("HOME", "/home/user"), Pair("AEMU_UPLOAD_CONSENT", "never")));
+                UnorderedElementsAre(Pair("PATH", "/usr/bin:/bin"),
+                                     Pair("XDG_RUNTIME_DIR", "/run/user/1000"),
+                                     Pair("PULSE_RUNTIME_PATH", "/run/user/cat/audio"),
+                                     Pair("HOME", "/home/user")));
 }
 
 }  // namespace android::goldfish::test

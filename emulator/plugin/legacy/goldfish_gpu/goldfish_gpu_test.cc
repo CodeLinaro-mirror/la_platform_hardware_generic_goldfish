@@ -43,6 +43,7 @@
 #include "android/status/status_matcher_macros.h"
 #include "gfxstream/host/features.h"
 #include "goldfish/legacy/goldfish_gpu/goldfish_gpu_c_api.h"
+#include "goldfish/legacy/goldfish_gpu/renderer/render_lib_bridge.h"
 #include "goldfish/legacy/goldfish_gpu/testing/mock_gfxstream.h"
 #include "render-utils/RenderLib.h"
 #include "render-utils/Renderer.h"
@@ -281,6 +282,25 @@ TEST_F(GoldfishGpuTest, SyncAndMemoryCallbacks) {
     EXPECT_EQ(unmapped_gpa, 0x2000U);
     EXPECT_EQ(last_lib_->dma_ops.get_host_addr(0x1000), &dummy_host);
 
+    // Legacy pipe DMA regions resolve any GPA inside them before the address-space
+    // resolver, and stop resolving once unregistered.
+    uint8_t pipe_region[0x100] = {};
+    int unlocks = 0;
+    GetGoldfishGpu().RegisterPipeDmaRegion(0x80000, sizeof(pipe_region), pipe_region,
+                                           [&unlocks]() { ++unlocks; });
+    EXPECT_EQ(last_lib_->dma_ops.get_host_addr(0x80000), &pipe_region[0]);
+    EXPECT_EQ(last_lib_->dma_ops.get_host_addr(0x800ff), &pipe_region[0xff]);
+    EXPECT_EQ(last_lib_->dma_ops.get_host_addr(0x80100), nullptr);
+    EXPECT_EQ(last_lib_->dma_ops.get_host_addr(0x1000), &dummy_host);
+    // gfxstream's unlock of any address inside the region wakes its owner once.
+    last_lib_->dma_ops.unlock(0x80010);
+    last_lib_->dma_ops.unlock(0x90000);
+    EXPECT_EQ(unlocks, 1);
+    GetGoldfishGpu().UnregisterPipeDmaRegion(0x80000);
+    EXPECT_EQ(last_lib_->dma_ops.get_host_addr(0x80000), nullptr);
+    last_lib_->dma_ops.unlock(0x80010);
+    EXPECT_EQ(unlocks, 1);
+
     uint64_t inc_timeline = 0;
     uint32_t inc_count = 0;
     GetGoldfishGpu().SetTimelineIncCallback([&](uint64_t tl, uint32_t count) {
@@ -310,6 +330,36 @@ TEST_F(GoldfishGpuTest, SyncAndMemoryCallbacks) {
 
     GetGoldfishGpu().ColorBufferLastRef(77);
     EXPECT_EQ(last_lib_->last_color_buffer_ref, 77U);
+}
+
+TEST_F(GoldfishGpuTest, OverlappingPipeDmaRegionsDoNotHideOuterRegion) {
+    GoldfishGpuConfig cfg;
+    cfg.width = 2;
+    cfg.height = 2;
+    cfg.guest_api_level = 36;
+    ASSERT_TRUE(GetGoldfishGpu().Start(cfg).ok());
+
+    uint8_t outer[0x200] = {};
+    uint8_t inner[0x40] = {};
+    int outer_unlocks = 0;
+    int inner_unlocks = 0;
+    GetGoldfishGpu().RegisterPipeDmaRegion(0x80000, sizeof(outer), outer,
+                                           [&outer_unlocks]() { ++outer_unlocks; });
+    GetGoldfishGpu().RegisterPipeDmaRegion(0x80080, sizeof(inner), inner,
+                                           [&inner_unlocks]() { ++inner_unlocks; });
+
+    // Address 0x80100 lies in the outer region [0x80000, 0x80200), after the
+    // inner region [0x80080, 0x800c0); upper_bound(0x80100) must not hide it.
+    EXPECT_EQ(last_lib_->dma_ops.get_host_addr(0x80100), &outer[0x100]);
+    last_lib_->dma_ops.unlock(0x80100);
+    EXPECT_EQ(outer_unlocks, 1);
+    EXPECT_EQ(inner_unlocks, 0);
+
+    // Stop() must clear registered pipe DMA regions so no stale entries survive
+    // across a Stop()/Start() cycle.
+    GetGoldfishGpu().Stop();
+    ASSERT_TRUE(GetGoldfishGpu().Start(cfg).ok());
+    EXPECT_EQ(last_lib_->dma_ops.get_host_addr(0x80100), nullptr);
 }
 
 TEST_F(GoldfishGpuTest, AsgLifecycleAndSnapshot) {
@@ -1968,6 +2018,93 @@ TEST_F(GoldfishGpuTest, PreLoadDrainsProcessCleanupsFromSystemResetBeforeLoad) {
     ASSERT_OK(GetGoldfishGpu().Load("snap_proc", meta.data(), meta.size()));
     ASSERT_OK(GetGoldfishGpu().PostLoad("snap_proc"));
     ASSERT_OK(GetGoldfishGpu().VerifySteadyState());
+}
+
+TEST_F(GoldfishGpuTest, DeallocationCallbacksRunWithoutLockInversionAndDrainOnStopAndPreLoad) {
+    GoldfishGpuConfig cfg;
+    cfg.width = 640;
+    cfg.height = 480;
+    cfg.guest_api_level = 34;
+    cfg.snapshot_directory = snap_dir_.path;
+    ASSERT_OK(GetGoldfishGpu().Start(cfg));
+
+    address_space_device_control_ops* as_ops = RenderLibBridge::AddressSpaceOps();
+    ASSERT_NE(as_ops, nullptr);
+    ASSERT_NE(as_ops->control_get_hw_funcs, nullptr);
+    ASSERT_NE(as_ops->control_get_hw_funcs(), nullptr);
+    // Non-zero physical start keeps VkDecoderGlobalState on the callback-based
+    // direct-map cleanup path (mUseOldMemoryCleanupPath == false).
+    EXPECT_NE(as_ops->control_get_hw_funcs()->getPhysAddrStart(), 0ULL);
+    EXPECT_NE(as_ops->control_get_hw_funcs()->getPhysAddrStartLocked(), 0ULL);
+
+    struct SharedState {
+        absl::Mutex bql_mu;
+        int unmap_calls ABSL_GUARDED_BY(bql_mu) = 0;
+        std::atomic<int> cb_runs{0};
+    } shared;
+
+    GetGoldfishGpu().SetMemoryMappingCallbacks([](uint64_t, void*, uint64_t) { return true; },
+                                               [&shared](uint64_t, uint64_t)
+                                                       ABSL_LOCKS_EXCLUDED(shared.bql_mu) {
+                                                           absl::MutexLock bql_lock(&shared.bql_mu);
+                                                           ++shared.unmap_calls;
+                                                           return true;
+                                                       },
+                                               [](uint64_t) -> void* { return nullptr; });
+
+    // Path A (vCPU MMIO): hold bql_mu -> RunDeallocationCallbacksInRange().
+    {
+        absl::MutexLock bql_lock(&shared.bql_mu);
+        GetGoldfishGpu().RunDeallocationCallbacksInRange(0x1000'0000ULL, 0x4000ULL);
+    }
+
+    // Path B (RenderThread): run_deallocation_callbacks() -> callback calls
+    // unmap_user_memory() which acquires bql_mu. Must not invert lock order.
+    struct HeapCallbackCtx {
+        SharedState* shared;
+        uint64_t size;
+    };
+    auto* render_ctx = new HeapCallbackCtx{&shared, 4096ULL};
+    as_ops->register_deallocation_callback(render_ctx, 0x1000'0000ULL, [](void* raw, uint64_t gpa) {
+        std::unique_ptr<HeapCallbackCtx> ctx(static_cast<HeapCallbackCtx*>(raw));
+        RenderLibBridge::VmOps().unmap_user_memory(gpa, ctx->size);
+        ctx->shared->cb_runs.fetch_add(1, std::memory_order_relaxed);
+    });
+    as_ops->run_deallocation_callbacks(0x1000'0000ULL);
+    EXPECT_EQ(shared.cb_runs.load(std::memory_order_relaxed), 1);
+    {
+        absl::MutexLock bql_lock(&shared.bql_mu);
+        EXPECT_EQ(shared.unmap_calls, 1);
+    }
+
+    // Range execution from GoldfishAddressSpaceDevice (kAsCmdDeallocateBlock).
+    auto* range_ctx = new HeapCallbackCtx{&shared, 4096ULL};
+    as_ops->register_deallocation_callback(range_ctx, 0x2000'1000ULL, [](void* raw, uint64_t) {
+        std::unique_ptr<HeapCallbackCtx> ctx(static_cast<HeapCallbackCtx*>(raw));
+        ctx->shared->cb_runs.fetch_add(1, std::memory_order_relaxed);
+    });
+    GetGoldfishGpu().RunDeallocationCallbacksInRange(0x2000'0000ULL, 0x4000ULL);
+    EXPECT_EQ(shared.cb_runs.load(std::memory_order_relaxed), 2);
+
+    // PreLoad() drains any pending callbacks so heap contexts never leak.
+    auto* preload_ctx = new HeapCallbackCtx{&shared, 4096ULL};
+    as_ops->register_deallocation_callback(preload_ctx, 0x3000'0000ULL, [](void* raw, uint64_t) {
+        std::unique_ptr<HeapCallbackCtx> ctx(static_cast<HeapCallbackCtx*>(raw));
+        ctx->shared->cb_runs.fetch_add(1, std::memory_order_relaxed);
+    });
+    ASSERT_OK(GetGoldfishGpu().PreLoad("snap_dealloc"));
+    EXPECT_EQ(shared.cb_runs.load(std::memory_order_relaxed), 3);
+    GetGoldfishGpu().OnSnapshotOperationFinished();
+
+    // Stop() drains any remaining callbacks as well.
+    auto* stop_ctx = new HeapCallbackCtx{&shared, 4096ULL};
+    as_ops->register_deallocation_callback(stop_ctx, 0x4000'0000ULL, [](void* raw, uint64_t) {
+        std::unique_ptr<HeapCallbackCtx> ctx(static_cast<HeapCallbackCtx*>(raw));
+        ctx->shared->cb_runs.fetch_add(1, std::memory_order_relaxed);
+    });
+    GetGoldfishGpu().Stop();
+    EXPECT_EQ(shared.cb_runs.load(std::memory_order_relaxed), 4);
+    GetGoldfishGpu().SetMemoryMappingCallbacks(nullptr, nullptr, nullptr);
 }
 
 }  // namespace

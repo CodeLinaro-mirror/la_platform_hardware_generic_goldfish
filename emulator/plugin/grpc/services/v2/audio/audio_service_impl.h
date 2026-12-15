@@ -434,8 +434,8 @@ class AudioServiceImpl final : public AudioServiceBase {
     std::atomic<WiredHeadset> wired_headset_{WiredHeadset::WIRED_HEADSET_DISCONNECTED};
     mutable AudioStateEventSource state_events_;
 
-    mutable absl::Mutex bind_serialize_mutex_;
-    mutable absl::Mutex state_binding_mutex_ ABSL_ACQUIRED_AFTER(bind_serialize_mutex_);
+    mutable absl::Mutex bind_serialize_mutex_ ABSL_ACQUIRED_BEFORE(state_binding_mutex_);
+    mutable absl::Mutex state_binding_mutex_;
     mutable std::shared_ptr<::goldfish::audio::AudioInputMux> observed_mux_
             ABSL_GUARDED_BY(state_binding_mutex_);
     mutable ::goldfish::audio::AudioInputMux::StateObserverId observer_id_

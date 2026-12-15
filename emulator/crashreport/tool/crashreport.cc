@@ -282,7 +282,7 @@ int main(int argc, char* argv[]) {
             "reports.\n\n"
             "The local crash database is located at:\n"
             "%v",
-            android::crashreport::CrashSystem::ResolveDatabaseDirectory(
+            android::crashreport::ResolveDatabaseDirectory(
                     android::goldfish::ConfigDirs::GetTempDirectory())));
     absl::ParseCommandLine(argc, argv);
     absl::InitializeLog();

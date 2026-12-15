@@ -101,6 +101,7 @@ void ConfigureAngleFeatureOverrides(std::string_view vulkan_icd,
 
 #ifdef __linux__
 constexpr std::string_view kLdLibraryPathEnv = "LD_LIBRARY_PATH";
+constexpr std::string_view kEnableGlesAngleEnv = "AEMU_ENABLE_GLES_ANGLE";
 constexpr std::string_view kGlesAngleSubdir = "gles_angle";
 constexpr std::string_view kVulkanSubdir = "vulkan";
 
@@ -108,8 +109,18 @@ constexpr std::string_view kVulkanSubdir = "vulkan";
 // libraries from lib64/gles_angle/ (and lib64/vulkan/ so ANGLE's
 // dlopen("libvulkan.so") resolves the bundled Vulkan loader), without altering
 // the launcher or Android Device Hub environment.
-absl::Status ConfigureGLESLibraryPath(const EmulatorConfig& emulator,
+//
+// When running with Lavapipe, leaves LD_LIBRARY_PATH unchanged so QEMU uses the
+// bundled Mesa GLES libraries in lib64/ instead of host ANGLE, unless
+// AEMU_ENABLE_GLES_ANGLE=1 is set in the launcher's environment.
+absl::Status ConfigureGLESLibraryPath(const EmulatorConfig& emulator, std::string_view vulkan_icd,
                                       absl::flat_hash_map<std::string, std::string>& env) {
+    // TODO(b/593462555): Use host ANGLE with Lavapipe by default again once the
+    // dual-Lavapipe heap corruption crash in malloc_consolidate() is resolved.
+    if (vulkan_icd == kLavapipeIcd && System::Get()->EnvGet(kEnableGlesAngleEnv) != "1") {
+        return absl::OkStatus();
+    }
+
     const fs::path& lib64_dir = emulator.emulator_paths().lib64_directory;
     if (lib64_dir.empty()) {
         return absl::FailedPreconditionError(
@@ -215,7 +226,8 @@ absl::flat_hash_map<std::string, std::string> GpuDevice::getQemuEnv(
     ConfigureAngleFeatureOverrides(mVulkanIcd, env);
 
 #ifdef __linux__
-    if (const absl::Status status = ConfigureGLESLibraryPath(emulator, env); !status.ok()) {
+    if (const absl::Status status = ConfigureGLESLibraryPath(emulator, mVulkanIcd, env);
+        !status.ok()) {
         LOG(ERROR) << "Failed to configure ANGLE GLES library path: " << status.message()
                    << "; leaving LD_LIBRARY_PATH unchanged.";
     }
@@ -366,6 +378,14 @@ std::vector<std::string> GpuDevice::getQemuParameters(const EmulatorConfig& emul
 
     if (legacy_goldfish_gpu) {
         renderer_features.push_back("GlAsyncSwap:enabled");
+        // API <= 28 guests cannot use GlDirectMem (goldfish_address_space gives
+        // their gralloc no host memory), so they upload pixels through legacy
+        // pipe DMA (ANDROID_EMU_dma_v1, kPipeCmdDmaHostMap), like the classic
+        // emulator. Without it, API 28 gralloc uploads YUV buffers as RGB but
+        // reads them back as YUV through YuvCache (b/593468999).
+        renderer_features.push_back(UseLegacyPipeDma(api_level, ff.IsEnabled(S::MINIGBM))
+                                            ? "GlDma:enabled"
+                                            : "GlDma:disabled");
         renderer_features.push_back((api_level >= 29) ? "GlDirectMem:enabled"
                                                       : "GlDirectMem:disabled");
         renderer_features.push_back((api_level >= 30)
@@ -501,6 +521,9 @@ std::vector<std::string> GpuDevice::getQemuParameters(const EmulatorConfig& emul
     }
 
     std::vector<std::string> params = {"virtio-gpu-gfxstream"};
+    if (!addr().empty()) {
+        params.push_back(absl::StrCat("addr=", addr()));
+    }
     if (has_external_foldable_display) {
         params.push_back("edid=off");
         params.push_back("max_outputs=2");

@@ -15,7 +15,6 @@ cc_library(
         "//emulator/libs/async:async_api",
         "//emulator/plugin/avd_universe:location",
         "//emulator/plugin/hal/connector:connector_registry",
-        "//emulator/plugin/hal/connector:qemud",
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/log:check",
         "@abseil-cpp//absl/strings:str_format",

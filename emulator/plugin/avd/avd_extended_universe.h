@@ -14,9 +14,11 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 #include "absl/status/statusor.h"
 
@@ -39,6 +41,7 @@
 #include "goldfish/devices/unix_pipe/unix_pipe.h"
 #include "goldfish/display/abstract_multi_display.h"
 #include "goldfish/legacy/adb_qemud_service.h"
+#include "goldfish/legacy/legacy_modem.h"
 #include "goldfish/legacy/logcat_pipe_plug.h"
 #include "goldfish/metrics/metrics_reporter.h"
 #include "goldfish/metrics/perf_stat_reporter.h"
@@ -78,12 +81,15 @@ struct AvdExtendedUniverse : public AvdUniverse {
     void WaitUntilEventLoopsIdle();
     void ShutdownQemuLoop();
     void OnPreGrpcShutdown() override;
+    void RegisterPostSnapshotLoadCallback(std::function<void()> callback) override;
     async::EventLoop& GetQemuEventLoop() override;
     metrics::MetricsReporter& GetMetricsReporter() override;
     android::goldfish::VmOperations& GetVmOperations() override;
     display::IMultiDisplay& GetMultiDisplay() const override;
     std::shared_ptr<::goldfish::grpc::v2::IInputDispatcher> GetInputDispatcher() override;
     adb::AdbShellRunner* GetAdbShell() override { return adb_shell_.get(); }
+    /// Returns the in-process legacy modem on API 24-30, or nullptr otherwise.
+    legacy::LegacyModem* GetLegacyModem() const { return legacy_modem_.get(); }
 
     /**
      * @brief Gives the input dispatcher the guest keyboard.
@@ -115,6 +121,11 @@ struct AvdExtendedUniverse : public AvdUniverse {
 
     void Reset();
 
+    /**
+     * @brief Simulates QEMU transitioning the VM to running state (for unit tests).
+     */
+    void NotifyVmResumedForTesting();
+
     std::unique_ptr<async::EventLoop> qemu_event_loop;
     std::vector<VCpuEventLoop> qemu_cpu_loops;
     std::unique_ptr<android::goldfish::VmOperations> vm_operations;
@@ -136,6 +147,7 @@ struct AvdExtendedUniverse : public AvdUniverse {
                                                                          display::DisplayEvent>>;
 
     absl::Status Initialize();
+    void InitializeLegacyGsmModem(async::EventLoop* client_loop, async::EventLoop* qemu_loop);
     void RegisterBootCompletedSubscription();
     void RegisterShutdownNotifier();
     void UpdateSnapshotsCrashAnnotation(std::string_view last_op, std::optional<bool> last_op_ok,
@@ -186,6 +198,7 @@ struct AvdExtendedUniverse : public AvdUniverse {
     DisplayEventSubscription input_display_subscription_;
     std::shared_ptr<legacy::AdbQemudService> adb_qemud_service_;
     std::shared_ptr<legacy::LogcatPipeSink> logcat_pipe_sink_;
+    std::shared_ptr<legacy::LegacyModem> legacy_modem_;
     struct ShutdownNotifierDeleter {
         void operator()(Notifier* notifier) const;
     };
@@ -194,6 +207,7 @@ struct AvdExtendedUniverse : public AvdUniverse {
     std::unique_ptr<Notifier, ShutdownNotifierDeleter> shutdown_notifier_;
     bool registered_with_hang_detector_ = false;
     bool snapshot_loaded_ = false;
+    std::vector<std::function<void()>> post_snapshot_load_callbacks_;
     // Created with the universe (before any boot-complete or snapshot-load
     // event can use it) and destroyed last, after everything that queues work.
     const std::unique_ptr<adb::AdbShellRunner> adb_shell_;

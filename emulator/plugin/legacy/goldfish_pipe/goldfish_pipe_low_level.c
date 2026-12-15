@@ -47,6 +47,7 @@
 
 #include "goldfish/legacy/common/c/device_env.h"
 #include "goldfish/legacy/common/c/mmio_core.h"
+#include "goldfish/legacy/common/c/reset_policy.h"
 #include "goldfish/legacy/goldfish_gpu/goldfish_gpu_c_api.h"
 #include "goldfish_pipe.h"
 
@@ -169,6 +170,57 @@ static bool goldfish_pipe_guest_mem_write(void* opaque, uint64_t gpa, const void
     }
 
     return true;
+}
+
+/**
+ * Maps `[gpa, gpa + size)` as one writable host range for legacy pipe DMA
+ * (`PIPE_CMD_DMA_HOST_MAP`). The guest kernel allocates these regions with
+ * `dma_alloc_coherent`, so they are physically contiguous; a range that crosses
+ * a RAM block boundary (and therefore maps short) is rejected.
+ */
+static void* goldfish_pipe_guest_mem_map_for_dma(void* opaque, uint64_t gpa, uint64_t size) {
+    (void)opaque;
+    if (size == 0 || gpa + size < gpa) {
+        return NULL;
+    }
+    AddressSpace* as = get_qemu_system_address_space();
+    assert(as != NULL);
+    hwaddr plen = (hwaddr)size;
+    void* ptr = address_space_map(as, (hwaddr)gpa, &plen, true, MEMTXATTRS_UNSPECIFIED);
+    if (ptr == NULL) {
+        return NULL;
+    }
+    if (plen != (hwaddr)size) {
+        address_space_unmap(as, ptr, plen, false, 0);
+        return NULL;
+    }
+    // For non-RAM GPAs (MMIO/ROM) with size <= DEFAULT_MAX_BOUNCE_BUFFER_SIZE,
+    // address_space_map() allocates a heap BounceBuffer instead of returning
+    // direct RAM. A second 1-byte write-map probe returns the identical host
+    // address iff the region is direct writable RAM; for a BounceBuffer it
+    // either allocates a distinct heap pointer or fails (NULL) without reading
+    // MMIO (is_write=true), and unmapping with is_write=false avoids MMIO
+    // writeback.
+    hwaddr probe_len = 1;
+    void* probe = address_space_map(as, (hwaddr)gpa, &probe_len, true, MEMTXATTRS_UNSPECIFIED);
+    if (probe != NULL) {
+        address_space_unmap(as, probe, probe_len, false, 0);
+    }
+    if (probe != ptr) {
+        address_space_unmap(as, ptr, plen, false, 0);
+        return NULL;
+    }
+    return ptr;
+}
+
+static void goldfish_pipe_guest_mem_unmap_for_dma(void* opaque, void* hva, uint64_t size) {
+    (void)opaque;
+    if (hva == NULL) {
+        return;
+    }
+    AddressSpace* as = get_qemu_system_address_space();
+    assert(as != NULL);
+    address_space_unmap(as, hva, (hwaddr)size, true, (hwaddr)size);
 }
 
 static void goldfish_pipe_irq_bh(void* opaque) {
@@ -481,6 +533,8 @@ static void goldfish_pipe_realize(DeviceState* dev, Error** errp) {
     env.memory.opaque = s;
     env.memory.read = goldfish_pipe_guest_mem_read;
     env.memory.write = goldfish_pipe_guest_mem_write;
+    env.memory.map_for_dma = goldfish_pipe_guest_mem_map_for_dma;
+    env.memory.unmap_for_dma = goldfish_pipe_guest_mem_unmap_for_dma;
     env.irq.opaque = s;
     env.irq.set_level = goldfish_pipe_irq_set_level;
 
@@ -518,7 +572,6 @@ static void goldfish_pipe_clear_pending_frames(struct GoldfishPipeState* s) {
 }
 
 static void goldfish_pipe_reset_hold(Object* obj, ResetType type) {
-    (void)type;
     struct GoldfishPipeState* s = GOLDFISH_PIPE(obj);
     if (!s->deletable_registered) {
         // Register in reset_hold (after CLI -device creation) rather than
@@ -526,6 +579,11 @@ static void goldfish_pipe_reset_hold(Object* obj, ResetType type) {
         // goldfish_pipe before goldfish-address-space and avdstart.
         s->deletable_registered = true;
         add_deletable_object(obj);
+    }
+    if (goldfish_reset_keeps_guest_state(type)) {
+        // ACPI S3 wakeup: the guest keeps using its open pipes and the
+        // command/signal buffers it registered at probe time.
+        return;
     }
     goldfish_pipe_clear_pending_frames(s);
     assert(s->core.reset != NULL);

@@ -100,6 +100,7 @@ TEST(PluginInitTest, PassthroughVarsAndIgnoresExistingAemuLoggingEnv) {
     sys.EnvSet("AEMU_NO_LOG_SINK", "1");
     sys.EnvSet("ANDROID_EMU_ENABLE_CRASH_REPORTING", "YES");
     sys.EnvSet("ANDROID_EMU_CRASH_REPORTING_DATABASE", "/tmp/crash-report.db");
+    sys.EnvSet("AEMU_UPLOAD_CONSENT", "never");
     sys.EnvSet("ANDROID_EMU_PERFETTO_TRACE", "1");
     sys.EnvSet("ANDROID_TMP", "/tmp/android-custom");
 
@@ -117,12 +118,13 @@ TEST(PluginInitTest, PassthroughVarsAndIgnoresExistingAemuLoggingEnv) {
                          Pair("AEMU_NO_LOG_SINK", "1"),
                          Pair("ANDROID_EMU_ENABLE_CRASH_REPORTING", "YES"),
                          Pair("ANDROID_EMU_CRASH_REPORTING_DATABASE", "/tmp/crash-report.db"),
+                         Pair("AEMU_UPLOAD_CONSENT", "never"),
                          Pair("ANDROID_EMU_PERFETTO_TRACE", "1"),
                          Pair("AEMU_CRASHPAD_HANDLER", "/path/to/crashpad_handler"),
-                         Pair("ANDROID_TMP", "/tmp/android-custom"),
                          Pair("ANDROID_EMULATOR_LIBRARY_DIR", "/path/to/lib/qemu"),
                      }));
     EXPECT_THAT(env, Not(Contains(Key("AEMU_VMODULE"))));
+    EXPECT_THAT(env, Not(Contains(Key("ANDROID_TMP"))));
 }
 
 TEST(PluginInitTest, EmitsMetricsSessionAndSessionCrashAnnotationVarsToQemu) {
@@ -207,8 +209,7 @@ TEST(PluginInitTest, DerivesCrashDatabaseFromUserPathsTmpDirectoryUnlessOverridd
     EXPECT_OK(dev.initialize(emu.config()));
     const std::string expected_tmp = emu.user_paths().tmp_directory.string();
     const std::string expected_db =
-            crashreport::CrashSystem::ResolveDatabaseDirectory(emu.user_paths().tmp_directory)
-                    .string();
+            crashreport::ResolveDatabaseDirectory(emu.user_paths().tmp_directory).string();
     EXPECT_THAT(dev.getQemuEnv(emu.config()),
                 IsSupersetOf({
                     Pair("ANDROID_EMU_CRASH_REPORTING_DATABASE", expected_db),

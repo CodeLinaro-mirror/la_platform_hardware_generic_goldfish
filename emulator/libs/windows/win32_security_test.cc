@@ -41,24 +41,48 @@ TEST(Win32Security, GetLocalSystemSid) {
     LocalFree(szSid);
 }
 
+namespace {
+
+void ExpectProtectedPrivateDacl(PSECURITY_DESCRIPTOR sd, BYTE expected_inheritance) {
+    BOOL daclPresent = FALSE;
+    BOOL daclDefaulted = FALSE;
+    PACL pDacl = nullptr;
+    ASSERT_TRUE(GetSecurityDescriptorDacl(sd, &daclPresent, &pDacl, &daclDefaulted));
+    EXPECT_TRUE(daclPresent);
+    EXPECT_NE(nullptr, pDacl);
+
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    ASSERT_TRUE(GetSecurityDescriptorControl(sd, &control, &revision));
+    EXPECT_TRUE(control & SE_DACL_PROTECTED);
+
+    ACL_SIZE_INFORMATION aclInfo{};
+    ASSERT_TRUE(GetAclInformation(pDacl, &aclInfo, sizeof(aclInfo), AclSizeInformation));
+    EXPECT_EQ(aclInfo.AceCount, static_cast<DWORD>(2));
+    for (DWORD i = 0; i < aclInfo.AceCount; ++i) {
+        LPVOID aceRaw = nullptr;
+        ASSERT_TRUE(GetAce(pDacl, i, &aceRaw));
+        const auto* header = static_cast<const ACE_HEADER*>(aceRaw);
+        EXPECT_EQ(
+                static_cast<BYTE>(header->AceFlags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)),
+                expected_inheritance);
+    }
+}
+
+}  // namespace
+
 TEST(Win32Security, SetPrivateDacl) {
     SECURITY_DESCRIPTOR sd;
     auto res = Win32Security::SetPrivateDacl(&sd);
     ASSERT_TRUE(res.ok()) << res.status().message();
+    ExpectProtectedPrivateDacl(&sd, 0);
+}
 
-    // Verify SD has a DACL.
-    BOOL daclPresent = FALSE;
-    BOOL daclDefaulted = FALSE;
-    PACL pDacl = nullptr;
-    ASSERT_TRUE(GetSecurityDescriptorDacl(&sd, &daclPresent, &pDacl, &daclDefaulted));
-    EXPECT_TRUE(daclPresent);
-    EXPECT_NE(nullptr, pDacl);
-
-    // Verify SD is protected from inheritance.
-    SECURITY_DESCRIPTOR_CONTROL control;
-    DWORD revision;
-    ASSERT_TRUE(GetSecurityDescriptorControl(&sd, &control, &revision));
-    EXPECT_TRUE(control & SE_DACL_PROTECTED);
+TEST(Win32Security, SetPrivateDirectoryDacl) {
+    SECURITY_DESCRIPTOR sd;
+    auto res = Win32Security::SetPrivateDirectoryDacl(&sd);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    ExpectProtectedPrivateDacl(&sd, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE);
 }
 
 }  // namespace base

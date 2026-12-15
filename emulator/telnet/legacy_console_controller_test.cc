@@ -27,6 +27,7 @@
 #include "goldfish/async/testing/fake_async_socket.h"
 #include "goldfish/async/threaded_event_loop.h"
 #include "goldfish/metrics/metrics_reporter.h"
+#include "goldfish/metrics/uuid.h"
 #include "goldfish/network/endpoint.h"
 
 namespace goldfish::telnet {
@@ -74,7 +75,7 @@ class LegacyConsoleControllerTest : public ::testing::Test {
         }
     }
 
-    goldfish::metrics::MetricsReporter metrics_reporter_;
+    goldfish::metrics::MetricsReporter metrics_reporter_{goldfish::metrics::Uuid::Generate()};
     std::unique_ptr<ThreadedEventLoop> loop_;
     std::unique_ptr<absl::Notification> test_done_;
     std::thread watchdog_;
@@ -83,7 +84,7 @@ class LegacyConsoleControllerTest : public ::testing::Test {
 TEST_F(LegacyConsoleControllerTest, StartsBothServers) {
     ::testing::NiceMock<MockAsyncSocketFactory> factory;
     int port = 5554;
-    LegacyConsoleController controller(factory, loop_.get(), metrics_reporter_);
+    LegacyConsoleController controller(factory, loop_.get(), metrics_reporter_, {});
 
     const auto k_ipv4_loopback = ToIpv4Address(127, 0, 0, 1);
     auto ipv4_endpoint = ToEndpoint(k_ipv4_loopback, port);
@@ -109,7 +110,7 @@ TEST_F(LegacyConsoleControllerTest, StartsBothServers) {
 TEST_F(LegacyConsoleControllerTest, HandlesIpv4Failure) {
     ::testing::NiceMock<MockAsyncSocketFactory> factory;
     int port = 5554;
-    LegacyConsoleController controller(factory, loop_.get(), metrics_reporter_);
+    LegacyConsoleController controller(factory, loop_.get(), metrics_reporter_, {});
 
     const auto k_ipv4_loopback = ToIpv4Address(127, 0, 0, 1);
     auto ipv4_endpoint = ToEndpoint(k_ipv4_loopback, port);
@@ -132,7 +133,7 @@ TEST_F(LegacyConsoleControllerTest, HandlesIpv4Failure) {
 TEST_F(LegacyConsoleControllerTest, AnyFamilyHandlesIpv4Failure) {
     ::testing::NiceMock<MockAsyncSocketFactory> factory;
     int port = 5554;
-    LegacyConsoleController controller(factory, loop_.get(), metrics_reporter_);
+    LegacyConsoleController controller(factory, loop_.get(), metrics_reporter_, {});
 
     auto ipv4_endpoint = ToEndpoint(ToIpv4Address(127, 0, 0, 1), port);
     auto ipv6_endpoint = ToEndpoint(ToIpv6Address(0, 0, 0, 0, 0, 0, 0, 1), port);
@@ -151,7 +152,7 @@ TEST_F(LegacyConsoleControllerTest, AnyFamilyHandlesIpv4Failure) {
 TEST_F(LegacyConsoleControllerTest, HandlesIpv6Failure) {
     ::testing::NiceMock<MockAsyncSocketFactory> factory;
     int port = 5554;
-    LegacyConsoleController controller(factory, loop_.get(), metrics_reporter_);
+    LegacyConsoleController controller(factory, loop_.get(), metrics_reporter_, {});
 
     auto ipv4_endpoint = ToEndpoint(ToIpv4Address(127, 0, 0, 1), port);
     auto ipv6_endpoint = ToEndpoint(ToIpv6Address(0, 0, 0, 0, 0, 0, 0, 1), port);
@@ -169,7 +170,7 @@ TEST_F(LegacyConsoleControllerTest, HandlesIpv6Failure) {
 TEST_F(LegacyConsoleControllerTest, AnyFamilyFailsWhenBothFamiliesFail) {
     ::testing::NiceMock<MockAsyncSocketFactory> factory;
     int port = 5554;
-    LegacyConsoleController controller(factory, loop_.get(), metrics_reporter_);
+    LegacyConsoleController controller(factory, loop_.get(), metrics_reporter_, {});
 
     auto ipv4_endpoint = ToEndpoint(ToIpv4Address(127, 0, 0, 1), port);
     auto ipv6_endpoint = ToEndpoint(ToIpv6Address(0, 0, 0, 0, 0, 0, 0, 1), port);

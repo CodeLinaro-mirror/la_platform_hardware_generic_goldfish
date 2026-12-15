@@ -30,11 +30,17 @@ using LivenessChecker = std::function<bool(fs::path, fs::path)>;
 
 class EmulatorAdvertisement {
   public:
-    EmulatorAdvertisement(std::filesystem::path discovery_directory = GetDiscoveryDirectory(),
-                          LivenessChecker liveness_checker = EmulatorAdvertisement::IsPidAlive);
+    /**
+     * @brief Validates that `discovery_directory` is a non-empty existing
+     * directory and returns an `EmulatorAdvertisement` bound to it.
+     */
+    static absl::StatusOr<EmulatorAdvertisement> Create(
+            std::filesystem::path discovery_directory,
+            LivenessChecker liveness_checker = EmulatorAdvertisement::IsPidAlive);
+
     ~EmulatorAdvertisement();
     EmulatorAdvertisement(EmulatorAdvertisement&&) = default;
-    EmulatorAdvertisement& operator=(EmulatorAdvertisement&&) = default;
+    EmulatorAdvertisement& operator=(EmulatorAdvertisement&&) = delete;
     EmulatorAdvertisement(const EmulatorAdvertisement&) = delete;
     EmulatorAdvertisement& operator=(const EmulatorAdvertisement&) = delete;
 
@@ -68,36 +74,11 @@ class EmulatorAdvertisement {
      */
     absl::StatusOr<fs::path> DiscoverEmulatorWithProperties(const EmulatorProperties& props) const;
 
-    /**
-     * @brief Returns the path to the Android Studio emulator discovery directory.
-     *
-     * This function returns the path to the directory used by Android Studio to
-     * detect running emulators. If the directory does not exist, it will be
-     * created with 0700 permissions.
-     *
-     * @details The user-specific temporary directory is determined based on
-     * platform-specific conventions, following this order of preference:
-     *
-     * **Linux:**
-     *   - `$XDG_RUNTIME_DIR`
-     *   - `/run/user/$UID`
-     *   - `$HOME/.android`
-     *
-     * **MacOS:**
-     *   - `~/Library/Caches/TemporaryItems`
-     *   - `$HOME/.android`
-     *
-     * **Windows:**
-     *   - `%LOCALAPPDATA%/Temp`
-     *   - `%USERPROFILE%/.android`
-     *
-     * @return fs::path The path to the Android Studio emulator discovery
-     * directory.
-     */
-    static fs::path GetDiscoveryDirectory();
-
   protected:
     // To allow for testing.
+    explicit EmulatorAdvertisement(
+            std::filesystem::path discovery_directory,
+            LivenessChecker liveness_checker = EmulatorAdvertisement::IsPidAlive);
 
     /**
      * @brief Deletes stale advertisement files for dead processes.

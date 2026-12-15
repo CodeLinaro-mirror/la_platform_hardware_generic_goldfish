@@ -297,6 +297,58 @@ class EventLoop : public CallbackEventSource<LooperStatusEvent> {
         return Post(std::forward<F>(f), absl::ZeroDuration(), context);
     }
 
+    /**
+     * @brief Closes `resource` on the loop thread and drops this reference there.
+     *
+     * Use this to release a loop-bound resource, such as an AsyncSocket, from code that may
+     * run on any thread (e.g. a destructor). On the loop thread, `resource->Close()` runs
+     * before Dispose() returns. On any other thread, the call is posted without waiting. If
+     * the loop is shutting down or has finished, the post fails, `Close()` is not called, and
+     * `resource` is released on the calling thread, as with any failed Post(). Null is ignored.
+     *
+     * @tparam T A type whose `Close()` must be called on this loop's thread.
+     * @param resource The resource to close.
+     */
+    template <typename T>
+    void Dispose(std::shared_ptr<T> resource) {
+        if (resource == nullptr) {
+            return;
+        }
+        if (IsOnLoopThread()) {
+            resource->Close();
+            return;
+        }
+        Post([resource = std::move(resource)] { resource->Close(); }, absl::ZeroDuration(),
+             PostOptions{.caller_pc = __builtin_return_address(0)})
+                .IgnoreError();
+    }
+
+    /**
+     * @brief Like Dispose(), but returns only after `resource` is closed.
+     *
+     * Use this when the caller must not continue until `resource` is closed, e.g. because its
+     * callbacks use state that the caller is about to tear down. On the loop thread,
+     * `resource->Close()` runs inline. On any other thread, it runs through PostAndWait(), so
+     * by the time DisposeAndWait() returns, `Close()` has run and this reference has been
+     * dropped on the loop thread. If the loop is shutting down or has finished, PostAndWait()
+     * fails, `Close()` is not called, and `resource` is released on the calling thread. Null
+     * is ignored.
+     *
+     * @tparam T A type whose `Close()` must be called on this loop's thread.
+     * @param resource The resource to close.
+     */
+    template <typename T>
+    void DisposeAndWait(std::shared_ptr<T> resource) {
+        if (resource == nullptr) {
+            return;
+        }
+        if (IsOnLoopThread()) {
+            resource->Close();
+            return;
+        }
+        PostAndWait([resource = std::move(resource)] { resource->Close(); }).IgnoreError();
+    }
+
   private:
     absl::Status PostTaskWithOptions(Task task, absl::Duration delay, const PostOptions& options) {
         FlowId flow_id = 0;
@@ -332,12 +384,22 @@ class EventLoop : public CallbackEventSource<LooperStatusEvent> {
      * @brief Posts a task to the event loop and blocks the calling thread
      * until the task is complete.
      *
+     * PostAndWait() takes ownership of `task`: pass a lambda or std::move() the
+     * callable. The task runs on the loop thread and is destroyed there, along
+     * with its captures, before PostAndWait() returns, so captured resources
+     * need no manual reset() to be released on the loop thread. If
+     * PostAndWait() fails without running the task (for example, because the
+     * loop has finished), the task is left untouched.
+     *
      * @warning This method MUST NOT be called from the event loop's own
      * thread, as it will cause an immediate deadlock. The application
      * will immediately exit with a FATAL warning.
      */
     template <typename F>
     auto PostAndWait(F&& task) -> PostAndWaitReturnType<F> {
+        static_assert(!std::is_lvalue_reference_v<F>,
+                      "PostAndWait() destroys the task on the loop thread, so it must own it: "
+                      "pass a lambda or std::move() the callable.");
         if (IsOnLoopThread()) {
             LOG(FATAL) << "postAndWait cannot be called from the event loop.";
         }
@@ -356,7 +418,12 @@ class EventLoop : public CallbackEventSource<LooperStatusEvent> {
 
         if constexpr (std::is_void_v<ReturnType>) {
             auto task_runner = [&task, &done]() {
-                task();
+                {
+                    // Destroy the task, and its captures, on the loop thread before the caller
+                    // wakes up.
+                    std::decay_t<F> owned_task = std::forward<F>(task);
+                    owned_task();
+                }
                 done.Notify();
             };
             absl::Status s = PostImmediately(std::move(task_runner), flow_id);
@@ -372,7 +439,10 @@ class EventLoop : public CallbackEventSource<LooperStatusEvent> {
             // fallback error status initializations.
             std::optional<ReturnType> result;
             auto task_runner = [&task, &result, &done]() {
-                result.emplace(task());
+                {
+                    std::decay_t<F> owned_task = std::forward<F>(task);
+                    result.emplace(owned_task());
+                }
                 done.Notify();
             };
             absl::Status s = PostImmediately(std::move(task_runner), flow_id);

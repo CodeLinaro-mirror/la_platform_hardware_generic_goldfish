@@ -18,7 +18,6 @@
 #include <fstream>
 #include <iostream>
 
-#include "goldfish/async/event_loop.h"
 #include "goldfish/file/file.h"
 #include "goldfish/metrics/metrics_reporter.h"
 #include "goldfish/metrics/metrics_writer.h"
@@ -40,8 +39,14 @@ struct MetricsWriterConfig {
     bool user_upload_consent{false};
 };
 
-inline void ConfigureMetricsWriter(MetricsReporter& reporter, MetricsWriterConfig config,
-                                   goldfish::async::EventLoop& event_loop) {
+/// Installs the MetricsWriter selected by @p config on @p reporter.
+///
+/// All periodic writer I/O runs on the worker thread of @p reporter rather than
+/// on any EventLoop.
+///
+/// @param reporter MetricsReporter that will own and drive the writer.
+/// @param config Backend selection and writer parameters.
+inline void ConfigureMetricsWriter(MetricsReporter& reporter, MetricsWriterConfig config) {
     switch (config.type) {
         using enum MetricsWriterType;
     case kConsole:
@@ -53,10 +58,9 @@ inline void ConfigureMetricsWriter(MetricsReporter& reporter, MetricsWriterConfi
         break;
     case kStudio:
         reporter.SetWriter(std::make_unique<::goldfish::metrics::StudioFileMetricsWriter>(
-                config.studio_spool_dir, reporter.session_id(), event_loop));
+                config.studio_spool_dir, reporter.session_id()));
         break;
     case kPlaystore:
-        // Uploads on the reporter's worker thread, not on `event_loop`.
         reporter.SetWriter(std::make_unique<::goldfish::metrics::PlaystoreMetricsWriter>(
                 config.playstore_url, config.user_id));
         break;

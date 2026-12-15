@@ -51,6 +51,7 @@
 #include "goldfish/display/abstract_multi_display.h"
 #include "goldfish/legacy/adb_qemud_pipe_plug.h"
 #include "goldfish/legacy/adb_qemud_service.h"
+#include "goldfish/legacy/gsm_pipe_plug.h"
 #include "goldfish/legacy/logcat_pipe_plug.h"
 #include "goldfish/media/media_codec_core.h"
 #include "goldfish/media/media_codec_options.h"
@@ -156,6 +157,9 @@ std::unique_ptr<AvdExtendedUniverse> AvdExtendedUniverse::CreateForTesting(
                 *universe->qemu_event_loop, *universe->touch_devices_, /*keyboard=*/nullptr,
                 android::emulation::control::keyboard::ResolveEvdevKeyCode);
     }
+    if (universe->qemu_event_loop) {
+        universe->InitializeLegacyGsmModem(globalEventLoop(), universe->qemu_event_loop.get());
+    }
     if (has_injected_adb) {
         universe->RegisterBootCompletedSubscription();
     }
@@ -188,6 +192,23 @@ void AvdExtendedUniverse::OnVmStateChanged(void* opaque, bool running, RunState 
     if (running && self->snapshot_loaded_) {
         self->snapshot_loaded_ = false;
         self->input_dispatcher_->OnSnapshotLoaded();
+        if (!self->post_snapshot_load_callbacks_.empty()) {
+            auto callbacks = self->post_snapshot_load_callbacks_;
+            if (auto status = globalEventLoop()->Post([callbacks = std::move(callbacks)]() {
+                    for (const auto& cb : callbacks) {
+                        cb();
+                    }
+                });
+                !status.ok()) {
+                LOG(WARNING) << "Failed to schedule post-snapshot-load callbacks: " << status;
+            }
+        }
+    }
+}
+
+void AvdExtendedUniverse::RegisterPostSnapshotLoadCallback(std::function<void()> callback) {
+    if (callback) {
+        post_snapshot_load_callbacks_.push_back(std::move(callback));
     }
 }
 
@@ -201,7 +222,7 @@ absl::Status AvdExtendedUniverse::Initialize() {
     avd_universe.metrics_reporter =
             std::make_unique<::goldfish::metrics::MetricsReporter>(avd_props.metrics_session_id);
     ::goldfish::metrics::ConfigureMetricsWriter(*avd_universe.metrics_reporter,
-                                                avd_props.metrics_writer_config, *client_loop);
+                                                avd_props.metrics_writer_config);
     UpdateSnapshotsCrashAnnotation("", std::nullopt, std::nullopt);
     // PING every 5 minutes.
     avd_universe.metrics_ping_timer = client_loop->ScheduleRepeating(
@@ -306,7 +327,7 @@ absl::Status AvdExtendedUniverse::Initialize() {
     DEVS::camera::RegisterDevice(&avd_universe.GetSensorsPhysicalModel(), registry,
                                  &emulatedCameraProp, avd_props.hw_config,
                                  avd_props.avd_content_path, avd_props.avd_api,
-                                 []() { return GetGrallocImpl(); });
+                                 []() { return GetGrallocImpl(); }, avd_props.tmp_dir);
 
     auto props = devices::boot::IBootPropertiesDevice::MakeProperties(
             BuildBootPropertiesMap(avd_props, emulatedCameraProp));
@@ -334,6 +355,8 @@ absl::Status AvdExtendedUniverse::Initialize() {
         legacy::RegisterLogcatPipeService(registry, avd_universe.logcat_pipe_sink_, client_loop,
                                           qemu_loop.get());
     }
+
+    avd_universe.InitializeLegacyGsmModem(client_loop, qemu_loop.get());
 
     avd_universe.multi_display = display::IMultiDisplay::Create(
             client_loop, qemu_loop.get(),
@@ -366,6 +389,22 @@ absl::Status AvdExtendedUniverse::Initialize() {
             &avd_universe.GetBattery(), avd_props.hw_config.hw_battery, qemu_loop.get());
 
     return absl::OkStatus();
+}
+
+void AvdExtendedUniverse::InitializeLegacyGsmModem(async::EventLoop* client_loop,
+                                                   async::EventLoop* qemu_loop) {
+    const AvdProperties& avd_props = Props();
+    if (!android::goldfish::UsesLegacyGsmPipe(avd_props.avd_api)) {
+        return;
+    }
+    legacy::LegacyModemConfig modem_config;
+    modem_config.timezone =
+            !avd_props.timezone.empty() ? avd_props.timezone : avd_props.host_timezone;
+    modem_config.base_port = avd_props.serial_number;
+    modem_config.legacy_wifi = avd_props.legacy_wifi;
+    modem_config.snapshot_update_time = avd_props.snapshot_update_time;
+    legacy_modem_ = std::make_shared<legacy::LegacyModem>(std::move(modem_config));
+    legacy::RegisterGsmPipeService(&GetConnectorRegistry(), client_loop, qemu_loop, legacy_modem_);
 }
 
 void AvdExtendedUniverse::RegisterBootCompletedSubscription() {
@@ -891,6 +930,11 @@ absl::Status AvdExtendedUniverse::OnPostLoad() {
     if (props_->snapshot_update_time) {
         SyncGuestTimeToHost();
     }
+    if (legacy_modem_ != nullptr) {
+        // The load closed "pipe:qemud:gsm"; the modem decides from snapshot_update_time
+        // whether the RIL's next initialization gets the time.
+        legacy_modem_->OnSnapshotLoaded();
+    }
 
     if (!IsGenericSnapshotInProgress()) {
         metrics::ReportQuickbootLoad(*metrics_reporter, props_->snapshot_name, /*success=*/true,
@@ -902,6 +946,10 @@ absl::Status AvdExtendedUniverse::OnPostLoad() {
 
 void AvdExtendedUniverse::Reset() {
     GetMultiDisplay().Reset();
+}
+
+void AvdExtendedUniverse::NotifyVmResumedForTesting() {
+    OnVmStateChanged(this, /*running=*/true, RUN_STATE_RUNNING);
 }
 
 }  // namespace goldfish::avd

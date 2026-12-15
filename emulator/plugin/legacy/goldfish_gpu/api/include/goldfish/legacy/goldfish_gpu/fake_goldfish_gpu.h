@@ -16,7 +16,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -53,6 +56,21 @@ class FakeGoldfishGpu : public IGoldfishGpu {
     void SetMemoryMappingCallbacks(MapUserMemoryCallback /*map_cb*/,
                                    UnmapUserMemoryCallback /*unmap_cb*/,
                                    ResolveDmaHostAddrCallback /*resolve_dma_cb*/) override {}
+    void RegisterPipeDmaRegion(uint64_t gpa, uint64_t size, void* hva,
+                               std::function<void()> on_unlock) override {
+        if (!pipe_dma_regions.try_emplace(gpa, size, hva).second) {
+            return;
+        }
+        pipe_dma_unlock_callbacks.try_emplace(gpa, std::move(on_unlock));
+    }
+    void UnregisterPipeDmaRegion(uint64_t gpa) override {
+        pipe_dma_regions.erase(gpa);
+        pipe_dma_unlock_callbacks.erase(gpa);
+    }
+
+    // Regions registered through RegisterPipeDmaRegion(), keyed by GPA.
+    std::map<uint64_t, std::pair<uint64_t, void*>> pipe_dma_regions;
+    std::map<uint64_t, std::function<void()>> pipe_dma_unlock_callbacks;
     void SetBar1AccessCallbacks(IsBar1MappingValidCallback /*is_valid_cb*/,
                                 WriteBar1MappingCallback /*write_cb*/) override {}
     bool HasBar1Access() const override { return false; }
@@ -75,6 +93,8 @@ class FakeGoldfishGpu : public IGoldfishGpu {
         return absl::UnimplementedError("unused");
     }
     void CloseAsg(const AsgBlob& /*blob*/) override {}
+    void RunDeallocationCallbacksInRange(uint64_t /*gpa*/, uint64_t /*size*/) override {}
+    void DrainDeallocationCallbacks() override {}
     void SetTimelineIncCallback(TimelineIncCallback /*callback*/) override {}
     void TriggerHostWait(uint64_t /*glsync_handle*/, uint64_t /*thread_handle*/,
                          uint64_t /*guest_timeline_handle*/) override {}

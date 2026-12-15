@@ -158,4 +158,84 @@ TEST(Grpc, EnablesNetsimModemWhenRequested) {
             testing::ElementsAre(testing::Eq("-device"), testing::HasSubstr("netsim_modem=true")));
 }
 
+TEST(Grpc, OmitsCmdlineTagsByDefaultAndPreservesQtHideWindowEmbeddedFlag) {
+    FakeEmulator default_emu(AndroidOptions{});
+    GrpcDevice default_dev(/*netsim_cellular=*/false);
+    EXPECT_OK(default_dev.initialize(default_emu.config()));
+    EXPECT_THAT(default_dev.getQemuParameters(default_emu.config()),
+                testing::ElementsAre(
+                        testing::Eq("-device"),
+                        testing::AllOf(testing::HasSubstr("embedded=false"),
+                                       testing::Not(testing::HasSubstr("cmdline_tags=")))));
+
+    AndroidOptions embedded_opts{.qt_hide_window = 1};
+    FakeEmulator embedded_emu(std::move(embedded_opts));
+    GrpcDevice embedded_dev(/*netsim_cellular=*/false);
+    EXPECT_OK(embedded_dev.initialize(embedded_emu.config()));
+    EXPECT_THAT(embedded_dev.getQemuParameters(embedded_emu.config()),
+                testing::ElementsAre(
+                        testing::Eq("-device"),
+                        testing::AllOf(testing::HasSubstr("embedded=true"),
+                                       testing::Not(testing::HasSubstr("cmdline_tags=")))));
+}
+
+TEST(Grpc, ForwardsRepeatableCmdlineTagsEncodedWithoutEnablingEmbedded) {
+    char tag_studio[] = "Studio";
+    ParamList single_tag{.param = tag_studio, .next = nullptr};
+    AndroidOptions opts{.tag = &single_tag};
+    FakeEmulator emu(std::move(opts));
+
+    GrpcDevice dev(/*netsim_cellular=*/false);
+    EXPECT_OK(dev.initialize(emu.config()));
+    EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                testing::ElementsAre(testing::Eq("-device"),
+                                     testing::AllOf(testing::HasSubstr("embedded=false"),
+                                                    testing::EndsWith(",cmdline_tags=|U3R1ZGlv"))));
+
+    char tag_experimental[] = "experimental";
+    ParamList second_tag{.param = tag_experimental, .next = nullptr};
+    ParamList first_tag{.param = tag_studio, .next = &second_tag};
+    AndroidOptions multi_opts{.qt_hide_window = 1, .tag = &first_tag};
+    FakeEmulator multi_emu(std::move(multi_opts));
+    GrpcDevice multi_dev(/*netsim_cellular=*/false);
+    EXPECT_OK(multi_dev.initialize(multi_emu.config()));
+    EXPECT_THAT(
+            multi_dev.getQemuParameters(multi_emu.config()),
+            testing::ElementsAre(
+                    testing::Eq("-device"),
+                    testing::AllOf(testing::HasSubstr("embedded=true"),
+                                   testing::EndsWith(",cmdline_tags=|U3R1ZGlv|ZXhwZXJpbWVudGFs"))));
+
+    char tag_with_commas[] = "Studio,Canary,2026";
+    char tag_with_delimiters[] = "a|b%c d";
+    ParamList special_second{.param = tag_with_delimiters, .next = nullptr};
+    ParamList special_first{.param = tag_with_commas, .next = &special_second};
+    AndroidOptions special_opts{.tag = &special_first};
+    FakeEmulator special_emu(std::move(special_opts));
+    GrpcDevice special_dev(/*netsim_cellular=*/false);
+    EXPECT_OK(special_dev.initialize(special_emu.config()));
+    EXPECT_THAT(special_dev.getQemuParameters(special_emu.config()),
+                testing::ElementsAre(
+                        testing::Eq("-device"),
+                        testing::EndsWith(",cmdline_tags=|U3R1ZGlvLENhbmFyeSwyMDI2|YXxiJWMgZA")));
+
+    char empty_tag[] = "";
+    ParamList empty_second{.param = empty_tag, .next = nullptr};
+    ParamList empty_first{.param = empty_tag, .next = &empty_second};
+    AndroidOptions single_empty_opts{.tag = &empty_second};
+    FakeEmulator single_empty_emu(std::move(single_empty_opts));
+    GrpcDevice single_empty_dev(/*netsim_cellular=*/false);
+    EXPECT_OK(single_empty_dev.initialize(single_empty_emu.config()));
+    EXPECT_THAT(single_empty_dev.getQemuParameters(single_empty_emu.config()),
+                testing::ElementsAre(testing::Eq("-device"), testing::EndsWith(",cmdline_tags=|")));
+
+    AndroidOptions double_empty_opts{.tag = &empty_first};
+    FakeEmulator double_empty_emu(std::move(double_empty_opts));
+    GrpcDevice double_empty_dev(/*netsim_cellular=*/false);
+    EXPECT_OK(double_empty_dev.initialize(double_empty_emu.config()));
+    EXPECT_THAT(
+            double_empty_dev.getQemuParameters(double_empty_emu.config()),
+            testing::ElementsAre(testing::Eq("-device"), testing::EndsWith(",cmdline_tags=||")));
+}
+
 }  // namespace android::goldfish::test

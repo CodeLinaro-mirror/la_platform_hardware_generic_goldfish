@@ -318,6 +318,95 @@ TEST(Kernel, X86WithAehdOverrideOmitsTscReliable) {
     android::base::System::SetEnvironmentVariable("ENABLE_AEHD_IN_QEMU", "");
 }
 
+// b/593468788: API <= 30 x86 guests boot with `nopat`, like the classic
+// emulator whose CPU model has no PAT; newer guests keep PAT.
+TEST(Kernel, LegacyX86GuestsBootWithNopat) {
+    for (const int api_level : {24, 30, 31, 36, 37}) {
+        SCOPED_TRACE(absl::StrCat("api_level=", api_level));
+        FakeEmulator emu;
+        auto hw = HardwareConfig();
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+        SystemImagePaths paths;
+        paths.kernel_image = "some/path/kernel-ranchu";
+        EXPECT_CALL(emu.mock_avd(), GetSystemImagePaths())
+                .WillRepeatedly(testing::ReturnRef(paths));
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(api_level));
+
+        CpuDevice cpu;
+        KernelDevice dev(cpu);
+        EXPECT_OK(dev.initialize(emu.config()));
+        const auto params = dev.getQemuParameters(emu.config());
+        if (api_level <= 30) {
+            EXPECT_THAT(params, testing::Contains(testing::HasSubstr("nopat")));
+        } else {
+            EXPECT_THAT(params, testing::Not(testing::Contains(testing::HasSubstr("nopat"))));
+        }
+    }
+}
+
+// API <= 28 guests use legacy pipe DMA, so the kernel reserves CMA for it like
+// the classic emulator: 2 * ceil(2 * 1080 * 1920 * 4 B / 1 MiB) + 256 = 288 MiB.
+TEST(Kernel, LegacyPipeDmaApiLevelsReserveCma) {
+    for (const auto& [api_level, expect_cma] : std::vector<std::pair<int, bool>>{
+                 {24, true},
+                 {25, true},
+                 {26, true},
+                 {28, true},
+                 {29, false},
+                 {36, false},
+         }) {
+        SCOPED_TRACE(absl::StrCat("api_level=", api_level));
+        FakeEmulator emu;
+        emu.feature_flags().SetEnabledOverride(android_studio::EmulatorFeatureFlagState::MINIGBM,
+                                               false);
+        auto hw = HardwareConfig();
+        hw.hw_lcd_width = 1080;
+        hw.hw_lcd_height = 1920;
+        EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+        EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+        SystemImagePaths paths;
+        paths.kernel_image = "some/path/kernel-ranchu";
+        EXPECT_CALL(emu.mock_avd(), GetSystemImagePaths())
+                .WillRepeatedly(testing::ReturnRef(paths));
+        EXPECT_CALL(emu.mock_avd(), Arch())
+                .WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+        EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(api_level));
+
+        CpuDevice cpu;
+        KernelDevice dev(cpu);
+        EXPECT_OK(dev.initialize(emu.config()));
+        if (expect_cma) {
+            EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                        testing::Contains(testing::HasSubstr("cma=288M@0-4G")));
+        } else {
+            EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                        testing::Not(testing::Contains(testing::HasSubstr("cma="))));
+        }
+    }
+
+    // Minigbm (virtio-gpu) does not use legacy pipe DMA, so no CMA is reserved.
+    FakeEmulator emu;
+    emu.feature_flags().SetEnabledOverride(android_studio::EmulatorFeatureFlagState::MINIGBM, true);
+    auto hw = HardwareConfig();
+    hw.hw_lcd_width = 1080;
+    hw.hw_lcd_height = 1920;
+    EXPECT_CALL(emu.mock_avd(), Hw()).WillRepeatedly(testing::ReturnRef(hw));
+    EXPECT_CALL(emu.mock_avd(), Name()).WillRepeatedly(testing::Return("mock_avd"));
+    SystemImagePaths paths;
+    paths.kernel_image = "some/path/kernel-ranchu";
+    EXPECT_CALL(emu.mock_avd(), GetSystemImagePaths()).WillRepeatedly(testing::ReturnRef(paths));
+    EXPECT_CALL(emu.mock_avd(), Arch()).WillRepeatedly(testing::Return(Avd::CpuArchitecture::kX86));
+    EXPECT_CALL(emu.mock_avd(), ApiLevel()).WillRepeatedly(testing::Return(28));
+    CpuDevice cpu;
+    KernelDevice dev(cpu);
+    EXPECT_OK(dev.initialize(emu.config()));
+    EXPECT_THAT(dev.getQemuParameters(emu.config()),
+                testing::Not(testing::Contains(testing::HasSubstr("cma="))));
+}
+
 namespace {
 
 std::string GetKernelAppend(int api_level, const std::string& cmdline_content = "",

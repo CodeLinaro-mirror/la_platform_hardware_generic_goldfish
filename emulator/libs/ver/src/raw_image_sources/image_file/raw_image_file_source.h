@@ -26,40 +26,11 @@ namespace android {
 namespace ver {
 
 struct ImageData {
-    unsigned int width;
-    unsigned int height;
-    int num_components;
-    int line_size;
+    unsigned int width = 0;
+    unsigned int height = 0;
+    int num_components = 0;
+    int line_size = 0;
     std::vector<unsigned char> data;
-    uint8_t* data_ptr;
-
-    ImageData() = default;
-    ImageData(ImageData&& other) noexcept
-            : width(other.width)
-            , height(other.height)
-            , num_components(other.num_components)
-            , line_size(other.line_size)
-            , data(std::move(other.data)) {
-        data_ptr = &data[0];
-        other.data_ptr = nullptr;
-        other.width = 0;
-        other.height = 0;
-    }
-    ImageData& operator=(ImageData&& other) noexcept {
-        if (this != &other) {
-            width = other.width;
-            height = other.height;
-            num_components = other.num_components;
-            line_size = other.line_size;
-            data = std::move(other.data);
-            data_ptr = &data[0];
-
-            other.data_ptr = nullptr;
-            other.width = 0;
-            other.height = 0;
-        }
-        return *this;
-    }
 };
 
 class RawImageFileSource : public RawImageSource {

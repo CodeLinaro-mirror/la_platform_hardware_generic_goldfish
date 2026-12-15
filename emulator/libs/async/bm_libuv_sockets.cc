@@ -1,3 +1,5 @@
+#include <utility>
+
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/synchronization/blocking_counter.h"
@@ -151,9 +153,7 @@ BENCHMARK_DEFINE_F(SocketBenchmark, LoopThreadSendThroughput)(benchmark::State& 
                 ++read_callbacks;
                 bytes_received += data.size();
                 if (batch_done != nullptr && bytes_received >= target_bytes) {
-                    absl::Notification* done = batch_done;
-                    batch_done = nullptr;
-                    done->Notify();
+                    std::exchange(batch_done, nullptr)->Notify();
                 }
             });
             return true;
@@ -233,9 +233,7 @@ BENCHMARK_DEFINE_F(SocketBenchmark, ReadSlabCrossLoopHandoff)(benchmark::State& 
                             consumer_bytes_received += chunk.size();
                             if (transfer_done != nullptr &&
                                 consumer_bytes_received >= target_bytes) {
-                                absl::Notification* done = transfer_done;
-                                transfer_done = nullptr;
-                                done->Notify();
+                                std::exchange(transfer_done, nullptr)->Notify();
                             }
                         })
                         .IgnoreError();

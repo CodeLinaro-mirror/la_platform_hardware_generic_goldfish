@@ -17,9 +17,12 @@
 
 #include <chrono>
 #include <iostream>
+#include <limits>
+#include <string_view>
 #include <thread>
 
 #include "absl/log/log.h"
+#include "absl/strings/numbers.h"
 
 #include "host/commands/modem_simulator/nvram_config.h"
 
@@ -405,11 +408,23 @@ void CallService::HandleHangup(const Client& client,
   CommandParser cmd(command);
   cmd.SkipPrefix();
 
-  std::string action(*cmd);
-  int n = std::stoi(action.substr(0, 1));
-  int index = -1;
-  if (cmd->length() > 1) {
-    index = std::stoi(action.substr(1));
+  // <n> is one digit; "1x" and "2x" carry the index of a call after it. The
+  // guest can send anything here.
+  const std::string_view action = *cmd;
+  int n = 0;
+  if (!absl::SimpleAtoi(action.substr(0, 1), &n)) {
+    client.SendCommandResponse(kCmeErrorInCorrectParameters);
+    return;
+  }
+  int index = -1;  // -1: the action names no call.
+  if (action.length() > 1) {
+    unsigned parsed_index = 0;
+    if (!absl::SimpleAtoi(action.substr(1), &parsed_index) ||
+        parsed_index > static_cast<unsigned>(std::numeric_limits<int>::max())) {
+      client.SendCommandResponse(kCmeErrorInCorrectParameters);
+      return;
+    }
+    index = static_cast<int>(parsed_index);
   }
 
   switch (n) {

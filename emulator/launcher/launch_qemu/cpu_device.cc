@@ -28,6 +28,7 @@
 #include "android/base/system.h"
 #include "android/cpu/cpu_accelerator.h"
 #include "android/goldfish/avd.h"
+#include "android/goldfish/constants.h"
 #include "android/goldfish/feature_flags.h"
 #include "android/goldfish/hardware_config.h"
 #include "android/status/status_macros.h"
@@ -97,16 +98,13 @@ absl::StatusOr<std::string> getAccelString(const EmulatorConfig& emulator,
     return CpuAcceleratorToString(supported);
 }
 
-// First Android API level whose x86 guest kernel boots with `-cpu host` on
-// every supported KVM host and handles `tsc-deadline` when `no-kvmclock` leaves
-// `tsc_khz == 0` under nested virtualization:
-// - With `-cpu host`, the API 24-25 Linux 3.10 kernels crash `init`
-//   (SIGSEGV -> kernel panic) on AMD Zen 3/4 hosts (b/583283278).
-// - With `SandyBridge` exposing `tsc-deadline` while `kernel_device.cc` passes
-//   `no-kvmclock` for API < 26, nested-KVM PIO/MMIO TSC calibration failure
-//   leaves `tsc_khz == 0` and Linux 3.10 divides by zero in `setup_APIC_timer`
-//   -> `clockevents_config` (b/584312225).
-constexpr int kHostCpuModelMinApiLevel = 26;
+// First Android API level whose x86 guest kernel handles `tsc-deadline` when
+// `no-kvmclock` leaves `tsc_khz == 0` under nested virtualization: with
+// `SandyBridge` exposing `tsc-deadline` while `kernel_device.cc` passes
+// `no-kvmclock` for API < 26, nested-KVM PIO/MMIO TSC calibration failure
+// leaves `tsc_khz == 0` and Linux 3.10 divides by zero in `setup_APIC_timer`
+// -> `clockevents_config` (b/584312225).
+constexpr int kTscDeadlineMinApiLevel = 26;
 
 absl::StatusOr<std::string> getCpuString(Avd::CpuArchitecture target_arch,
                                          std::string_view accelerator, int api_level) {
@@ -114,12 +112,19 @@ absl::StatusOr<std::string> getCpuString(Avd::CpuArchitecture target_arch,
     case Avd::CpuArchitecture::kArm:
         return accelerator == "tcg"sv ? "cortex-a53" : "max";
     case Avd::CpuArchitecture::kX86: {
-        const bool disable_tsc_deadline = api_level > 0 && api_level < kHostCpuModelMinApiLevel;
+        const bool disable_tsc_deadline = api_level > 0 && api_level < kTscDeadlineMinApiLevel;
         if (accelerator == "aehd"sv) {
             return disable_tsc_deadline ? "SandyBridge,-rdtscp,-tsc-deadline"
                                         : "SandyBridge,-rdtscp";
         }
-        if (accelerator == "kvm"sv && !disable_tsc_deadline) {
+        // Legacy images (API < kVirtioReadyApiLevel) get SandyBridge, like the CPU model the
+        // classic emulator gives them, instead of `host`. Their behaviour is tuned and tested
+        // against that model: with `host` (AVX-512, KVM paravirtual features, no KPTI) memory
+        // reclaim is fast enough that free RAM stays above the low watermark until zram is
+        // exhausted, so the kernel OOM killer runs before lmkd (API 32
+        // UidAtomTests#testLmkKillOccurred).
+        const bool legacy_api_level = api_level > 0 && api_level < kVirtioReadyApiLevel;
+        if (accelerator == "kvm"sv && !legacy_api_level) {
             return "host";
         }
         return disable_tsc_deadline ? "SandyBridge,-tsc-deadline" : "SandyBridge";
@@ -136,7 +141,7 @@ absl::StatusOr<std::string> getCpuString(Avd::CpuArchitecture target_arch,
 // ("Failed to set XCRs: Invalid argument"). With `-feature AllowSnapshotMigration`, the caller
 // pins a CPU model that all of its hosts support through `-qemu -cpu <model>`, and that model
 // replaces the default one. The caller is responsible for the model's guest
-// compatibility (e.g. dropping `tsc-deadline` for x86 API < 26, see kHostCpuModelMinApiLevel).
+// compatibility (e.g. dropping `tsc-deadline` for x86 API < 26, see kTscDeadlineMinApiLevel).
 // Legacy classic-emulator models are ignored. Returns an empty string when the default model
 // should be used.
 std::string getSnapshotMigrationCpu(const EmulatorConfig& emulator) {

@@ -32,12 +32,12 @@
 #include <vector>
 
 #include "absl/cleanup/cleanup.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/debugging/failure_signal_handler.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
-#include "absl/strings/str_split.h"
 #include "absl/strings/substitute.h"
 #include "absl/time/time.h"
 
@@ -350,6 +350,24 @@ void ListSnapshots(const AndroidOptions& opts, const android::goldfish::UserPath
 }  // namespace
 
 namespace android::goldfish {
+namespace {
+
+MainResult FailMain(std::string message) {
+    return {.exit_code = 1, .studio_fatal_message = std::move(message)};
+}
+
+MainResult FailMain(const absl::Status& status) {
+    return {.exit_code = 1, .studio_fatal_message = std::string(status.message())};
+}
+
+MainResult FailMain(std::string_view prefix, const absl::Status& status) {
+    return {
+        .exit_code = 1,
+        .studio_fatal_message = absl::StrCat(prefix, ": ", status.message()),
+    };
+}
+
+}  // namespace
 
 MainResult RunMain(int argc, char** argv) {
     // Take a copy of the args before the parser modifies them.
@@ -368,7 +386,11 @@ MainResult RunMain(int argc, char** argv) {
     AndroidOptions opts{};
     const auto cleanup_opts = absl::MakeCleanup([&opts] { android_free_options(&opts); });
     if (android_parse_options(&argc, &argv, &opts) < 0) {
-        return {.exit_code = 1};
+        std::string error = android_last_parse_error();
+        if (error.empty()) {
+            error = "Invalid command-line options. Run with -help for usage.";
+        }
+        return FailMain(std::move(error));
     }
     // The parser stops at the first argument it does not recognize. The legacy
     // emulator accepts command lines that this parser does not (e.g. several
@@ -415,14 +437,12 @@ MainResult RunMain(int argc, char** argv) {
     // Check that things exist so that we can error out early if necessary.
     auto emulator_paths = ResolveEmulatorPaths(opts.verbose);
     if (!emulator_paths.ok()) {
-        LOG(ERROR) << "Failed to resolve emulator paths: " << emulator_paths.status();
-        return {.exit_code = 1};
+        return FailMain("Failed to resolve emulator paths", emulator_paths.status());
     }
 
     auto user_paths = ResolveUserPaths(emulator_paths->launcher_directory, opts.verbose);
     if (!user_paths.ok()) {
-        LOG(ERROR) << "Failed to resolve user paths: " << user_paths.status();
-        return {.exit_code = 1};
+        return FailMain("Failed to resolve user paths", user_paths.status());
     }
 
     if ((opts.list_avds || opts.snapshot_list) && !unparsed_option_error.empty()) {
@@ -450,10 +470,10 @@ MainResult RunMain(int argc, char** argv) {
 
     if (ShouldLaunchDeviceHub(opts)) {
         if (opts.no_grpc) {
-            LOG(ERROR) << "Cannot launch Android Device Hub with '-no-grpc': the emulator UI "
-                          "communicates with QEMU over gRPC. Remove '-no-grpc', or pass "
-                          "'-no-window' to run in headless mode.";
-            return {.exit_code = 1};
+            return FailMain(
+                    "Cannot launch Android Device Hub with '-no-grpc': the emulator UI "
+                    "communicates with QEMU over gRPC. Remove '-no-grpc', or pass "
+                    "'-no-window' to run in headless mode.");
         }
         if (!emulator_paths->HasAndroidCli()) {
 #ifdef _WIN32
@@ -463,10 +483,10 @@ MainResult RunMain(int argc, char** argv) {
 #endif
             const std::string expected_path =
                     (emulator_paths->binary_directory / kAndroidCliExe).string();
-            LOG(ERROR) << "Android CLI launcher binary is missing at '" << expected_path
-                       << "'. Reinstall the Android Emulator package, or pass '-no-window' to "
-                          "run in headless mode.";
-            return {.exit_code = 1};
+            return FailMain(absl::StrCat(
+                    "Android CLI launcher binary is missing at '", expected_path,
+                    "'. Reinstall the Android Emulator package, or pass '-no-window' to "
+                    "run in headless mode."));
         }
     }
 
@@ -475,13 +495,15 @@ MainResult RunMain(int argc, char** argv) {
     const auto crash_consent = metrics_writer_config.user_upload_consent
                                        ? android::crashreport::Consent::ALWAYS
                                        : android::crashreport::Consent::NEVER;
+    android::base::System::Get()->EnvSet(
+            std::string(android::crashreport::kUploadConsentEnvVar),
+            std::string(android::crashreport::ConsentToString(crash_consent)));
     const fs::path crash_db_dir =
-            android::crashreport::CrashSystem::ResolveDatabaseDirectory(user_paths->tmp_directory);
-    bool crash_db_ready = true;
+            android::crashreport::ResolveDatabaseDirectory(user_paths->tmp_directory);
+    bool crash_db_ready = false;
     if (android::base::System::Get()->GetEnableCrashReporting()) {
         if (const absl::Status dir_status = android::base::file::EnsurePrivateDir(crash_db_dir);
             !dir_status.ok()) {
-            crash_db_ready = false;
             android::base::System::Get()->EnvSet(
                     std::string(android::crashreport::kEnableCrashReportingEnvVar), "0");
             LOG(WARNING) << "Failed to prepare crash report database directory '"
@@ -489,21 +511,19 @@ MainResult RunMain(int argc, char** argv) {
                          << ". Disabling crash reporting; set "
                          << android::crashreport::kCrashDatabaseEnvVar
                          << " to a writable private directory.";
+        } else {
+            crash_db_ready = true;
+            if (const absl::Status status = android::crashreport::StartCrashHandler({
+                    .database_directory = crash_db_dir,
+                    .handler_path = emulator_paths->crashpad_handler_binary,
+                    .process_type = android::crashreport::ProcessType::kLauncher,
+                    .session_id = session_id.ToString(),
+                    .upload_consent = crash_consent,
+                });
+                !status.ok()) {
+                LOG(WARNING) << "Failed to initialize crashreporting: " << status.message();
+            }
         }
-    }
-    if (crash_db_ready) {
-        if (auto status = android::crashreport::CrashSystem::Get().Initialize({
-                .handler_path = emulator_paths->crashpad_handler_binary,
-                .database_directory = crash_db_dir,
-                .process_type = android::crashreport::ProcessType::kLauncher,
-                .session_id = session_id.ToString(),
-                .upload_consent = crash_consent,
-            });
-            !status.ok()) {
-            LOG(WARNING) << "Failed to initialize crashreporting: " << status.message();
-        }
-    } else {
-        android::crashreport::CrashSystem::Get().SetUploadConsent(crash_consent);
     }
 
     android::crashreport::SessionCrashAnnotations crash_annotations;
@@ -524,9 +544,6 @@ MainResult RunMain(int argc, char** argv) {
     options.call_previous_handler = true;
     absl::InstallFailureSignalHandler(options);
 
-    // `event_loop` must outlive `reporter` because StudioFileMetricsWriter
-    // registers a repeating timer on `event_loop` and cancels it when
-    // `reporter` is destroyed (including on early returns).
     auto event_loop = ::goldfish::async::LibuvEventLoop::Create("LauncherLoop");
     auto reporter = std::make_unique<::goldfish::metrics::MetricsReporter>(session_id);
 
@@ -550,7 +567,7 @@ MainResult RunMain(int argc, char** argv) {
                 ::goldfish::metrics::StudioFileMetricsWriter::FinalizeAbandonedSessionFiles(
                         metrics_writer_config.studio_spool_dir);
     }
-    ::goldfish::metrics::ConfigureMetricsWriter(*reporter, metrics_writer_config, *event_loop);
+    ::goldfish::metrics::ConfigureMetricsWriter(*reporter, metrics_writer_config);
     for (const auto& session_id : crashed_metrics_sessions) {
         LOG(WARNING) << "Reporting crashed metrics session: " << session_id;
         reporter->Report([&session_id](android_studio::AndroidStudioEvent& event) {
@@ -561,7 +578,13 @@ MainResult RunMain(int argc, char** argv) {
         });
     }
 
-    android::crashreport::CrashSystem::Get().UploadEntries(crash_consent, {});
+    if (crash_db_ready) {
+        if (const absl::Status status =
+                    android::crashreport::UploadCrashReports(crash_db_dir, crash_consent);
+            !status.ok()) {
+            LOG(WARNING) << "Failed to upload crash reports: " << status.message();
+        }
+    }
 
     // This is needed for gfxstream to be able to load GL libs.
     // TODO: consider moving this to gfxstream itself via the ANDROID_EMULATOR_LIBRARY_DIR env var.
@@ -578,37 +601,37 @@ MainResult RunMain(int argc, char** argv) {
             avd_name = "<build>";
             android_build_out = out;
             if (!android::base::file::exists(android_build_out)) {
-                LOG(ERROR) << "ANDROID_PRODUCT_OUT specified but does not exist: "
-                           << android_build_out;
-                return {.exit_code = 1};
+                return FailMain(absl::StrCat("ANDROID_PRODUCT_OUT specified but does not exist: ",
+                                             android_build_out.string()));
             }
             if (!android::base::file::is_dir(android_build_out)) {
-                LOG(ERROR) << "ANDROID_PRODUCT_OUT is not a directory: " << android_build_out;
-                return {.exit_code = 1};
+                return FailMain(absl::StrCat("ANDROID_PRODUCT_OUT is not a directory: ",
+                                             android_build_out.string()));
             }
         }
         // TODO also support -sysdir without -avd
     }
     if (avd_name.empty()) {
+        constexpr std::string_view kNoAvdMsg =
+                "No AVD specified. Use '@foo' or '-avd foo' to launch a virtual device named 'foo'";
         if (!unparsed_option_error.empty()) {
             // The AVD may have been named after the argument that stopped the parser.
-            LOG(ERROR) << unparsed_option_error;
+            LOG(ERROR) << kNoAvdMsg;
+            return FailMain(unparsed_option_error);
         }
-        LOG(ERROR) << "No AVD specified. Use '@foo' or '-avd foo' to launch a virtual device named "
-                      "'foo'";
-        return {.exit_code = 1};
+        return FailMain(std::string(kNoAvdMsg));
     }
 
     fs::path content_override;
     if (opts.datadir != nullptr) {
         content_override = fs::path(opts.datadir);
         if (!android::base::file::exists(content_override)) {
-            LOG(ERROR) << "-datadir specified does not exist: " << content_override;
-            return {.exit_code = 1};
+            return FailMain(
+                    absl::StrCat("-datadir specified does not exist: ", content_override.string()));
         }
         if (!android::base::file::is_dir(content_override)) {
-            LOG(ERROR) << "-datadir specified is not a directory: " << content_override;
-            return {.exit_code = 1};
+            return FailMain(absl::StrCat("-datadir specified is not a directory: ",
+                                         content_override.string()));
         }
         VLOG(1) << "Content path overridden to: " << content_override;
     }
@@ -623,29 +646,23 @@ MainResult RunMain(int argc, char** argv) {
 
     // Always error for missing AVDs, don't try to trampoline.
     if (absl::IsNotFound(avd.status())) {
-        LOG(ERROR) << "Unknown AVD name [" << avd_name << "], use -list-avds to see valid list.";
-        for (const auto line : absl::StrSplit(avd.status().message(), '\n')) {
-            LOG(ERROR) << line;
-        }
-        return {.exit_code = 1};
+        return FailMain(absl::StrCat("Unknown AVD name [", avd_name,
+                                     "], use -list-avds to see valid list. ",
+                                     avd.status().message()));
     }
 
     if (ShouldTrampolineToQemu2(avd)) {
-        auto s = TrampolineToQemu2(emulator_paths->launcher_directory, std::move(args_copy),
-                                   [&] { reporter->Shutdown(); });
-        LOG(ERROR) << s;
-        return {.exit_code = 1};
+        return FailMain(TrampolineToQemu2(emulator_paths->launcher_directory, std::move(args_copy),
+                                          [&] { reporter->Shutdown(); }));
     }
 
     if (!unparsed_option_error.empty()) {
-        LOG(ERROR) << unparsed_option_error;
-        return {.exit_code = 1, .studio_fatal_message = unparsed_option_error};
+        return FailMain(unparsed_option_error);
     }
 
     // We currently expect AVD load failures to trigger trampoline and not reach this point.
     if (!avd.ok()) {
-        LOG(ERROR) << "Bug: AVD loading failed: " << avd.status();
-        return {.exit_code = 1};
+        return FailMain("AVD loading failed", avd.status());
     }
 
     std::vector<std::string> cli_features;
@@ -667,8 +684,7 @@ MainResult RunMain(int argc, char** argv) {
         .cli_feature_flags = cli_features,
     });
     if (!feature_flags.ok()) {
-        LOG(ERROR) << "Failed to load feature flags: " << feature_flags.status();
-        return {.exit_code = 1};
+        return FailMain("Failed to load feature flags", feature_flags.status());
     }
 
     feature_flags->ApplyHostFeaturePatterns(QueryHostInfo());
@@ -736,9 +752,21 @@ MainResult RunMain(int argc, char** argv) {
         .process_launcher = std::make_unique<::goldfish::async::UvProcessLauncher>(*event_loop),
         .signal_handlers = std::make_unique<::goldfish::async::UvSignalHandlers>(*event_loop),
         .metrics_reporter = std::move(reporter),
-        .crash_system = android::base::System::Get()->GetEnableCrashReporting()
-                                ? &android::crashreport::CrashSystem::Get()
-                                : nullptr,
+        .get_crash_reports =
+                [crash_db_ready, crash_db_dir]() {
+                    if (!crash_db_ready) {
+                        return absl::flat_hash_map<std::string,
+                                                   android::crashreport::CrashReportInfo>{};
+                    }
+                    auto reports = android::crashreport::GetCrashReportsBySession(crash_db_dir);
+                    if (!reports.ok()) {
+                        LOG(WARNING) << "Failed to inspect crash reports: "
+                                     << reports.status().message();
+                        return absl::flat_hash_map<std::string,
+                                                   android::crashreport::CrashReportInfo>{};
+                    }
+                    return *std::move(reports);
+                },
         .socket_factory = std::make_unique<::goldfish::async::LibuvAsyncSocketFactory>(),
         .user_paths = *std::move(user_paths),
         .emulator_paths = *std::move(emulator_paths),
@@ -752,8 +780,7 @@ MainResult RunMain(int argc, char** argv) {
         .metrics_writer_config = std::move(metrics_writer_config),
     });
     if (!exit_status.ok()) {
-        LOG(ERROR) << exit_status.status();
-        return {.exit_code = 1};
+        return FailMain(exit_status.status());
     }
     return {.exit_code = *exit_status};
 }

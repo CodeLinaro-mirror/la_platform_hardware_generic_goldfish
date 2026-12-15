@@ -35,7 +35,6 @@
 
 #include "android/base/system.h"
 #include "goldfish/file/file.h"
-#include "goldfish/file/private_dir.h"
 
 namespace android::goldfish {
 
@@ -61,15 +60,6 @@ bool IsSafeUserSegment(std::string_view user) {
            user.find('/') == std::string_view::npos && user.find('\0') == std::string_view::npos;
 }
 #endif
-
-// Returns the explicitly configured or shared Android user directory without
-// falling back to the temporary directory.
-fs::path GetConfiguredUserDirectory() {
-    if (fs::path home = System::Get()->EnvGet("ANDROID_EMULATOR_HOME"); !home.empty()) {
-        return home;
-    }
-    return ConfigDirs::GetSharedUserDirectory();
-}
 
 }  // namespace
 
@@ -101,8 +91,11 @@ auto ConfigDirs::GetSharedUserDirectory() -> fs::path {
 
 // static
 auto ConfigDirs::GetUserDirectory() -> fs::path {
-    if (fs::path user_dir = GetConfiguredUserDirectory(); !user_dir.empty()) {
-        return user_dir;
+    if (fs::path home = System::Get()->EnvGet("ANDROID_EMULATOR_HOME"); !home.empty()) {
+        return home;
+    }
+    if (fs::path shared = GetSharedUserDirectory(); !shared.empty()) {
+        return shared;
     }
     fs::path fallback = GetTempDirectory();
     LOG(WARNING) << "Cannot determine user home directory; falling back to temporary directory '"
@@ -239,12 +232,12 @@ auto ConfigDirs::GetSdkRootDirectory(const fs::path& launcher_dir, bool verbose)
 auto ConfigDirs::GetTempDirectory() -> fs::path {
     auto* sys = System::Get();
     if (std::string android_tmp = sys->EnvGet("ANDROID_TMP"); !android_tmp.empty()) {
-        return base::file::StripTrailingSeparators(fs::path(std::move(android_tmp)));
+        return base::file::strip_trailing_separators(fs::path(std::move(android_tmp)));
     }
     if (std::string test_tmpdir = sys->EnvGet("TEST_TMPDIR"); !test_tmpdir.empty()) {
         // Bazel creates $TEST_TMPDIR with mode 0777 (non-sticky); return a
         // dedicated child directory so EnsurePrivateDir() creates it with 0700.
-        return base::file::StripTrailingSeparators(fs::path(std::move(test_tmpdir))) /
+        return base::file::strip_trailing_separators(fs::path(std::move(test_tmpdir))) /
                "android-tmp";
     }
 #ifdef _WIN32
@@ -254,7 +247,7 @@ auto ConfigDirs::GetTempDirectory() -> fs::path {
         const DWORD written = ::GetTempPathA(len, buf.data());
         if (written > 0 && written <= len) {
             buf.resize(static_cast<size_t>(written));
-            return base::file::StripTrailingSeparators(fs::path(std::move(buf))) /
+            return base::file::strip_trailing_separators(fs::path(std::move(buf))) /
                    "AndroidEmulator";
         }
     }
@@ -270,6 +263,32 @@ auto ConfigDirs::GetTempDirectory() -> fs::path {
 
 namespace {
 
+struct DiscoveryEnvSpec {
+    std::string_view root_env;
+    std::string_view subdir;
+};
+
+#if defined(_WIN32)
+constexpr DiscoveryEnvSpec kDiscoveryEnvSpec{"LOCALAPPDATA", "Temp"};
+#elif defined(__linux__)
+constexpr DiscoveryEnvSpec kDiscoveryEnvSpec{"XDG_RUNTIME_DIR", ""};
+#elif defined(__APPLE__)
+constexpr DiscoveryEnvSpec kDiscoveryEnvSpec{"HOME", "Library/Caches/TemporaryItems"};
+#else
+#error This platform is not supported.
+#endif
+
+fs::path GetDiscoveryAlternativeRoot() {
+#ifdef __linux__
+    const fs::path runtime_dir =
+            fs::path("/run/user") / absl::StrCat(static_cast<unsigned int>(::getuid()));
+    if (base::file::exists(runtime_dir)) {
+        return runtime_dir;
+    }
+#endif
+    return ConfigDirs::GetUserDirectory();
+}
+
 fs::path GetEnvDiscoveryDir(std::string_view env_var, std::string_view subdir) {
     fs::path base = System::Get()->EnvGet(env_var);
     if (base.empty()) {
@@ -284,20 +303,26 @@ fs::path GetEnvDiscoveryDir(std::string_view env_var, std::string_view subdir) {
 }  // namespace
 
 // static
+auto ConfigDirs::GetDiscoveryDirectory() -> fs::path {
+    fs::path root = System::Get()->EnvGet(kDiscoveryEnvSpec.root_env);
+    if (root.empty()) {
+        root = GetDiscoveryAlternativeRoot();
+        LOG(WARNING) << "Environment variable " << kDiscoveryEnvSpec.root_env
+                     << " is unset; using fallback emulator discovery root '" << root.string()
+                     << "'.";
+    } else if (!kDiscoveryEnvSpec.subdir.empty()) {
+        root /= kDiscoveryEnvSpec.subdir;
+    }
+    return root / kAvdSubDir / "running";
+}
+
+// static
 auto ConfigDirs::GetNetsimDiscoveryDirectory() -> fs::path {
     // $TMPDIR is the temp directory on buildbots (and Mac).
     if (std::string tmpdir = System::Get()->EnvGet("TMPDIR"); !tmpdir.empty()) {
         return fs::path(std::move(tmpdir));
     }
-#if defined(_WIN32)
-    return GetEnvDiscoveryDir("LOCALAPPDATA", "Temp");
-#elif defined(__linux__)
-    return GetEnvDiscoveryDir("XDG_RUNTIME_DIR", "");
-#elif defined(__APPLE__)
-    return GetEnvDiscoveryDir("HOME", "Library/Caches/TemporaryItems");
-#else
-#error This platform is not supported.
-#endif
+    return GetEnvDiscoveryDir(kDiscoveryEnvSpec.root_env, kDiscoveryEnvSpec.subdir);
 }
 
 // static

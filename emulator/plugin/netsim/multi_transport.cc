@@ -177,8 +177,7 @@ std::shared_ptr<PacketTransport> MultiTransport::Use(std::unique_ptr<PacketTrans
     std::shared_ptr<PacketTransport> old;
     {
         absl::MutexLock lock(&mu_);
-        old = std::move(active_);
-        active_ = shared;
+        old = std::exchange(active_, shared);
     }
     return shared;
 }

@@ -46,6 +46,7 @@ cc_test(
         "//emulator/libs/logging:studio_log_sink",
         "//emulator/libs/metrics:fake_metrics_writer",
         "//emulator/libs/metrics:metrics_reporter",
+        "//emulator/libs/metrics:metrics_uuid",
         "//emulator/libs/metrics:studio_stats_wrapper",
         "//emulator/libs/status_macros:status_matcher_macros",
         "//emulator/libs/storage",

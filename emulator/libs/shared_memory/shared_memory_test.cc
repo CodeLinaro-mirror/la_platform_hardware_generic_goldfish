@@ -29,16 +29,22 @@
 #include "absl/strings/str_cat.h"
 
 #include "android/base/bazel_info.h"
+#include "android/base/testing/test_temp_dir.h"
 #include "android/process/command.h"
 
 namespace goldfish::memory {
 
 namespace {
 
+std::filesystem::path GetSharedMemoryTestDir() {
+    static const android::base::TestTempDir kDir("shared_memory_test");
+    return kDir.Path();
+}
+
 std::string GetUniqueName(const std::string& prefix) {
     static int counter = 0;
     std::string name = prefix + "_" + std::to_string(getpid()) + "_" + std::to_string(++counter);
-    return (std::filesystem::temp_directory_path() / name).string();
+    return (GetSharedMemoryTestDir() / name).string();
 }
 
 #ifdef _WIN32
